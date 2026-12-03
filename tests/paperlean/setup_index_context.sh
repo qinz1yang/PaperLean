@@ -23,9 +23,11 @@ private def replaceParts (arts : ImportArtifacts) : IO ImportArtifacts := do
   return ImportArtifacts.ofArrays <| arts.toArrays.map fun parts => parts.map fun p =>
     (dir : FilePath) / p.fileName.get!
 
+-- Since Lake v4.36.0 an importer takes its artifacts from `metaExportInfo` (`Module.fetchExportInfo`), the only facet
+-- with `allArts`; `exportInfo` has just `arts`. Every export replacement and answer below is for that facet.
 private def exports : ModuleFacetDecl :=
-  Lake.DSL.mkModuleFacetDecl ModuleExportInfo `exportInfo fun mod => do
-    (← Lake.Module.exportInfoFacetConfig.run mod).mapM fun info => do
+  Lake.DSL.mkModuleFacetDecl ModuleMetaExportInfo `metaExportInfo fun mod => do
+    (← Lake.Module.metaExportInfoFacetConfig.run mod).mapM fun info => do
       if mod.name != `CaseProbe.Leaf then return info
       return {info with arts := ← replaceParts info.arts, allArts := ← replaceParts info.allArts}
 
@@ -66,34 +68,34 @@ script switched (args) do
   discard <| ws.runBuild do
     if ["fetch", "nestedFetch", "failedNested", "store", "copiedStore"].contains mode then
       let some mid := ws.findModule? `CaseProbe.Middle | error "missing middle"
-      discard <| (← mid.exportInfo.fetch).await
-      let original ← leaf.exportInfo.fetch
+      discard <| (← mid.metaExportInfo.fetch).await
+      let original ← leaf.metaExportInfo.fetch
       let alternate ← original.mapM fun info => do
         return {info with arts := ← replaceParts info.arts, allArts := ← replaceParts info.allArts}
-      let answer : Job (BuildData leaf.exportInfo.key) := cast (by simp) alternate
+      let answer : Job (BuildData leaf.metaExportInfo.key) := cast (by simp) alternate
       if mode == "nestedFetch" || mode == "failedNested" then
         -- An already-certified transitive closure may subsequently be reached through
         -- a different recursive dispatcher. The inner handler returns the actual stored
         -- middle job; the outer handler replaces only the hidden transitive leaf export.
-        let middle : Job (BuildData mid.exportInfo.key) := cast (by simp) (← mid.exportInfo.fetch)
+        let middle : Job (BuildData mid.metaExportInfo.key) := cast (by simp) (← mid.metaExportInfo.fetch)
         let effective := if mode == "failedNested" then Job.error else answer
-        withAnswer leaf.exportInfo.key effective <|
-          withAnswer mid.exportInfo.key middle <| Lake.Module.leanArtsFacetConfig.run mod
+        withAnswer leaf.metaExportInfo.key effective <|
+          withAnswer mid.metaExportInfo.key middle <| Lake.Module.elabArtsFacetConfig.run mod
       else if mode == "fetch" then
-        withAnswer leaf.exportInfo.key answer <| Lake.Module.leanArtsFacetConfig.run mod
+        withAnswer leaf.metaExportInfo.key answer <| Lake.Module.elabArtsFacetConfig.run mod
       else
-        withStored (mode == "copiedStore") leaf.exportInfo.key answer mod.leanArts.fetch
+        withStored (mode == "copiedStore") leaf.metaExportInfo.key answer mod.elabArts.fetch
     else if mode == "primeExport" then
-      discard <| (← leaf.leanArts.fetch).await
-      discard <| (← inWorkspace custom leaf.exportInfo.fetch).await
-      mod.leanArts.fetch
+      discard <| (← leaf.elabArts.fetch).await
+      discard <| (← inWorkspace custom leaf.metaExportInfo.fetch).await
+      mod.elabArts.fetch
     else if mode == "primePreset" then
       discard <| (← mod.input.fetch).await
       discard <| (← mod.importInfo.fetch).await
       discard <| (← inWorkspace custom mod.presetup.fetch).await
-      mod.leanArts.fetch
+      mod.elabArts.fetch
     else
-      inWorkspace custom mod.leanArts.fetch
+      inWorkspace custom mod.elabArts.fetch
   return 0
 
 script payload (args) do
@@ -106,8 +108,8 @@ script payload (args) do
   let alternate := { leaf with lib := { leaf.lib with pkg } }
   discard <| ws.runBuild do
     discard <| (← leaf.input.fetch).await
-    discard <| (← alternate.leanArts.fetch).await
-    mod.leanArts.fetch
+    discard <| (← alternate.elabArts.fetch).await
+    mod.elabArts.fetch
   return 0
 
 script detached (args) do
@@ -124,7 +126,7 @@ script detached (args) do
       discard <| (← Lake.Module.inputFacetConfig.run changed).await
     finally
       IO.FS.writeFile changed.leanFile source
-    mod.leanArts.fetch
+    mod.elabArts.fetch
   let side := mod.irPath "setup.paperlean"
   let setup ← ModuleSetup.load (if ← side.pathExists then side else mod.setupFile)
   unless setup.importArts.contains `CaseProbe.Leaf do

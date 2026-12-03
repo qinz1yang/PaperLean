@@ -25,7 +25,7 @@ uses it (`bind`), which `LEAN_OLEAN_PACK` lists in its place.
 namespace Lean.PaperLean.OLeanPack
 
 @[extern "lean_paperlean_olean_pack_write"]
-private opaque writeCore (chains : @& Array (Array String)) (roots storedRoots : @& Array String)
+opaque writeCore (chains : @& Array (Array String)) (roots storedRoots : @& Array String)
     (out : @& String) (baseAddr : USize) (sync bound : Bool) : IO Nat
 
 /--
@@ -90,7 +90,7 @@ public def createOf (chains : Array (Array String)) (roots : Array String) (out 
   writeCore chains roots #[] out.toString baseAddr sync false
 
 @[extern "lean_paperlean_pack_fresh_files"]
-private opaque freshFilesCore (packs : @& Array String) (root : @& String) : IO (Array String)
+opaque freshFilesCore (packs : @& Array String) (root : @& String) : IO (Array String)
 
 /--
 The files below `root` (relative to it) that Lean reads from the packs `packs` (or bindings) if
@@ -167,7 +167,7 @@ public opaque ownedFileIdentity (path : @& String) : BaseIO (Option ByteArray)
 public opaque readVerifiedOwnedBytes (path : @& String) (identity : @& ByteArray) (hash : @& String) : IO ByteArray
 
 @[extern "lean_paperlean_hash_files"]
-private opaque hashFilesCore (files scope : @& Array String) (record : @& String) (jobs : USize) :
+opaque hashFilesCore (files scope : @& Array String) (record : @& String) (jobs : USize) :
     IO (Array (ByteArray × String))
 
 /--

@@ -42,7 +42,7 @@ namespace Lake.PaperLean
 
 -- (`Lean.PaperLean.ModuleNativeData` has no global instance: one in a module of `Lean` would be one
 -- of every environment that imports it)
-private local instance : Inhabited Lean.PaperLean.ModuleNativeData :=
+local instance : Inhabited Lean.PaperLean.ModuleNativeData :=
   ⟨{ differs := false, metaSymbols := #[] }⟩
 
 /-- A package's native library, built by `finishNativeLib`; without files if the package has no
@@ -98,13 +98,13 @@ def statFile (file : FilePath) : BaseIO (Option FileStamp) := do
   | .error _ => return none
 
 /-- A positive lexical profile of the output of EmitC. Unknown inputs use ordinary Lean. -/
-@[noinline] private def portableEmittedC (bytes : @& ByteArray) : Bool :=
+@[noinline] def portableEmittedC (bytes : @& ByteArray) : Bool :=
   Lean.PaperLean.portableEmittedC bytes
 
-@[noinline] private def portableCSymbolGuard (bytes : @& ByteArray) (symbols : @& Array String) : Option String :=
+@[noinline] def portableCSymbolGuard (bytes : @& ByteArray) (symbols : @& Array String) : Option String :=
   Lean.PaperLean.portableCSymbolGuard bytes symbols
 
-private def symbolGuardPath (snapshot : FilePath) := snapshot.addExtension "symbols.h"
+def symbolGuardPath (snapshot : FilePath) := snapshot.addExtension "symbols.h"
 
 /-- The content hashes of files (`Lean.PaperLean.OLeanPack.hashFiles`), by path, with the identity
 that each was hashed with. -/
@@ -118,13 +118,13 @@ def FileHashes.of? (hashes : FileHashes) (f : FilePath) (stamp : FileStamp) : Op
 
 /-- The small result of inspecting verified `.olean` parts. The parts themselves are released
 before the next module is checked. Only this private staging directory is read when linking. -/
-private def moduleDataPath (snapshot : FilePath) := snapshot.addExtension "native-data.json"
+def moduleDataPath (snapshot : FilePath) := snapshot.addExtension "native-data.json"
 
-private def saveModuleData (snapshot : FilePath) (d : Lean.PaperLean.ModuleNativeData) : IO Unit :=
+def saveModuleData (snapshot : FilePath) (d : Lean.PaperLean.ModuleNativeData) : IO Unit :=
   IO.FS.writeFile (moduleDataPath snapshot) <|
     (toJson (d.differs, d.metaSymbols, d.exports, d.externs, d.why)).compress
 
-private def checkedModuleData (snapshot : FilePath) : IO Lean.PaperLean.ModuleNativeData := do
+def checkedModuleData (snapshot : FilePath) : IO Lean.PaperLean.ModuleNativeData := do
   let path := (moduleDataPath snapshot).toString
   let some id ← Lean.PaperLean.fileIdentity path | throw <| IO.userError "missing verified module metadata"
   let bytes ← Lean.PaperLean.OLeanPack.readVerifiedBytes path id ""
@@ -171,9 +171,11 @@ def verifyModule (mod : Module) (snapshot : FilePath) (hashes : FileHashes) :
     | .error e => return .error s!"invalid trace outputs: {e}"
   -- The artifact paths of the module, not paths found on a search path
   -- (`Lake/Config/Module.lean`). A file that the trace lists must match it; one it does
-  -- not list must not exist (a `.c` and an `.olean` are always listed).
+  -- not list must not exist (an `.olean` is always listed, a `.c` unless code generation was
+  -- postponed to Lake's `leanir` job, whose own trace lists it: such a module's `.c` is not
+  -- used here, as its trace does not vouch for it).
   let kinds : Array (String × FilePath × Option ArtifactDescr) := #[
-    (".c", mod.cFile, some descrs.c), (".olean", mod.oleanFile, some descrs.olean),
+    (".c", mod.cFile, descrs.c?), (".olean", mod.oleanFile, some descrs.olean),
     (".olean.server", mod.oleanServerFile, descrs.oleanServer?),
     (".olean.private", mod.oleanPrivateFile, descrs.oleanPrivate?),
     (".ir.sig", mod.irSigFile, descrs.irSig?), (".ir", mod.irFile, descrs.ir?)]
@@ -225,17 +227,17 @@ def objectArgs (lean : LeanInstall) (mod : Module) : Array String :=
 
 /-- A bounded set of location-independent compile and link flags for generated C. Additional file
 inputs, preprocessing definitions and debug/profile paths require their own dependency keys. -/
-private def moduleFlagsUsable (mod : Module) : Bool :=
+def moduleFlagsUsable (mod : Module) : Bool :=
   (mod.leancArgs ++ mod.weakLeancArgs).all fun s =>
     #["-O0", "-O1", "-O2", "-O3", "-Os", "-Oz", "-DNDEBUG", "-fPIC", "-fno-PIC"].contains s
 
-private def linkFlagsUsable (pkg : Package) : Bool :=
+def linkFlagsUsable (pkg : Package) : Bool :=
   pkg.leanLibs.all fun lib =>
     (lib.weakLinkArgs ++ lib.linkArgs).all fun s => #["-lm", "-lLake", "-Wl,-z,text"].contains s
 
 /-- Installed toolchain flags for the ordinary supported compiler distribution. Mutable response
 files, forced includes, debug/profile options and unrecognized flags have no reusable input key. -/
-private def installedFlagsUsable (lean : LeanInstall) : Bool :=
+def installedFlagsUsable (lean : LeanInstall) : Bool :=
   go lean.ccFlags.toList
 where
   go : List String → Bool
@@ -282,7 +284,7 @@ public def nativeCompiler? (lean : LeanInstall) : BaseIO (Option (FilePath × St
 
 /-- Run the admitted driver with the toolchain and system utilities only. In particular, an
 unrelated PATH entry cannot supply the assembler or linker chosen by the driver. -/
-private def nativeProc (lean : LeanInstall) (driver : FilePath) (args : Array String) : LogIO Unit := do
+def nativeProc (lean : LeanInstall) (driver : FilePath) (args : Array String) : LogIO Unit := do
   let systemDirs : System.SearchPath := if Platform.isWindows then [] else ["/usr/bin", "/bin"]
   let path := if lean.customCc then systemDirs else lean.binDir :: systemDirs
   proc { cmd := driver.toString, args, inheritEnv := false, env := #[("PATH", some path.toString)] }
@@ -297,19 +299,19 @@ def changedFile? (files : Array CheckedFile) : BaseIO (Option FilePath) := do
 
 /-- Source paths retain their compiler-visible spelling. The private file holds exactly the bytes
 that passed the module trace. The pack hash identifies that snapshot in a retained object key. -/
-private structure CInput where
+structure CInput where
   original : FilePath
   snapshot : FilePath
   packHash : String
   guard? : Option FilePath
   deriving Inhabited
 
-private def checkedC (tmp : FilePath) (i : Nat) : FilePath :=
+def checkedC (tmp : FilePath) (i : Nat) : FilePath :=
   tmp / "obj" / "checked-c" / s!"{i}.c"
 
 /-- A deterministic test barrier around the real driver, without replacing that driver or changing
 its input. Both phases are bounded; a broken test cannot strand a prepare indefinitely. -/
-private def compilerGate (inputs : Array CInput) (c : FilePath) (after : Bool) : IO Unit := do
+def compilerGate (inputs : Array CInput) (c : FilePath) (after : Bool) : IO Unit := do
   let some gate ← IO.getEnv "PAPERLEAN_NATIVE_COMPILER_GATE" | return
   let some file ← IO.getEnv "PAPERLEAN_NATIVE_COMPILER_GATE_INPUT" | return
   unless inputs.any (·.original.toString.endsWith file) do return
@@ -333,7 +335,7 @@ private def compilerGate (inputs : Array CInput) (c : FilePath) (after : Bool) :
 /-- Build and publish only from the checked inputs. The unit includes original C paths through the
 private checked C files. The admitted C has only the toolchain header; stable logical module names
 and byte hashes allow the same unit to be reused in another checkout. -/
-private def compileCached (lean : LeanInstall) (objects tmp : FilePath) (mod : Module) (c : FilePath)
+def compileCached (lean : LeanInstall) (objects tmp : FilePath) (mod : Module) (c : FilePath)
     (unit : Bool) (inputs : Array CInput) (files : Array CheckedFile) : BaseIO (Option FilePath × Log) := do
   let some (driver, compilerId) ← nativeCompiler? lean | return (none, {})
   let args := objectArgs lean mod
@@ -441,8 +443,16 @@ of their own, with only the installed toolchain pack in `packs`. Package artifac
 the Prepare inventory `hashes`. A module whose constants take too long or too much memory, or end the process, is impure
 too, and the others are done by another process. Each run owns its temporary directory;
 `PAPERLEAN_EVAL_SECONDS` and `PAPERLEAN_EVAL_MEMORY` (in mebibytes) replace the limits, for tests, and
-the events of the processes are appended to the file `PAPERLEAN_EVAL_EVENTS` if it is set. -/
-public def evalImpurities (ws : Workspace) (pkgs : Array Package) (packs : String) (hashes : FileHashes) :
+the events of the processes are appended to the file `PAPERLEAN_EVAL_EVENTS` if it is set.
+Closed terms that panic (`lazy-panic`) make the declarations that can reach them interpret-only
+(`EvalVerdicts.interpretOnly`), computed by the process that finishes, from those that every process
+found and from `depSeeds` (`nameKey`s), the interpret-only declarations of the libraries of the packages
+that these are linked against and that are not built now; if that did not happen, or a record about them
+could not be read, no module of `pkgs` is pure. The modules of the packages of `blocked` are not pure (one
+of the libraries that they are linked against does not tell what it interprets), with the reason. -/
+public def evalImpurities (ws : Workspace) (pkgs : Array Package) (packs : String) (hashes : FileHashes)
+    (depSeeds : Array String := #[]) (blocked : Array (Package × String) := #[])
+    (modsOf : Package → IO (Array Module) := builtModules) :
     IO Lean.PaperLean.EvalVerdicts := IO.FS.withTempDir fun dir => do
   -- Compile the trusted evaluator with just the toolchain, then give the inspector the workspace
   -- search roots as data. Its executing importer reads explicit private artifacts only.
@@ -454,14 +464,24 @@ public def evalImpurities (ws : Workspace) (pkgs : Array Package) (packs : Strin
         out.putStrLn (toJson (path, Lean.PaperLean.identityText id, hash)).compress
   let program := dir / "Eval.lean"
   IO.FS.writeFile program evalProgram
-  let mods ← pkgs.flatMapM libraryModules
+  let mods ← pkgs.flatMapM fun p => return (← modsOf p).filter inDefaultLib
   let seconds := ((← IO.getEnv "PAPERLEAN_EVAL_SECONDS").bind String.toNat?).getD evalSeconds
   let mebibytes := ((← IO.getEnv "PAPERLEAN_EVAL_MEMORY").bind String.toNat?).getD evalMebibytes
   let mut decided : Std.HashSet FilePath := {}
   let mut verdicts : Lean.PaperLean.EvalVerdicts := {}
+  -- (what cannot be told which declarations can reach a closed term that panics is not pure)
+  let blockedMods ← blocked.flatMapM fun (p, why) =>
+    return ((← modsOf p).filter inDefaultLib).map (·.oleanFile, why)
+  let complete (v : Lean.PaperLean.EvalVerdicts) : Lean.PaperLean.EvalVerdicts :=
+    let v := blockedMods.foldl (init := v) fun v (f, why) => v.add s!"impure\t{f}\t{why}"
+    if v.malformed.isEmpty && ((depSeeds.isEmpty && v.lazyPanics.isEmpty) || v.interpDone) then v else
+      mods.foldl (init := v) fun v m => v.add s!"impure\t{m.oleanFile}\tthe declarations that can reach a \
+        closed term that panics could not be told"
   repeat
     IO.FS.writeFile (dir / "modules.txt") <| String.join <| mods.toList.map fun m =>
       s!"{m.name}\t{m.oleanFile}\t{if decided.contains m.oleanFile then 1 else 0}\n"
+    IO.FS.writeFile (dir / "seeds.txt") <| String.join <|
+      (depSeeds ++ verdicts.lazyPanics.map (·.2)).toList.map (· ++ "\n")
     if ← (dir / "events.txt").pathExists then IO.FS.removeFile (dir / "events.txt")
     let parts := dir / "parts"
     IO.FS.createDir parts
@@ -493,7 +513,7 @@ public def evalImpurities (ws : Workspace) (pkgs : Array Package) (packs : Strin
       | "ok" :: f :: _ | "impure" :: f :: _ => decided := decided.insert (f : FilePath); started? := none
       | ["done"] => finished := true
       | _ => pure ()
-    if finished then return verdicts
+    if finished then return complete verdicts
     -- the module that the process did not get past, or, if it did not get to one, all of them
     if let some f := started? then
       decided := decided.insert f
@@ -504,16 +524,16 @@ public def evalImpurities (ws : Workspace) (pkgs : Array Package) (packs : Strin
       let why := (stderr.splitOn "\n").head?.getD ""
       for m in mods.filter (!decided.contains ·.oleanFile) do
         verdicts := verdicts.add s!"impure\t{m.oleanFile}\tits constants cannot be analysed: exit code {exitCode}: {why}"
-      return verdicts
-    if decided.size == before then return verdicts
-  return verdicts
+      return complete verdicts
+    if decided.size == before then return complete verdicts
+  return complete verdicts
 
 /-- The names of the variables that a `.c` file declares as `extern lean_object*`, of those that it
 defines as `const lean_object*`, and of all variables that it defines with `LEAN_EXPORT`: a
 declaration of the first kind and a definition of the second of the same name cannot be in one
 translation unit, and two definitions of the third kind would be one variable there, while they are
 two symbols, which cannot be linked together, otherwise. -/
-@[noinline] private def cObjectNames (c : @& String) : IO (Array String × Array String × Array String) :=
+@[noinline] def cObjectNames (c : @& String) : IO (Array String × Array String × Array String) :=
   Lean.PaperLean.cObjectNames c
 
 /-- The modules of a package's native library, and the units in which `prepare` compiles them:
@@ -535,8 +555,9 @@ def unitCut : UInt64 := 32
 
 /-- The `NativePlan` of `pkg`, reading the `.c` files of its modules on `jobs` tasks (a module whose
 `.c` file cannot be read is in a unit of its own, and its verification fails). -/
-public def planNativeLib (lean : LeanInstall) (pkg : Package) (jobs : Nat) : IO NativePlan := do
-  let (modules, others) := (← builtModules pkg).partition inDefaultLib
+public def planNativeLib (lean : LeanInstall) (pkg : Package) (jobs : Nat)
+    (modsOf : Package → IO (Array Module) := builtModules) : IO NativePlan := do
+  let (modules, others) := (← modsOf pkg).partition inDefaultLib
   -- `PAPERLEAN_UNIT_BYTES` replaces `unitBytes`, for tests
   let unitBytes := ((← IO.getEnv "PAPERLEAN_UNIT_BYTES").bind String.toNat?).getD unitBytes
   let names ← parallelMap jobs modules fun mod => do
@@ -592,7 +613,7 @@ def checkCompiled (vm : VerifiedModule) (obj? : Option FilePath) : BaseIO (Excep
 
 /-- The plan is a scheduling hint. Check it against the actual private inputs before combining
 translation units: C can silently merge independent tentative definitions. -/
-@[noinline] private def canGroupCheckedC (paths : @& Array String) : IO Bool :=
+@[noinline] def canGroupCheckedC (paths : @& Array String) : IO Bool :=
   Lean.PaperLean.canGroupCheckedC paths
 
 /--
@@ -662,7 +683,7 @@ public def compileNativeUnit (lean : LeanInstall) (objects tmp : FilePath) (hash
 /-- Bounded synchronization for the metadata directory-ABA regression. Ordinary builds do no
 filesystem work here. The selected package pauses after the file-identity check and after its
 module metadata has been consumed, to let the test restore the original directory. -/
-private def metadataGate (pkg : Package) (after : Bool) : IO Unit := do
+def metadataGate (pkg : Package) (after : Bool) : IO Unit := do
   let some gate ← IO.getEnv "PAPERLEAN_NATIVE_METADATA_GATE" | return
   unless (← IO.getEnv "PAPERLEAN_NATIVE_METADATA_PACKAGE") == some pkg.prettyName do return
   let dir : FilePath := gate
@@ -822,7 +843,10 @@ public def finishNativeLibWithSymbols (ws : Workspace) (plan : NativePlan) (resu
     (f?.bind fun f => (vm.files.find? (·.path == f)).bind fun file => hashes.of? f file.stamp).getD ""
   let manifestModules : Array Lean.PaperLean.NativeManifestModule := compiled.mapIdx fun i vm => {
     name := vm.mod.name, cFile := snapshots[vm.mod.name]!.toString
-    data := { data[i]! with differs := data[i]!.differs || (notPure vm).isSome }
+    -- (with the declarations that can reach a closed term that panics, which the interpreter gets no
+    -- native code for: `evalImpurities`)
+    data := { data[i]! with differs := data[i]!.differs || (notPure vm).isSome,
+                            interpretOnly := verdicts.interpretOnly.getD vm.olean #[] }
     hashes := #[some vm.olean, vm.oleanServer?, vm.oleanPrivate?, vm.irSig?, vm.ir?].map (hashOf vm) }
   let manifestWhy ← Lean.PaperLean.writeNativeManifestFiles manifestFile.toString libFile.toString
     (deps.map (·.manifest.toString)) manifestModules depSymbols

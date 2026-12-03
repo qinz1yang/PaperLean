@@ -99,7 +99,7 @@ public abbrev FetchM := FetchT LogIO
     IO.Ref BuildStore → BuildContext → Log → BaseIO (EResult Log.Pos Log α)
 := fun fetch pkg? stack store ctx log => self.run fetch pkg? stack store ctx |>.run log
 
-@[noinline, nospecialize] private def observeResult (ctx : BuildContext) (store : IO.Ref BuildStore)
+@[noinline, nospecialize] def observeResult (ctx : BuildContext) (store : IO.Ref BuildStore)
     (info : BuildInfo) (job : Job (BuildData info.key)) : BaseIO Unit :=
   PaperLean.SetupProviders.checkResult ctx store info job
 
@@ -121,7 +121,7 @@ public abbrev FetchM := FetchT LogIO
 @[noinline] public def PaperLean.observeSetupProvider (info : BuildInfo) (facet : Lean.Name) : FetchM Unit :=
   .mk fun fetch _ _ store ctx => do
     if PaperLean.SetupProviders.facets.contains facet then
-      PaperLean.SetupProviders.enterProvider ctx store info fetch (facet == Module.leanArtsFacet)
+      PaperLean.SetupProviders.enterProvider ctx store info fetch (facet == Module.elabArtsFacet)
 
 export BuildInfo (fetch)
 

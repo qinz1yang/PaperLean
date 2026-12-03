@@ -14,13 +14,11 @@ import Lean.Meta.CasesInfo
 import Lean.Meta.WHNF
 import Lean.Compiler.NoncomputableAttr
 import Lean.Compiler.LCNF.Util
+import Lean.Compiler.LCNF.WithPtrEq
 import Init.Data.Format.Macro
 import Init.Omega
 import Lean.OriginalConstKind
-import Lean.PaperLean.Compiler.Rewrite
-import Lean.Compiler.InlineAttrs
-import Lean.Meta.Match.MatcherInfo
-public section
+
 namespace Lean.Compiler.LCNF
 namespace ToLCNF
 
@@ -300,7 +298,7 @@ def withoutExpectedType (x : M α) : M α :=
 /--
 Return true iff `type` is `Sort _` or `As → Sort _`.
 -/
-private partial def isTypeFormerType (type : Expr) : M Bool := do
+partial def isTypeFormerType (type : Expr) : M Bool := do
   match quick (← getEnv) type with
   | .true => return true
   | .false => return false
@@ -439,10 +437,11 @@ def etaExpandN (e : Expr) (n : Nat) : M Expr := do
     Meta.forallBoundedTelescope (← Meta.inferType e) n fun xs _ =>
       Meta.mkLambdaFVars xs (mkAppN e xs)
 
-private def checkComputable (ref : Name) : M Unit := do
+def checkComputable (ref : Name) : M Unit := do
   if (← read).ignoreNoncomputable then
     return
-  if ref matches ``Quot.mk | ``Quot.lift || isExtern (← getEnv) ref || (getImplementedBy? (← getEnv) ref).isSome then
+  -- `withPtrEq` is `noncomputable` but compiled specially, see `visitWithPtrEq`.
+  if ref matches ``Quot.mk | ``Quot.lift | ``withPtrEq || isExtern (← getEnv) ref || (getImplementedBy? (← getEnv) ref).isSome then
     return
   -- The executable code of a recursive definition comes from its `_unsafe_rec` implementation (see
   -- `getDeclInfo?`), so `ref` is noncomputable whenever that implementation is. This case arises in a
@@ -473,7 +472,7 @@ def countProofOverApp (motive : Expr) (maxArgs : Nat) : MetaM Nat := do
 Given `e : ∀ (h₁ : p₁) ... (hₙ : pₙ), b h₁ ... hₙ`,
 returns the beta reduced `e (lcProof p₁) ... (lcProof pₙ)`.
 -/
-private def mkProofOverAppWithScope (key? : Option Name) (e : Expr) (n : Nat) : MetaM Expr := do
+def mkProofOverApp (e : Expr) (n : Nat) : MetaM Expr := do
   let mut type ← Meta.inferType e
   if type.getNumHeadForalls < n then
     type ← Meta.forallBoundedTelescope type n Meta.mkForallFVars
@@ -481,17 +480,14 @@ private def mkProofOverAppWithScope (key? : Option Name) (e : Expr) (n : Nat) : 
 where
   go (type : Expr) (n : Nat) (vars : Array Expr) : MetaM Expr :=
     match n with
-    | 0 => return PaperLean.applyBody e vars key?
+    | 0 => return e.beta vars
     | k + 1 =>
       match type with
       | .forallE _ t b _ =>
         let t := t.instantiateRev vars
         go b k (vars.push (mkLcProof t))
       | .mdata _ type => go type n vars
-      | _ => Meta.throwFunctionExpected (PaperLean.applyBody e vars key?)
-
-def mkProofOverApp (e : Expr) (n : Nat) : MetaM Expr :=
-  mkProofOverAppWithScope none e n
+      | _ => Meta.throwFunctionExpected (e.beta vars)
 
 /--
 Eta reduce implicits. We use this function to eliminate introduced by the implicit lambda feature,
@@ -518,22 +514,87 @@ def litToValue (lit : Literal) : LitValue :=
   | .natVal val => .nat val
   | .strVal val => .str val
 
-open Lean.PaperLean (RewriteStage)
+def constantReplacer (e : Expr) : M (Option Expr) := do
+  e.withApp fun fn args => do
+    if let some e ← replaceUnsafeRecName fn args then return some e
+    if let some e ← inlineMatcher e fn args then return some e
+    if let some e ← csimp fn args then return some e
+    if let some e ← macroInline fn args then return some e
+    return none
+where
+  replaceUnsafeRecName (fn : Expr) (args : Array Expr) : M (Option Expr) := do
+    let .const declName us := fn | return none
+    let some safeDeclName := isUnsafeRecName? declName | return none
+    return some <| mkAppN (.const safeDeclName us) args
 
-/-- Mark newly exposed constants before beta substitution; applications supplied
-by the caller retain their own pass. The ordinary macro pass is the default. -/
-private def prepareBody (env : Environment) (key : Name) (scope : MData) (stage : RewriteStage)
-    (body : Expr) : Expr :=
-  if scope.isEmpty && (stage matches .macros) then
-    PaperLean.prepareHeads key (fun _ => none) body
-  else
-    let marker := stage.mark scope key
-    let rules := (CSimp.ext.getState env).map
-    PaperLean.prepareHeads key (body := body) fun n => do
-      guard <| rules.contains n || PaperLean.isMacroHead env n || PaperLean.isMatcherHead env n
-      return marker
+  macroInline (fn : Expr) (args : Array Expr) : M (Option Expr) := do
+    let .const declName us := fn | return none
+    unless hasMacroInlineAttribute (← getEnv) declName do return none
+    let val ← Core.instantiateValueLevelParams (← getConstInfo declName) us
+    return some <| val.beta args
 
-private partial def toLCNFAux (scopeKey : Name) (e eType : Expr) : CompilerM (Code .pure) := do
+  csimp (fn : Expr) (args : Array Expr) : M (Option Expr) := do
+    if let some fn ← CSimp.replaceConstant? (← getEnv) fn then
+      return some <| mkAppN fn args
+    else
+      return none
+
+  inlineMatcher (e : Expr) (fn : Expr) (args : Array Expr) : M (Option Expr) := do
+    let .const declName us := fn | return none
+    if let some info ← Meta.getMatcherInfo? declName then
+      let numArgs := args.size
+      if numArgs < info.arity then
+        etaExpandN e (info.arity - numArgs)
+      else
+        let overappliedArgs := args[info.arity...*].toArray
+        let mut args := args[0...info.arity].toArray
+        let altNumParams := info.altNumParams
+        let rec aux (i : Nat) (args : Array Expr) (letFVars : Array Expr) : MetaM Expr := do
+          if h : i < altNumParams.size then
+            let altIdx := i + info.getFirstAltPos
+            let numParams := altNumParams[i]
+            let alt ← normalizeAlt args[altIdx]! numParams
+            Meta.withLetDecl (← mkFreshUserName `_alt) (← Meta.inferType alt) alt fun altFVar =>
+              aux (i+1) (args.set! altIdx altFVar) (letFVars.push altFVar)
+          else
+            let info ← getConstInfo declName
+            let value := (← Core.instantiateValueLevelParams info us).beta args
+            Meta.mkLetFVars letFVars value
+        let inlined ← liftMetaM <| aux 0 args #[]
+        return some <| mkAppN inlined overappliedArgs
+    else if ← Meta.isMatcherLike declName then
+      let info ← getConstInfo declName
+      let value ← Core.instantiateValueLevelParams info us
+      /-
+      Currently the only declarations that are "matcher like" are `match_on_same_ctor.het`, for them
+      each alternative is used uniquely so we can just beta reduce without introducing code
+      duplication. If more "matcher like" things are introduced we might have to extend this with a
+      generalized notion of matcher information.
+      -/
+      return some <| value.beta args
+    else
+      return none
+
+  normalizeAlt (e : Expr) (numParams : Nat) : MetaM Expr :=
+    Meta.lambdaTelescope e fun xs body => do
+      if xs.size == numParams then
+        return e
+      else if xs.size > numParams then
+        let body ← Meta.mkLambdaFVars xs[numParams...*] body
+        let body ← Meta.withLetDecl (← mkFreshUserName `_k) (← Meta.inferType body) body fun x => Meta.mkLetFVars #[x] x
+        Meta.mkLambdaFVars xs[*...numParams] body
+      else
+        Meta.forallBoundedTelescope (← Meta.inferType e) (numParams - xs.size) fun ys _ =>
+          Meta.mkLambdaFVars (xs ++ ys) (mkAppN e ys)
+
+/--
+Put the given expression in `LCNF`.
+
+- Nested proofs are replaced with `lcProof`-applications.
+- Eta-expand applications of declarations that satisfy `shouldEtaExpand`.
+- Put computationally relevant expressions in A-normal form.
+-/
+public partial def toLCNF (e : Expr) (eType : Expr) : CompilerM (Code .pure) := do
   run eType do toCode (← visit e)
 where
   visitCore (e : Expr) : M (Arg .pure) := withIncRecDepth do
@@ -546,11 +607,7 @@ where
       | .app ..      => visitApp e
       | .const ..    => visitApp e
       | .proj s i e  => visitProj s i e
-      | .mdata d v   =>
-        if v.isConst && (PaperLean.macroMarker? d scopeKey).isSome then
-          visitApp e
-        else
-          visitMData d v
+      | .mdata d e   => visitMData d e
       | .lam ..      => visitLambda e
       | .letE ..     => visitLet e #[]
       | .lit lit     => visitLit lit
@@ -596,7 +653,7 @@ where
       visitCore e
 
   /-- Giving `f` a constant `.const declName us`, convert `args` into `args'`, and return `.const declName us args'` -/
-  visitResolvedConst (f : Expr) (args : Array Expr) : M (Arg .pure) := do
+  visitAppDefaultConst (f : Expr) (args : Array Expr) : M (Arg .pure) := do
     let env ← getEnv
     let .const declName us := f | unreachable!
     let args ← args.mapM (withoutExpectedType do visitAppArg ·)
@@ -608,10 +665,7 @@ where
   etaIfUnderApplied (e : Expr) (arity : Nat) (k : M (Arg .pure)) : M (Arg .pure) := do
     let numArgs := e.getAppNumArgs
     if numArgs < arity then
-      -- This synthetic application already has its final head. Re-entering it with
-      -- enough arguments must not consume a third CSimp rule.
-      let settled := mkAppN (.mdata (RewriteStage.settled.mark {} scopeKey) e.getAppFn) e.getAppArgs
-      visit (← etaExpandN settled (arity - numArgs))
+      visit (← etaExpandN e (arity - numArgs))
     else
       k
 
@@ -642,7 +696,7 @@ where
     withNewScope do
     match casesAltInfo with
     | .default numHyps =>
-      let c ← toCode (← visit (← liftMetaM <| mkProofOverAppWithScope (some scopeKey) e (numHyps + nproofs)))
+      let c ← toCode (← visit (← liftMetaM <| mkProofOverApp e (numHyps + nproofs)))
       let altType ← c.inferType
       return (altType, .default c)
     | .ctor ctorName numParams =>
@@ -671,7 +725,7 @@ where
         not occur in the type of `as : List α`.
         -/
         p.update (← applyToAny p.type)
-      let c ← toCode (← visit (← liftMetaM <| mkProofOverAppWithScope (some scopeKey) e nproofs))
+      let c ← toCode (← visit (← liftMetaM <| mkProofOverApp e nproofs))
       let altType ← c.inferType
       return (altType, .alt ctorName ps c)
 
@@ -714,7 +768,7 @@ where
           visit (mkAppN f fieldArgs)
         else
           withoutExpectedType do
-            let result ← visit (← liftMetaM <| mkProofOverAppWithScope (some scopeKey) (mkAppN f fieldArgs) nproofs)
+            let result ← visit (← liftMetaM <| mkProofOverApp (mkAppN f fieldArgs) nproofs)
             mkOverApplication result args arity
       else
         let mut alts := #[]
@@ -808,7 +862,7 @@ where
       let ha := mkLcProof args[0]! -- We should not use `lcErased` here since we use it to create a pre-LCNF Expr.
       let hb := mkLcProof args[1]!
       let minor := args[minorPos]!
-      let minor := PaperLean.applyBody minor #[ha, hb] (some scopeKey)
+      let minor := minor.beta #[ha, hb]
       visit (mkAppN minor args[arity...*])
 
   visitNoConfusion (e : Expr) : M (Arg .pure) := do
@@ -857,55 +911,38 @@ where
       else
         expandNoConfusionMajor (← etaExpandN major (n+1)) (n+1)
 
-  visitProjFn (projInfo : ProjectionFunctionInfo) (source : Expr) (e : Expr)
-      (scope : MData) (stage : RewriteStage) : M (Arg .pure) := do
+  /-- Checks the type at which `withPtrEq` is used and replaces it with `withPtrEqUnsafe`. -/
+  visitWithPtrEq (e : Expr) : M (Arg .pure) :=
+    -- Expanding only the implicit type argument would be undone by `etaReduceImplicit`.
+    etaIfUnderApplied e 5 do
+      let .const _ us := e.getAppFn | unreachable!
+      let args := e.getAppArgs
+      liftMetaM <| checkWithPtrEqType args[0]!
+      visitCore (mkAppN (.const ``withPtrEqUnsafe us) args)
+
+  visitProjFn (projInfo : ProjectionFunctionInfo) (e : Expr) : M (Arg .pure) := do
     let typeName := projInfo.ctorName.getPrefix
     if isRuntimeBuiltinType typeName then
-      etaIfUnderApplied e (projInfo.numParams + 1) do
-        visitResolvedConst e.getAppFn e.getAppArgs
+      let numArgs := e.getAppNumArgs
+      let arity := projInfo.numParams + 1
+      if numArgs < arity then
+        visit (← etaExpandN e (arity - numArgs))
+      else
+        visitAppDefaultConst e.getAppFn e.getAppArgs
     else
-      -- For an ordinary structure, rc3 unfolds the incoming projection expression.
-      -- A late CSimp source may have a distinct executable body. If it has no body
-      -- to unfold, use the selected projection's field implementation.
-      let .const sourceName us := source | unreachable!
-      let sourceInfo ← getConstInfo sourceName
-      let info ← if sourceInfo.hasValue then pure sourceInfo else getConstInfo e.getAppFn.constName!
+      let .const declName us := e.getAppFn | unreachable!
+      let info ← getConstInfo declName
       let f ← Core.instantiateValueLevelParams info us
-      let next := if (stage matches .raw) then .raw else .late
-      visit (PaperLean.applyBody (prepareBody (← getEnv) scopeKey scope next f) e.getAppArgs (some scopeKey))
+      visit (f.beta e.getAppArgs)
+
   visitApp (e : Expr) : M (Arg .pure) := do
-    let args := e.getAppArgs
-    let head := e.getAppFn
-    let (scope, stage, original) := match head with
-      | .mdata d f => match RewriteStage.read? d scopeKey with
-        | some stage => if f.isConst then (d, stage, f) else ({}, .macros, head)
-        | none => ({}, .macros, head)
-      | f => ({}, .macros, f)
-    let env ← getEnv
-    let mut fn := original
-    let mut aliases := #[]
-    if (stage matches .original) then
-      if let some safe := isUnsafeRecName? fn.constName! then
-        aliases := aliases.push fn
-        fn := mkConst safe fn.constLevels!
-      if let some target ← liftMetaM (CSimp.replaceConstant? env fn) then
-        aliases := aliases.push fn
-        fn := target
-    if let some arg ← expandBody? original fn args scope aliases stage then return arg
-    let beforeLate := fn
-    unless stage matches .settled | .raw do
-      if let some target ← liftMetaM (CSimp.replaceConstant? env fn) then
-        aliases := aliases.push fn
-        fn := target
-      -- A macro/matcher first seen here may have no callable code. Open its body
-      -- only in that case (also preserving the explicit lazy Decidable fast path).
-      if let .const n _ := fn then
-        if PaperLean.isMacroHead env n || PaperLean.isMatcherHead env n then
-          if n == ``instDecidableAnd || n == ``instDecidableOr ||
-              (!(← getBaseDecl? n).isSome && !isExtern env n && (getImplementedBy? env n).isNone) then
-            if let some arg ← expandBody? original fn args scope aliases .macros then return arg
-    let e := mkAppN fn args
-    if let .const declName us := fn then
+    if let some e ← constantReplacer e then
+      visitCore e
+    else
+      visitAppCore e
+
+  visitAppCore (e : Expr) : M (Arg .pure) := do
+    if let .const declName us := e.getAppFn then
       checkComputable declName
       if declName == ``Quot.lift then
         visitQuotLift e
@@ -921,6 +958,8 @@ where
         visitFalseRec e
       else if declName == ``lcUnreachable then
         visitLcUnreachable e
+      else if declName == ``withPtrEq then
+        visitWithPtrEq e
       else if let some casesInfo ← getCasesInfo? declName then
         visitCases casesInfo e
       else if let some arity ← getCtorArity? declName then
@@ -928,9 +967,9 @@ where
       else if isNoConfusion (← getEnv) declName then
         visitNoConfusion e
       else if let some projInfo ← getProjectionFnInfo? declName then
-        visitProjFn projInfo beforeLate e scope stage
+        visitProjFn projInfo e
       else
-        visitResolvedConst fn args
+        e.withApp visitAppDefaultConst
     else
       e.withApp fun f args => do
         match (← withoutExpectedType do visit f) with
@@ -938,39 +977,6 @@ where
         | .fvar fvarId =>
           let args ← args.mapM (withoutExpectedType do visitAppArg ·)
           letValueToArg <| .fvar fvarId args
-
-  expandBody? (original fn : Expr) (args : Array Expr) (scope : MData) (aliases : Array Expr)
-      (stage : RewriteStage) : M (Option (Arg .pure)) := do
-    let .const n _ := fn | return none
-    let env ← getEnv
-    let some (kind, next) := stage.body? env n | return none
-    let tracked := !scope.isEmpty || !aliases.isEmpty || (stage matches .raw)
-    if scope.contains n then
-      if (stage matches .raw) then throwError "recursive expansion of macro or matcher `{n}`"
-      return some (← visitAliasFallback original args aliases)
-    let child := if tracked then scope.setBool n true else scope
-    let needsMarker := tracked || !(next matches .macros)
-    let etaHead? := if needsMarker then some (.mdata (next.mark scope scopeKey) fn) else none
-    let some value ← liftMetaM (PaperLean.expandApplication? (mkAppN fn args) kind
-        (prepareBody env scopeKey child next) (some scopeKey) etaHead?)
-      | return none
-    return some (← visitCore value)
-
-  -- A recursive edge can come only from the macro's own definition. Caller operands retain
-  -- their own scopes even if beta reduction moves one into the head of a new application.
-  visitAliasFallback (original : Expr) (args : Array Expr) (aliases : Array Expr) : M (Arg .pure) := do
-    let env ← getEnv
-    for fn in aliases do
-      let n := fn.constName!
-      if (← getBaseDecl? n).isSome || isExtern env n || (getImplementedBy? env n).isSome then
-        checkComputable n
-        return ← visitResolvedConst fn args
-    -- With no standalone implementation, expand a source body once without its aliases.
-    -- Propagate that decision through its own code only. A raw-body cycle fails explicitly.
-    for fn in (#[original] ++ aliases) do
-      if let some arg ← expandBody? original fn args {} #[] .raw then return arg
-    checkComputable original.constName!
-    return ← visitResolvedConst original args
 
   visitLambda (e : Expr) : M (Arg .pure) := do
     let b := etaReduceImplicit e
@@ -992,13 +998,7 @@ where
     ```
     which will inline foo in the body of `f`, but will only inline `f` if it is small.
     -/
-    -- Eta reduction can expose the marker on an already settled head. Constructors,
-    -- projections and recursors still require the lambda just introduced for them.
-    let head := b.getAppFn
-    let etaHead := match head with
-      | .mdata d f => if f.isConst && (PaperLean.macroMarker? d scopeKey).isSome then f else head
-      | _ => head
-    if !b.isLambda && !mustEtaExpand (← getEnv) etaHead then
+    if !b.isLambda && !mustEtaExpand (← getEnv) b then
       /-
       We use eta-reduction to make sure we avoid the overhead introduced by
       the implicit lambda feature when declaring instances.
@@ -1022,8 +1022,7 @@ where
     if isRuntimeBuiltinType s then
       let structInfo := getStructureInfo (← getEnv) s
       let projExpr ← liftMetaM <| Meta.mkProjection e structInfo.fieldNames[i]!
-      let head := Expr.mdata (RewriteStage.late.mark {} scopeKey) projExpr.getAppFn
-      visitApp (mkAppN head projExpr.getAppArgs)
+      visitApp projExpr
     else
       match (← withoutExpectedType do visit e) with
       | .erased | .type .. => return .erased
@@ -1045,21 +1044,6 @@ where
     | _ =>
       let e := e.instantiateRev xs
       visit e
-
-/--
-Put the given expression in `LCNF`.
-
-- Nested proofs are replaced with `lcProof`-applications.
-- Eta-expand applications of declarations that satisfy `shouldEtaExpand`.
-- Put computationally relevant expressions in A-normal form.
--/
-@[noinline] def toLCNF (e eType : Expr) : CompilerM (Code .pure) := do
-  -- Borrow the upcoming scope for this private key. Unlike mkFreshUserName, this does
-  -- not advance the counter that determines hygienic names of subsequent declarations.
-  let scopeKey := addMacroScope (← MonadQuotation.getContext) `_paperleanMacroBody
-    (← getThe Core.State).nextMacroScope
-  let e := PaperLean.markOriginalHeads (← getEnv) scopeKey e
-  toLCNFAux scopeKey e eType
 
 end ToLCNF
 

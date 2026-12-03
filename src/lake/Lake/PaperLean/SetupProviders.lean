@@ -13,23 +13,24 @@ import Init.While
 
 namespace Lake.PaperLean.SetupProviders
 
-/-- Providers whose answers determine the setup import graph and file paths. -/
+/-- Providers whose answers determine the setup import graph and file paths. (Lake v4.36.0 takes an
+import's artifacts from `metaExportInfo`, which extends `exportInfo` with `allArts`.) -/
 public def facets : Array Lean.Name :=
   #[Module.inputFacet, Module.headerFacet, Module.importInfoFacet,
-    Module.presetupFacet, Module.leanArtsFacet, Module.exportInfoFacet]
+    Module.presetupFacet, Module.elabArtsFacet, Module.exportInfoFacet, Module.metaExportInfoFacet]
 
 public structure Observers where
   input : Module → ModuleInput → BaseIO Unit
-  exports : Module → ModuleExportInfo → BaseIO Unit
+  exports : Module → ModuleMetaExportInfo → BaseIO Unit
 
 set_option genSizeOf false in
-private structure Seen where
+structure Seen where
   input : Bool := false
   exports : Bool := false
   headers : Bool := false
   closure : Bool := false
 
-private structure State where
+structure State where
   enabled : Bool := false
   store? : Option (IO.Ref BuildStore) := none
   snapshot : BuildStore := BuildStore.empty
@@ -42,7 +43,7 @@ private structure State where
   -- Keep the dispatch closures alive while their addresses are in use.
   fetchers : Std.HashMap USize NonScalar := {}
 
-private initialize sessions : BuildSessions (BuildMutex State) ← BuildSessions.new
+initialize sessions : BuildSessions (BuildMutex State) ← BuildSessions.new
 
 public def beginRun (ctx : BuildContext) (enabled : Bool) (canonical : Module → Bool)
     (observers : Observers) : BaseIO Unit := do
@@ -56,7 +57,7 @@ public def endRun (ctx : BuildContext) : BaseIO Unit :=
   discard <| sessions.take? ctx
 
 -- Demote the issuing run even when the caller immediately restores its workspace.
-private def findSession (ctx : BuildContext) : BaseIO (Option (BuildMutex State)) := do
+def findSession (ctx : BuildContext) : BaseIO (Option (BuildMutex State)) := do
   if let some session ← sessions.find? ctx then
     return if (← session.get).enabled then some session else none
   if let some owner ← sessions.findRun? ctx then
@@ -67,20 +68,20 @@ private def findSession (ctx : BuildContext) : BaseIO (Option (BuildMutex State)
 tracked run cannot suppress its checks by changing the local no-build flag. -/
 public def observing (ctx : BuildContext) : BaseIO Bool := return (← findSession ctx).isSome
 
-private def State.checkStore (s : State) (ref : IO.Ref BuildStore) (actual : BuildStore) : State :=
+def State.checkStore (s : State) (ref : IO.Ref BuildStore) (actual : BuildStore) : State :=
   if !s.enabled then s else
   match s.store? with
   | none => if actual.isEmpty then {s with store? := some ref, snapshot := actual} else {}
   | some expected => if unsafe ptrEq ref expected && ptrEq actual s.snapshot then s else {}
 
-private def sameModule (a b : Module) : Bool :=
+def sameModule (a b : Module) : Bool :=
   a.lib.name == b.lib.name && (unsafe ptrEq a.pkg b.pkg) &&
     (unsafe ptrAddrUnsafe a.lib.config == ptrAddrUnsafe b.lib.config)
 
-private def State.knownModule (s : State) (mod : Module) : Bool :=
+def State.knownModule (s : State) (mod : Module) : Bool :=
   s.modules[mod.key]?.any (sameModule · mod)
 
-private def State.checkModule (s : State) (key : BuildKey) (mod : Module) : State := Id.run do
+def State.checkModule (s : State) (key : BuildKey) (mod : Module) : State := Id.run do
   unless s.enabled do return s
   unless key == mod.key do return {}
   if let some expected := s.modules[key]? then
@@ -89,7 +90,7 @@ private def State.checkModule (s : State) (key : BuildKey) (mod : Module) : Stat
   unless s.canonical mod do return {}
   return { s with modules := s.modules.insert key mod }
 
-private def State.checkPayload (s : State) (info : BuildInfo) : State :=
+def State.checkPayload (s : State) (info : BuildInfo) : State :=
   match info with
   | .facet target kind data _ => if h : kind = Module.facetKind then
       s.checkModule target (cast (by simp [h]) data)
@@ -125,7 +126,7 @@ public def storeJob (ctx : BuildContext) (ref : IO.Ref BuildStore) (info : Build
     set <| if s.enabled && !before.contains info.key then {s with snapshot := after} else {}
   return job
 
-private def State.verifyResult (s : State) (ref : IO.Ref BuildStore) (actual : BuildStore)
+def State.verifyResult (s : State) (ref : IO.Ref BuildStore) (actual : BuildStore)
     (info : BuildInfo) (job : Job (BuildData info.key)) : State :=
   let s := (s.checkStore ref actual).checkPayload info
   if s.enabled && !(s.snapshot.get? info.key).any (fun (stored : Job (BuildData info.key)) =>
@@ -149,24 +150,25 @@ public def activeModules (ctx : BuildContext) : BaseIO (Array Lean.Name) := do
   let some guard ← findSession ctx | return #[]
   return (← guard.get).modules.fold (fun names _ mod => names.push mod.name) #[]
 
-private def finished? (job? : Option (Job α)) : BaseIO (Option α) := do
+def finished? (job? : Option (Job α)) : BaseIO (Option α) := do
   let some job := job? | return none
   unless ← IO.hasFinished job.task do return none
   return job.task.get.result?
 
-private abbrev ObserveM := StateRefT' IO.RealWorld (Std.HashMap BuildKey Seen) BaseIO
+abbrev ObserveM := StateRefT' IO.RealWorld (Std.HashMap BuildKey Seen) BaseIO
 
-private def exportReady (snap : State) (observers : Observers) (mod : Module) : ObserveM Bool := do
+def exportReady (snap : State) (observers : Observers) (mod : Module) : ObserveM Bool := do
   let known := (← get).getD mod.key {}
   if known.exports then return true
-  let job : Option (Job ModuleExportInfo) := cast (by simp) (snap.snapshot.get? mod.exportInfo.key)
+  -- (as `Lake.Module.fetchExportInfo`, which importers' setups use in Lake v4.36.0)
+  let job : Option (Job ModuleMetaExportInfo) := cast (by simp) (snap.snapshot.get? mod.metaExportInfo.key)
   let some info ← finished? job | return false
   observers.exports mod info
   modify (·.insert mod.key {known with exports := true})
   return true
 
 set_option genSizeOf false in
-private inductive Frame where
+inductive Frame where
   | enter (mod : Module) (needsExport : Bool)
   | finish (key : BuildKey)
 
@@ -174,7 +176,7 @@ private inductive Frame where
 index needs every child's export, including when that child was a previous root and
 its own export could not yet exist. Readiness is monotone while the store is certified.
 The explicit legacy graph query needs only input records. -/
-private def collect (snap : State) (observers : Observers) (root : Module) (withExports : Bool) : ObserveM Bool := do
+def collect (snap : State) (observers : Observers) (root : Module) (withExports : Bool) : ObserveM Bool := do
   let mut todo := #[Frame.enter root false]
   let mut active : Std.HashSet BuildKey := {}
   while let some frame := todo.back? do
@@ -207,7 +209,7 @@ private def collect (snap : State) (observers : Observers) (root : Module) (with
 /-- Verification before and after observing runs on the store lock; the possibly
 large graph traversal does not. Builders can append memoized jobs meanwhile. A
 replaced store, module payload, dispatcher or job permanently invalidates this run. -/
-private def prepare (ctx : BuildContext) (mod : Module) (consumer? : Option (IO.Ref BuildStore × USize)) :
+def prepare (ctx : BuildContext) (mod : Module) (consumer? : Option (IO.Ref BuildStore × USize)) :
     BaseIO Bool := do
   let some session ← findSession ctx | return false
   let check := session.atomically do

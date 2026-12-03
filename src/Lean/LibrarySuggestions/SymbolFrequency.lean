@@ -59,7 +59,7 @@ def IndexContext.current : CoreM IndexContext := do
 abbrev IndexCache (α : Type) := KeyedCache IndexContext α
 
 /-- Only the imported name order is independent of local premise and reducibility policy. -/
-private builtin_initialize importedNamesRef : KeyedCache (Std.HashMap Name ConstantInfo) (Array Name) ←
+builtin_initialize importedNamesRef : KeyedCache (Std.HashMap Name ConstantInfo) (Array Name) ←
   IO.mkRef none
 
 builtin_initialize importedRelevantConstantsRef : IndexCache (Array (Name × Array Name)) ← IO.mkRef none
@@ -117,7 +117,7 @@ def IndexCache.getOrCompute (cache : IndexCache α) (x : CoreM α) : CoreM α :=
   cell.getOrCompute <| withUncountedHeartbeats <|
     withReader (fun (c : Core.Context) => { c with currRecDepth := 0 }) x
 
-private def importedNames (env : Environment) : CoreM (Array Name) := do
+def importedNames (env : Environment) : CoreM (Array Name) := do
   let map := env.constants.map₁
   let cell ← importedNamesRef.cell map (fun a b => unsafe ptrEq a b)
   cell.getOrCompute (pure map.keysArray)

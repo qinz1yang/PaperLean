@@ -1,7 +1,7 @@
 # Copyright (c) 2026 PaperLean contributors.
 # Released under Apache 2.0 license as described in the file LICENSE.
 #
-# Tests the reverse direction of rule 4, that official Lean 4.35.0-rc3's compiled code finds in
+# Tests the reverse direction of rule 4, that official Lean v4.36.0's compiled code finds in
 # PaperLean every entry point that it actually calls:
 # - every undefined `l_`/`lp_` symbol of the official-built `Fin.o` exists in PaperLean's libraries
 #   (the global official-library symbol set is a native-ABI inventory, not this contract);
@@ -13,9 +13,9 @@
 #   interpreted, also under `PAPERLEAN_EXACT=1`, printing what it prints under official Lean.
 # It needs official Lean, at `$OFFICIAL_LEAN_TOOLCHAIN` or elan's, and fails without it: without
 # official Lean nothing here is checked.
-OFFICIAL=${OFFICIAL_LEAN_TOOLCHAIN:-$HOME/.elan/toolchains/leanprover--lean4---v4.35.0-rc3}
+OFFICIAL=${OFFICIAL_LEAN_TOOLCHAIN:-$HOME/.elan/toolchains/leanprover--lean4---v4.36.0}
 [ -x "$OFFICIAL/bin/lean" ] ||
-  fail "official Lean 4.35.0-rc3 is not at $OFFICIAL (set OFFICIAL_LEAN_TOOLCHAIN to where it is)"
+  fail "official Lean v4.36.0 is not at $OFFICIAL (set OFFICIAL_LEAN_TOOLCHAIN to where it is)"
 
 cp reverse_abi.lean "$TMP_DIR/"
 cd "$TMP_DIR"

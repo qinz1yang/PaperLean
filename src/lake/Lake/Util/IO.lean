@@ -25,7 +25,7 @@ public def removeFileIfExists (path : FilePath) : IO Unit := do
     | e => throw e
 
 /- Publish `tmp` at `path` unless `path` already exists; `false` if the file system cannot link it. -/
-private def linkIfNew (tmp path : FilePath) : IO Bool := do
+def linkIfNew (tmp path : FilePath) : IO Bool := do
   try IO.FS.hardLink tmp path; return true
   catch
     | .alreadyExists .. => return true
@@ -37,7 +37,7 @@ publish it at `path` with an atomic hard link.  The link preserves the
 "do nothing if the file already exists" behaviour while ensuring that readers
 never observe a partially written file at `path`.
 -/
-private def writeNewFileAtomically
+def writeNewFileAtomically
   (path : FilePath) (write : IO.FS.Handle → IO Unit) : IO Unit := do
   if (← path.pathExists) then return
   let dir := path.parent.getD "."

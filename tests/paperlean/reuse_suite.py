@@ -52,6 +52,12 @@ VARIANTS = {
 ARTIFACTS = ["olean", "olean.server", "olean.private", "ilean", "c"]
 TIMEOUT = 600
 REPEATS = 3
+# Reuse is suspended in PaperLean on Lean v4.36.0 (`Lean.PaperLean.Speculation.reuse` is `false` whatever is asked, see its
+# docstring), so no run reuses, however it is asked: the comparison of every run with the oracle against one that reuses
+# nothing is then a comparison of two runs of Lean's own path (still a check of exit codes, messages and artifacts, and of
+# the stability of the suite's files), and "no file reused" is no failure. Set it to False when reuse is back on: the suite
+# then fails again if nothing was reused.
+REUSE_SUSPENDED = True
 # What `lean` prints for a finding of the oracle (`lean_paperlean_speculation_fail`), then it exits.
 ORACLE_FINDING = b"PaperLean: the reuse oracle found a difference:"
 # PaperLean's notice that a frontend that a test starts turns reuse off (`Lean.PaperLean.Speculation`).
@@ -181,7 +187,10 @@ def compare_all(pile, file, root):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count())
+    # (the CPUs this process may use, not the machine's: on a node of 192 CPUs where a job has 16, `os.cpu_count()`
+    # started 122 `lean` at once)
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    ap.add_argument("-j", "--jobs", type=int, default=cpus)
     ap.add_argument("--out", help="write one JSON line per run to this file")
     ap.add_argument("--files", help="only these files, comma-separated")
     ap.add_argument("piles", nargs="*", default=list(PILES))
@@ -224,7 +233,9 @@ def main():
     print(f"{runs} runs, {reused} with a reuse, {unstable} that vary without reuse, {transient} with a "
           f"transient difference, {findings} with a finding of the oracle, {signals} ended by a signal, "
           f"{bad} that differ")
-    return 1 if findings or signals or bad or not reused else 0
+    if REUSE_SUSPENDED and not reused:
+        print("(reuse is suspended: no run reused, so the runs with the oracle are runs of Lean's own path)")
+    return 1 if findings or signals or bad or (not reused and not REUSE_SUSPENDED) else 0
 
 
 if __name__ == "__main__":

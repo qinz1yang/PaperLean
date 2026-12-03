@@ -20,7 +20,7 @@ public structure BuildSessions (α : Type) where
 /-- Whether any run currently owns a resource of this kind. -/
 public def BuildSessions.any (self : BuildSessions α) : BaseIO Bool := return !(← self.entries.get).isEmpty
 
-private def sameRun (a b : BuildContext) : Bool :=
+def sameRun (a b : BuildContext) : Bool :=
   unsafe ptrEq a.registeredJobs b.registeredJobs
 
 public def BuildSessions.insert (self : BuildSessions α) (ctx : BuildContext) (value : α) : BaseIO Unit :=
@@ -56,12 +56,12 @@ public def BuildSessions.singleOr? (self : BuildSessions α) (standalone : Optio
 
 /-- A state cell guarded by Lean’s runtime mutex. Lake’s foundational modules need
 this primitive without importing the higher-level Std synchronization API into users. -/
-private opaque lockType : NonemptyType.{0}
+opaque lockType : NonemptyType.{0}
 public def RuntimeLock : Type := lockType.type
-private instance : Nonempty RuntimeLock := lockType.property
-@[export lean_io_basemutex_new, extern "lean_io_basemutex_new"] private opaque newLock : BaseIO RuntimeLock
-@[export lean_io_basemutex_lock, extern "lean_io_basemutex_lock"] private opaque lock (mutex : @& RuntimeLock) : BaseIO Unit
-@[export lean_io_basemutex_unlock, extern "lean_io_basemutex_unlock"] private opaque unlock (mutex : @& RuntimeLock) : BaseIO Unit
+instance : Nonempty RuntimeLock := lockType.property
+@[export lean_io_basemutex_new, extern "lean_io_basemutex_new"] opaque newLock : BaseIO RuntimeLock
+@[export lean_io_basemutex_lock, extern "lean_io_basemutex_lock"] opaque lock (mutex : @& RuntimeLock) : BaseIO Unit
+@[export lean_io_basemutex_unlock, extern "lean_io_basemutex_unlock"] opaque unlock (mutex : @& RuntimeLock) : BaseIO Unit
 
 public structure BuildMutex (α : Type) where private mk ::
   private gate : RuntimeLock

@@ -14,7 +14,7 @@ set_option genSizeOf false
 namespace Lean.PaperLean.ProofConversion
 open Lean Meta
 
-private def head? : Nat → Expr → Option Expr
+def head? : Nat → Expr → Option Expr
   | n+1, .app f _ => head? n f
   | 0, .app .. => none
   | _, e => some e
@@ -22,7 +22,7 @@ private def head? : Nat → Expr → Option Expr
 -- A direct theorem application whose result and expected type are applications of the same
 -- predicate to two different definitions. The syntactic filter also avoids opening binders on
 -- the usual tactic proofs, local hypotheses, and exact applications of the target predicate.
-private def direct? (ty val : Expr) (fuel := 32) : Option (Name × Name × Name) := do
+def direct? (ty val : Expr) (fuel := 32) : Option (Name × Name × Name) := do
   match fuel, ty, val with
   | n+1, .forallE _ _ tb _, .lam _ _ vb _ => direct? tb vb n
   | _, .app f (.app g _), .app v _ =>
@@ -32,11 +32,11 @@ private def direct? (ty val : Expr) (fuel := 32) : Option (Name × Name × Name)
     return (pred, right, proof)
   | _, _, _ => none
 
-private def piBody : Nat → Expr → Expr
+def piBody : Nat → Expr → Expr
   | n+1, .forallE _ _ b _ => piBody n b
   | _, e => e
 
-private structure Scan where
+structure Scan where
   fuel : Nat := 96
   reductions : Nat := 0
   -- The instantiated constant, including all universe levels.
@@ -44,13 +44,13 @@ private structure Scan where
   paths : Array (List Nat) := #[]
   exhausted : Bool := false
 
-private structure Nodes where
+structure Nodes where
   fuel : Nat
   seen : Std.HashSet Expr := {}
   names : NameSet := {}
 
 -- Charge each distinct syntax node once, including atoms. The elaborated terms are DAGs.
-private partial def visit (e : Expr) : StateM Nodes Bool := do
+partial def visit (e : Expr) : StateM Nodes Bool := do
   let s ← get
   if s.seen.contains e then return true
   if s.fuel == 0 then return false
@@ -63,20 +63,20 @@ private partial def visit (e : Expr) : StateM Nodes Bool := do
   | .mdata _ a | .proj _ _ a => visit a
   | _ => return true
 
-private def small (e : Expr) (limit : Nat) : Bool := (visit e).run' {fuel := limit}
+def small (e : Expr) (limit : Nat) : Bool := (visit e).run' {fuel := limit}
 
 -- Only the imported map of the current visibility is ready unconditionally. A generic
 -- environment lookup can wait on a local declaration or realization after an import miss.
-private def imported? (env : Environment) (n : Name) : Option ConstantInfo :=
+def imported? (env : Environment) (n : Name) : Option ConstantInfo :=
   Environment.findImported? (env.base.get env) n
 
-private def defn? (env : Environment) (n : Name) : Option DefinitionVal := do
+def defn? (env : Environment) (n : Name) : Option DefinitionVal := do
   if env.isImportedConst n then
     let some (.defnInfo d) := imported? env n | none
     return d
   ProofInputs.lookup env n
 
-private def deltaOnce? (e : Expr) : MetaM (Option Expr) := do
+def deltaOnce? (e : Expr) : MetaM (Option Expr) := do
   let some (.const n us) := head? 24 e | return none
   let some d := defn? (← getEnv) n | return none
   if !small d.value 1024 then return none
@@ -84,7 +84,7 @@ private def deltaOnce? (e : Expr) : MetaM (Option Expr) := do
 
 -- Traverse only corresponding application spines, with fixed limits. If one step on the
 -- right exposes the same abbreviation as on the left, compare its arguments without unfolding it.
-private partial def align (l r : Expr) (depth : Nat) (revPath : List Nat) : StateRefT Scan MetaM (Expr × Expr) := do
+partial def align (l r : Expr) (depth : Nat) (revPath : List Nat) : StateRefT Scan MetaM (Expr × Expr) := do
   if depth == 0 || l == r || !l.isApp || !r.isApp then return (l,r)
   let s ← get
   if s.fuel == 0 then
@@ -117,7 +117,7 @@ private partial def align (l r : Expr) (depth : Nat) (revPath : List Nat) : Stat
 
 -- The scan retains at most twelve paths, each at most five levels deep. Rebuild only
 -- those application spines, and require the same instantiated constant at every hit.
-private def maskPath (head f : Expr) : List Nat → Expr → Option Expr
+def maskPath (head f : Expr) : List Nat → Expr → Option Expr
   | [], e => do
     guard (e.getAppFn == head && e.getAppNumArgs <= 24)
     return mkAppN f e.getAppArgs
@@ -129,7 +129,7 @@ private def maskPath (head f : Expr) : List Nat → Expr → Option Expr
 
 -- Only abstract syntax is needed. Registering local instances would inspect binder
 -- types and could wait for the definition of an unfinished predecessor.
-private def withProofBinders (value : Expr) (k : Array Expr → Expr → MetaM α) : MetaM α :=
+def withProofBinders (value : Expr) (k : Array Expr → Expr → MetaM α) : MetaM α :=
   go #[] value
 where
   go (xs : Array Expr) : Expr → MetaM α
@@ -137,7 +137,7 @@ where
       withLocalDeclNoLocalInstanceUpdate n bi (t.instantiateRev xs) fun x => go (xs.push x) b
     | e => k xs (e.instantiateRev xs)
 
-private def build? (d : TheoremVal) (sig : ConstantInfo) : MetaM (Option Expr) := do
+def build? (d : TheoremVal) (sig : ConstantInfo) : MetaM (Option Expr) := do
   withProofBinders d.value fun xs body => do
     let target := (piBody xs.size d.type).instantiateRev xs
     let .const _ us := body.getAppFn | return none
@@ -174,17 +174,17 @@ private def build? (d : TheoremVal) (sig : ConstantInfo) : MetaM (Option Expr) :
     return some (← mkLambdaFVars xs (mkApp4 (mkConst ``Eq.mp [0]) inferred dest cert body))
 
 @[extern "lean_paperlean_trial_proofs"]
-private opaque trialProofs (env : Kernel.Environment) (maxHeartbeats maxRecDepth : USize)
+opaque trialProofs (env : Kernel.Environment) (maxHeartbeats maxRecDepth : USize)
     (decls : @& Array Declaration) (cancelTk? : @& Option IO.CancelToken) :
     Except Kernel.Exception Kernel.Environment
 
-private structure Closure where
+structure Closure where
   fuel : Nat := 8192
   pending : NameSet := {}
   done : NameSet := {}
   definitions : Array DefinitionVal := #[]
 
-private def uses? (type value : Expr) : StateM Closure (Option NameSet) := do
+def uses? (type value : Expr) : StateM Closure (Option NameSet) := do
   let (ok,nodes) := (do if ← visit type then visit value else return false).run
     {fuel := (← get).fuel}
   modify fun s => {s with fuel := nodes.fuel}
@@ -193,7 +193,7 @@ private def uses? (type value : Expr) : StateM Closure (Option NameSet) := do
 -- Never inspect an asynchronous predecessor. Replay only the ordinary, eagerly published,
 -- nonrecursive local definitions reachable from this proof. No premises are manufactured:
 -- each local definition is checked by the real kernel in dependency order.
-private partial def collect (env : Environment) (names : NameSet) :
+partial def collect (env : Environment) (names : NameSet) :
     StateM Closure Bool := do
   for n in names do
     if env.isImportedConst n || (← get).done.contains n then continue
@@ -209,7 +209,7 @@ private partial def collect (env : Environment) (names : NameSet) :
       definitions := s.definitions.push d}
   return true
 
-private def closure? (env : Environment) (d : TheoremVal) : Option (Array DefinitionVal) := do
+def closure? (env : Environment) (d : TheoremVal) : Option (Array DefinitionVal) := do
   let (ok,s) := (do
     let some roots ← uses? d.type d.value | return false
     -- Unfolding an imported body can expose a sorry at this theorem for the first time.
@@ -220,7 +220,7 @@ private def closure? (env : Environment) (d : TheoremVal) : Option (Array Defini
   guard ok
   return s.definitions
 
-private def candidate? (d : TheoremVal) (pred right proof : Name) : MetaM (Option TheoremVal) := do
+def candidate? (d : TheoremVal) (pred right proof : Name) : MetaM (Option TheoremVal) := do
   let env ← getEnv
   -- A module may export a theorem signature as an axiom. Inspect the type only.
   -- Avoid querying any pending local proof on the fast rejection path.

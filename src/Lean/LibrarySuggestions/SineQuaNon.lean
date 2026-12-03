@@ -127,7 +127,7 @@ We select theorems in a priority order, where the priority is `1.5 ^ (trigger de
 
 The `1.5` factor could be tuned.
 -/
-private partial def sineQuaNonWithFilter (names : NameSet) (maxSuggestions : Nat)
+partial def sineQuaNonWithFilter (names : NameSet) (maxSuggestions : Nat)
     (depthFactor frequencyWeight : Float) (accept : Name → MetaM Bool) :
     MetaM (Array Suggestion) := do
   let denyList := triggerDenyListExt.getState (← getEnv)

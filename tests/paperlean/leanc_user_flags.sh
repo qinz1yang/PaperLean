@@ -5,8 +5,8 @@
 # `getLinkerFlags'`) are official Lean's: PaperLean's build options (profile use, LTO, BOLT relocations,
 # any CPU-specific code generation) are for the toolchain itself only, so a plain `lake build` of a user's
 # executable generates official Lean's code.
-OFFICIAL=${OFFICIAL_LEAN_TOOLCHAIN:-$HOME/.elan/toolchains/leanprover--lean4---v4.35.0-rc3}
-[ -x "$OFFICIAL/bin/lean" ] || fail "official Lean 4.35.0-rc3 is not at $OFFICIAL (set OFFICIAL_LEAN_TOOLCHAIN to where it is)"
+OFFICIAL=${OFFICIAL_LEAN_TOOLCHAIN:-$HOME/.elan/toolchains/leanprover--lean4---v4.36.0}
+[ -x "$OFFICIAL/bin/lean" ] || fail "official Lean v4.36.0 is not at $OFFICIAL (set OFFICIAL_LEAN_TOOLCHAIN to where it is)"
 cd "$TMP_DIR"
 cat > Flags.lean <<'END'
 import Lean

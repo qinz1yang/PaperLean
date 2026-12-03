@@ -20,7 +20,9 @@ run_cmd do
       withScope (fun s => { s with opts := s.opts.setBool `Elab.async async }) do
         let terminal := mkNode ``Parser.Command.eoi #[]
         withReader (fun ctx => { ctx with snap? := none }) do
-          runLintersAsync terminal #[]
+          -- (v4.36.0 runs the command linters, then the module linters of the module's commands, apart)
+          runLintersAsync terminal
+          runModuleLintersAsync #[terminal]
         let tasks := (← get).codeQualityEntryTasks
         unless tasks.size == 2 do throwError "missing linter result tasks"
         -- The module result must contain the same metric in synchronous and asynchronous mode.

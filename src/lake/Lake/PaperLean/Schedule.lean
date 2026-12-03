@@ -16,7 +16,7 @@ import Std.Data.HashSet.Basic
 Critical-path-first order of compiles for builds under `paperlean` commands (`accelerated`). Lake
 compiles a module as soon as its imports are built, in the order in which modules become ready. Here
 a module that compiles first waits for one of as many slots as Lean's task manager has threads
-(`Lake.Module.recBuildLean`), and a slot that becomes free goes to the module with the longest path
+(`Lake.Module.recBuildElabArts`), and a slot that becomes free goes to the module with the longest path
 from it to the end of the build (its bottom level): through the modules that import it, in the import
 graph that the build has read so far (`noteModule`), with the compile times that earlier builds
 recorded (`.lake/paperlean-times.paperlean`), or else estimates from the sizes of their sources. The
@@ -46,7 +46,7 @@ abbrev Key := Name × Name
 @[inline] def keyOf (mod : Module) : Key := (mod.pkg.keyName, mod.name)
 
 /-- The name of `mod` in the record of compile times. -/
-private def recordName (mod : Module) : String := s!"{mod.pkg.baseName}/{mod.name}"
+def recordName (mod : Module) : String := s!"{mod.pkg.baseName}/{mod.name}"
 
 /-- A change to the graph, applied by `drain`. -/
 inductive Event where
@@ -113,25 +113,25 @@ public structure Session where
 
 /-- A queue is freshly allocated for each Lake runner. A custom job can also replace
 the workspace in its build context; in that case it uses ordinary Lake scheduling. -/
-private initialize sessions : BuildSessions Session ← BuildSessions.new
-private initialize standalone : IO.Ref Session ← IO.mkRef {}
+initialize sessions : BuildSessions Session ← BuildSessions.new
+initialize standalone : IO.Ref Session ← IO.mkRef {}
 
 /-- Returns the scheduler that registered this job, or an inactive session. -/
 public def sessionFor (ctx : BuildContext) : BaseIO Session := do
   return (← sessions.find? ctx).getD {}
 
 /-- The legacy standalone API can also observe an unambiguous active workspace build. -/
-private def currentSession : BaseIO Session := do
+def currentSession : BaseIO Session := do
   return (← sessions.singleOr? (some (← standalone.get))).getD {}
 
 /-- The first line of the record: its format, and the version and build of PaperLean and Lean's
 commit that wrote it. -/
-private def header : String :=
+def header : String :=
   s!"paperlean-times 2 {Lean.PaperLean.version}+{Lean.PaperLean.build} {Lean.githash}"
 
 /-- The compile times that `text` records, if this build wrote it: `header`, then a line per module
 with the time (ms) and `recordName`. -/
-private def parseTimes (text : String) : Std.HashMap String Nat := Id.run do
+def parseTimes (text : String) : Std.HashMap String Nat := Id.run do
   let lines := text.split '\n' |>.toStringList
   if lines.head? != some header then return {}
   let mut out := {}
@@ -146,14 +146,14 @@ private def parseTimes (text : String) : Std.HashMap String Nat := Id.run do
 public def recordFile (wsDir : FilePath) : FilePath := wsDir / ".lake" / "paperlean-times.paperlean"
 
 /-- The number of threads of Lean's task manager (`LEAN_NUM_THREADS`, else the hardware's). -/
-private def poolSize : BaseIO Nat := do
+def poolSize : BaseIO Nat := do
   if let some n := (← IO.getEnv "LEAN_NUM_THREADS").bind (·.toNat?) then
     if n > 0 then return n
   return max 1 (System.Platform.Internal.getHardwareConcurrency ()).toNat
 
 /-- Starts scheduling at the start of a build of the workspace in `wsDir` under a `paperlean` command
 (`accelerated`). -/
-private def newSession (wsDir : FilePath) : BaseIO Session := do
+def newSession (wsDir : FilePath) : BaseIO Session := do
   unless ← accelerated do return {}
   if (← IO.getEnv "PAPERLEAN_SCHEDULE") == some "0" then return {}
   let slots ← match (← IO.getEnv "PAPERLEAN_SCHEDULE_SLOTS").bind (·.toNat?) with
@@ -176,9 +176,9 @@ public def Session.active (session : Session) : Bool := session.state?.isSome
 
 /-- The estimated compile time (ms) of a module whose source has `bytes` bytes, by a fit to the
 compile times of Mathlib's modules. -/
-private def estimate (bytes : Nat) : Nat := 390 + bytes * 43 / 1000
+def estimate (bytes : Nat) : Nat := 390 + bytes * 43 / 1000
 
-private def nodeOf (k : Key) (s : State) : Nat × State :=
+def nodeOf (k : Key) (s : State) : Nat × State :=
   match s.index[k]? with
   | some i => (i, s)
   | none =>
@@ -192,13 +192,13 @@ private def nodeOf (k : Key) (s : State) : Nat × State :=
 
 /-- Adds module `j` to `coming` if it is about to ask for a slot: it has a job, which has not asked
 for one and is not done, and all of its imports are done, one of which compiled. -/
-private def checkComing (j : Nat) (s : State) : State :=
+def checkComing (j : Nat) (s : State) : State :=
   if s.registered[j]! && s.missing[j]! == 0 && s.importsCompiled[j]! && !s.done[j]! &&
       !s.requested[j]! then
     { s with coming := s.coming.insert j }
   else s
 
-private def apply (s : State) : Event → State
+def apply (s : State) : Event → State
   | .note k imports w => Id.run do
     let (i, s) := nodeOf k s
     if s.weight[i]!.isSome then return s
@@ -230,13 +230,13 @@ private def apply (s : State) : Event → State
     return s
 
 /-- Applies the events not applied yet. -/
-private def drain (s : State) : State :=
+def drain (s : State) : State :=
   if s.events.isEmpty then s else
   let events := s.events
   events.foldr (fun e s => apply s e) { s with events := [] }
 
 /-- Runs `f` on the state of this build unless there is none or it is closed. -/
-@[inline] private def Session.update (session : Session) (f : State → α × State) (dflt : α) : BaseIO α := do
+@[inline] def Session.update (session : Session) (f : State → α × State) (dflt : α) : BaseIO α := do
   let some m := session.state? | return dflt
   m.modifyGet fun s => if s.closed then (dflt, s) else f s
 
@@ -251,13 +251,13 @@ public def Session.noteModule {α : Type} (session : Session) (mod : Module) (im
     let w := s.times[recordName mod]?.getD (estimate bytes)
     ((), { s with events := .note (keyOf mod) (imports.map keyOf) w :: s.events })
 
-/-- Records that the module `mod` has a job in this build (`Lake.Module.recBuildLean`), which
+/-- Records that the module `mod` has a job in this build (`Lake.Module.recBuildElabArts`), which
 `settleAfter` settles. -/
 public def Session.register (session : Session) (mod : Module) : BaseIO Unit := do
   session.update (dflt := ()) fun s => ((), { s with events := .registered (keyOf mod) :: s.events })
 
 /-- The bottom level of module `i`: its time plus the longest bottom level of its importers. -/
-private partial def levelOf (weight : Array (Option Nat)) (importers : Array (Array Nat)) (i : Nat) :
+partial def levelOf (weight : Array (Option Nat)) (importers : Array (Array Nat)) (i : Nat) :
     StateM (Array Nat) Nat := do
   let m := (← get)[i]!
   if m > 0 then return m - 1
@@ -271,14 +271,14 @@ private partial def levelOf (weight : Array (Option Nat)) (importers : Array (Ar
   return l
 
 /-- What `assign` did with a slot. -/
-private inductive Assigned where
+inductive Assigned where
   | free
   | granted (p : IO.Promise Unit)
   | kept (i : Nat)
 
 /-- Gives a slot that became free to the candidate with the longest bottom level: a waiting module,
 or a coming one for which no slot was kept before, for which it is kept (in the drained state). -/
-private def assign (s : State) : Assigned × State := Id.run do
+def assign (s : State) : Assigned × State := Id.run do
   let candidates := s.coming.fold (init := #[]) fun c i =>
     if s.kept.contains i || s.wasKept[i]! then c else c.push i
   if s.waiting.isEmpty && candidates.isEmpty then return (.free, { s with free := s.free + 1 })
@@ -311,7 +311,7 @@ private def assign (s : State) : Assigned × State := Id.run do
 
 /-- Assigns `n` slots that became free: the promises of the modules that got one, and the modules for
 which one is kept. -/
-private def assignFreed (n : Nat) (s : State) : (Array (IO.Promise Unit) × Array Nat) × State :=
+def assignFreed (n : Nat) (s : State) : (Array (IO.Promise Unit) × Array Nat) × State :=
   if s.paused then
     ((#[], #[]), { s with free := s.free + n })
   else
@@ -330,7 +330,7 @@ private def assignFreed (n : Nat) (s : State) : (Array (IO.Promise Unit) × Arra
 
 mutual
 /-- Resolves the promises of `assignFreed` and ends the keeping of slots after `keepFor`. -/
-private partial def wake (m : IO.Ref State) : Array (IO.Promise Unit) × Array Nat → BaseIO Unit
+partial def wake (m : IO.Ref State) : Array (IO.Promise Unit) × Array Nat → BaseIO Unit
   | (ps, kept) => do
     for p in ps do p.resolve ()
     for i in kept do
@@ -339,7 +339,7 @@ private partial def wake (m : IO.Ref State) : Array (IO.Promise Unit) × Array N
         expire m i
 
 /-- Ends keeping a slot for the module `i` if it is still kept. -/
-private partial def expire (m : IO.Ref State) (i : Nat) : BaseIO Unit := do
+partial def expire (m : IO.Ref State) (i : Nat) : BaseIO Unit := do
   let r ← m.modifyGet fun s =>
     if !s.closed && s.kept.contains i then assignFreed 1 { drain s with kept := s.kept.erase i }
     else ((#[], #[]), s)
@@ -384,7 +384,7 @@ public def Session.resume (session : Session) : BaseIO Unit := do
 
 /-- Settles the module `k` whose job ended, successfully if `ok`: gives back its slot and one kept for
 it to other modules. -/
-private def settle (m : IO.Ref State) (k : Key) (ok : Bool) : BaseIO Unit := do
+def settle (m : IO.Ref State) (k : Key) (ok : Bool) : BaseIO Unit := do
   let r ← m.modifyGet fun s => Id.run do
     if s.closed then return ((#[], #[]), s)
     let (freed, i) := match s.index[k]? with
@@ -428,7 +428,7 @@ public def Session.compiled (session : Session) (mod : Module) (ms : Nat) : Base
 /-- Ends scheduling at the end of the build: closes the state, lets modules still waiting (whose jobs
 the build did not wait for) go on, and writes the compile times measured, with those of earlier
 builds. -/
-private def Session.close (session : Session) : BaseIO Unit := do
+def Session.close (session : Session) : BaseIO Unit := do
   let some m := session.state? | return
   let s ← m.modifyGet fun s => (s, { s with closed := true, waiting := #[] })
   for (_, p) in s.waiting do p.resolve ()

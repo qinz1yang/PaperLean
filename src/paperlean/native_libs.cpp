@@ -35,12 +35,14 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #endif
 #include "runtime/object.h"
 #include "runtime/object_ref.h"
+#include "runtime/flet.h"
 #include "runtime/io.h"
 #include "runtime/thread.h"
 #include "runtime/exception.h"
 #include "runtime/sstream.h"
 #include "util/name.h"
 #include "paperlean/fast_import.h"
+#include "paperlean/name_string.h"
 #include "paperlean/olean_pack.h"
 #include "paperlean/side_file.h"
 #include "paperlean/side_file_output.h"
@@ -129,13 +131,17 @@ extern "C" obj_res lean_paperlean_const_module_name(obj_arg env, obj_arg n);
 extern "C" uint8 lean_paperlean_is_meta_const(obj_arg env, obj_arg n);
 extern "C" uint8 lean_paperlean_imported_has_init(obj_arg env, obj_arg n, uint32 idx);
 extern "C" obj_res lean_paperlean_native_import_info(obj_arg env, obj_arg opts);
+extern "C" obj_res lean_paperlean_toolchain_module_data_differs(obj_arg data, obj_arg w);
+extern "C" obj_res lean_paperlean_any_interpreted_mod_inits(obj_arg w);
+extern "C" obj_res lean_paperlean_native_init_decls(obj_arg env, obj_arg mod_idx);
 extern "C" obj_res lean_paperlean_import_packages(obj_arg env);
 extern "C" obj_res lean_paperlean_module_init_symbol(obj_arg env, obj_arg idx);
 extern "C" LEAN_EXPORT obj_res lean_paperlean_load_native_libs(b_obj_arg env, b_obj_arg opts);
 
 namespace {
 constexpr char g_native_kind[] = "native-lib";
-constexpr uint32_t g_native_format = 6;
+// (7: the declarations of a module whose native code the interpreter is not given, `native_interp`)
+constexpr uint32_t g_native_format = 7;
 constexpr uint64_t g_max_manifest_size = uint64_t(1) << 30;
 // The most modules of each kind that an import tells the summary of a build about.
 constexpr size_t g_max_by_import = 100;
@@ -155,6 +161,8 @@ constexpr char g_not_usable[] = "here\tits library's code cannot be used in this
 constexpr char g_import_not_used[] = "here\tthis import does not use all of what it imports";
 constexpr char g_order[] = "here\tits initializers would run in another order";
 constexpr char g_mixed[] = "here\tit has `[init]` declarations of both phases";
+constexpr char g_scalar_init[] =
+    "always\tit has an `[init]` declaration of a type that is not an object (a scalar, say), whose native store is not seen when it happens";
 constexpr char g_no_runtime_init[] = "here\tan import does not run its runtime initializer, which its `meta` code needs";
 // What it tells about a module whose native code something else loaded, whatever `paperlean prepare` said.
 constexpr char g_loaded[] = "loaded";
@@ -167,12 +175,24 @@ struct native_header {
     file_identity lib;
     native_string lib_path;     // absolute, or relative to the manifest's directory
     uint64_t modules_off, parts_off, deps_off, strings_off, strings_size;
+    uint64_t interps_off;       // after the deps, before the strings
+    uint32_t num_interps, unused;
 };
 struct native_module {
     native_string name;
     uint64_t name_hash;         // `Name.hash`
     uint32_t first_part, num_parts;
-    uint32_t flags, unused;     // `native_*`
+    uint32_t flags;             // `native_*`
+    uint32_t first_interp, num_interps, unused;
+};
+// A declaration of a module whose native code the interpreter is not given, though the module's is used
+// (`ModuleNativeData.interpretOnly`): it can reach a closed term whose evaluation panics. Native code
+// evaluates a closed term once per process, at its first use (`EmitC`'s `lean_once_cell_t`), the
+// interpreter once per run: interpreted, it panics as often as official Lean's interpreter does. Native
+// code of the library does not reach these declarations (`Lean.PaperLean.interpretOnlySet`).
+struct native_interp {
+    native_string name;         // `name_key` (= `Lean.PaperLean.nameKey`)
+    uint64_t unused;
 };
 // Its runtime initializer runs `[init]` declarations.
 constexpr uint32_t native_runtime_init_runs = 1;
@@ -209,6 +229,56 @@ uint64_t native_checksum(native_header hdr, char const * body, size_t size) {
     return side_file_checksum(body, size, side_file_checksum(&hdr, sizeof(hdr)));
 }
 
+// `Lean.PaperLean.nameKey`: the components of `n` from its root, each `s` and the hexadecimal digits of its
+// UTF-8 bytes, or `n` and its decimal digits, separated by `.`; a text that names one name only.
+void name_key(name const & n, std::string & out) {
+    if (n.is_anonymous()) return;
+    name const & p = n.get_prefix();
+    if (!p.is_anonymous()) {
+        name_key(p, out);
+        out += '.';
+    }
+    if (n.is_string()) {
+        static char const hex[] = "0123456789abcdef";
+        string_ref const & s = n.get_string();
+        out += 's';
+        for (size_t i = 0; i < s.num_bytes(); i++) {
+            unsigned char c = static_cast<unsigned char>(s.data()[i]);
+            out += hex[c >> 4];
+            out += hex[c & 15];
+        }
+    } else {
+        out += 'n';
+        out += n.get_numeral().to_std_string();
+    }
+}
+inline std::string name_key(name const & n) {
+    std::string s;
+    name_key(n, s);
+    return s;
+}
+
+// The interpret-only declarations of a module (`native_interp`), by `name_key`, sorted.
+struct interp_set {
+    std::vector<std::string> names;
+    bool contains(b_obj_arg fn) const {
+        return std::binary_search(names.begin(), names.end(), name_key(name(fn, true)));
+    }
+};
+// Whether `fn` is one of `set`'s, if there is one.
+inline bool interpret_only(std::shared_ptr<interp_set const> const & set, b_obj_arg fn) {
+    return set && set->contains(fn);
+}
+
+// A regular `[init]` declaration of a module whose native initializer stores its value: its name (held), the address
+// of the native global, its IR type (`ir_types.h` `type`) and whether it is `meta` (initialized by the `meta`
+// initializer, or the one for all phases; the others by the runtime one, or the one for all phases).
+struct init_value_decl {
+    object * decl;
+    void * addr;
+    uint8_t type;
+    bool meta;
+};
 // A module of these libraries whose initializers an import may run.
 struct native_init {
     int32_t lib;
@@ -216,6 +286,10 @@ struct native_init {
     std::string init_name;      // its initializer for all phases (`mkModuleInitializationFunctionName`)
     bool meta_only;             // only the module's `meta` code is used
     std::vector<std::pair<uint32_t, content_hash>> files;  // `packed_module_files`
+    std::shared_ptr<interp_set const> interp;  // its declarations that are interpreted all the same
+    // its regular `[init]` declarations with a value (`Lean.PaperLean.nativeInitDecls`): what its native initializers
+    // store, which `begin_native_initializer` makes visible to the interpreter by name as each is stored
+    std::vector<init_value_decl> values;
 };
 // The imports of the environment being finalized on this thread (`lean_paperlean_env_imports_id`),
 // the module initializers of these libraries that its finalization may run, if it uses any, and the
@@ -236,10 +310,11 @@ std::atomic<uint64_t> g_finalizations{0};
 // The modules whose native initializers ran in this process, with the library, `meta_only` and
 // files of that import and the finalization that ran them, and the names of their initializers.
 // Later imports run none of their initializers, whichever phase they ask for, as Lean's interpreter
-// runs those of a module at most once (`runInitAttrForMod`): a module of the same files keeps its
-// native code, as code loaded with `--load-dynlib` does, one of other files keeps the values of its
-// `[init]` declarations, which the interpreter keeps by name, and its other code is interpreted.
-// (`g_libs_mutex`)
+// runs those of a module at most once (`runInitAttrForMod`), and use no code of these libraries
+// (`lean_paperlean_load_native_libs`); the values of the `[init]` declarations that these
+// initializers stored are in the interpreter's table, by name (`begin_native_initializer`), where
+// Lean looks them up, whatever module of a later import declares that name; the module's code is
+// interpreted. (`g_libs_mutex`)
 struct initialized_module {
     int32_t lib;
     bool meta_only;
@@ -255,6 +330,12 @@ lean_object * already_initialized(uint8_t) { return lean_io_result_mk_ok(lean_bo
 
 // The prefixes of a module's initializers (`mkModuleInitializationPrefix`).
 constexpr char const * g_init_prefixes[] = { "", "runtime_", "meta_" };
+
+// The module data and the IR module data (`ImportedModule.irData?`) of the import being finalized on this thread
+// (`Lean.PaperLean.noteImportIR` before its finalization, which runs `loadNativeLibs`, `forgetImportIR` after it). Not
+// held: the import keeps them alive meanwhile, and an import's regions may be freed later, with what is in them.
+thread_local object * g_noted_mods = nullptr;
+thread_local object * g_noted_ir = nullptr;
 
 lean_object * imports_id(b_obj_arg env) {
     lean_inc(env);
@@ -296,8 +377,12 @@ struct native_modules {
     std::vector<int32_t> lib_of;
     std::vector<bool> meta_only;
     std::vector<int32_t> init_lib;
+    std::vector<std::shared_ptr<interp_set const>> interp;  // per module, its interpret-only declarations
 };
 std::unordered_map<lean_object *, native_modules> * g_native_modules = new std::unordered_map<lean_object *, native_modules>();
+// Held by `lean_paperlean_load_native_libs` from its check whether an earlier import used these libraries until it has
+// recorded its own use (`g_native_modules`).
+std::mutex g_native_import_mutex;
 
 int32_t owner_of(uintptr_t a) {
     std::shared_lock<std::shared_mutex> lock(g_libs_mutex);
@@ -431,6 +516,15 @@ struct manifest {
     native_module const * modules() const { return reinterpret_cast<native_module const *>(data.data() + hdr.modules_off); }
     native_part const * parts() const { return reinterpret_cast<native_part const *>(data.data() + hdr.parts_off); }
     native_string const * deps() const { return reinterpret_cast<native_string const *>(data.data() + hdr.deps_off); }
+    native_interp const * interps() const { return reinterpret_cast<native_interp const *>(data.data() + hdr.interps_off); }
+    // the interpret-only declarations of its module `mm`, or none
+    std::shared_ptr<interp_set const> interp_of(native_module const & mm) const {
+        if (mm.num_interps == 0) return nullptr;
+        auto s = std::make_shared<interp_set>();
+        for (uint32_t j = 0; j < mm.num_interps; j++) s->names.push_back(str(interps()[mm.first_interp + j].name));
+        std::sort(s->names.begin(), s->names.end());
+        return s;
+    }
     std::string str(native_string s) const { return std::string(data.data() + hdr.strings_off + s.off, s.len); }
     // a recorded path: absolute, or relative to the manifest's directory
     std::string path_of(native_string s) const {
@@ -483,7 +577,8 @@ bool read_manifest(manifest & m, char const *& why) {
     if (hdr.modules_off != sizeof(hdr) || hdr.strings_off > size || hdr.strings_size != size - hdr.strings_off ||
         !table(hdr.modules_off, hdr.num_modules, sizeof(native_module), hdr.parts_off) ||
         !table(hdr.parts_off, hdr.num_parts, sizeof(native_part), hdr.deps_off) ||
-        !table(hdr.deps_off, hdr.num_deps, sizeof(native_string), hdr.strings_off)) {
+        !table(hdr.deps_off, hdr.num_deps, sizeof(native_string), hdr.interps_off) ||
+        !table(hdr.interps_off, hdr.num_interps, sizeof(native_interp), hdr.strings_off)) {
         why = "corrupt (bad tables)";
         return false;
     }
@@ -496,7 +591,8 @@ bool read_manifest(manifest & m, char const *& why) {
     native_part const * parts = m.parts();
     for (uint32_t i = 0; i < hdr.num_modules; i++) {
         native_module const & mm = mods[i];
-        if (!str_ok(mm.name) || mm.first_part > hdr.num_parts || mm.num_parts > hdr.num_parts - mm.first_part) {
+        if (!str_ok(mm.name) || mm.first_part > hdr.num_parts || mm.num_parts > hdr.num_parts - mm.first_part ||
+            mm.first_interp > hdr.num_interps || mm.num_interps > hdr.num_interps - mm.first_interp) {
             why = "corrupt (bad modules)";
             return false;
         }
@@ -510,6 +606,8 @@ bool read_manifest(manifest & m, char const *& why) {
     }
     for (uint32_t i = 0; i < hdr.num_deps; i++)
         if (!str_ok(m.deps()[i])) { why = "corrupt (bad strings)"; return false; }
+    for (uint32_t i = 0; i < hdr.num_interps; i++)
+        if (!str_ok(m.interps()[i].name)) { why = "corrupt (bad strings)"; return false; }
     return true;
 }
 
@@ -620,7 +718,7 @@ bool of_dependency(char const * built, object * packages, size_t x) {
 }
 
 void note_by_import(by_import_notes & notes, object * names, size_t x, char const * why) {
-    if (notes.size() <= g_max_by_import) notes.push_back({ name(lean_array_get_core(names, x), true).to_string(), why });
+    if (notes.size() <= g_max_by_import) notes.push_back({ paperlean_name_string(name(lean_array_get_core(names, x), true)), why });
 }
 
 // What an import tells about its module `x`, of `names` and `datas`, that no manifest lists. A module
@@ -649,6 +747,118 @@ void write_by_import(by_import_notes const & notes, by_import_notes const & load
     if (!written) side_file_warning("warning: the summary of this build lacks an import: '%s' cannot be written\n", stats);
 }
 
+// Whether the import has the module `mod` from one unchanged packed module, both its data `data` and the module data
+// `ir` that it uses for the module's IR (`ImportedModule.irData?`: the `.olean` again, or an IR part, which explicit
+// artifacts may take from other files than the `.olean` parts): `packed_module_files` for each, the same files, which
+// `files` gets. `false` without `ir` (the import noted none) or if they disagree: the module's native code is then not
+// used, and the interpreter runs the IR that the import has.
+bool bound_module_files(b_obj_arg mod, b_obj_arg data, b_obj_arg ir, std::vector<std::pair<uint32_t, content_hash>> & files) {
+    if (!ir || !packed_module_files(mod, data, files)) return false;
+    if (ir == data) return true;
+    std::vector<std::pair<uint32_t, content_hash>> ir_files;
+    return packed_module_files(mod, ir, ir_files) && ir_files == files;
+}
+
+// Whether the native code of `mod`, a module of a toolchain library (Lake's, say) that no manifest describes, can
+// do what interpreting it would not (`Lean.PaperLean.toolchainModuleDataDiffers`), decided from complete evidence
+// that is bound to what the import has, its part `data` of the module's data. The module must come from a pack
+// whose copy of its files is unchanged (`packed_module_files`) and was taken from `lib_dir`, the directory of the
+// toolchain libraries whose code it is, and that copy must hold all of its `.olean` parts: the `.olean`, and for a
+// `module` also the `.olean.server` and the `.olean.private`, which hold the attribute entries of its private
+// declarations (a private `@[extern]`, say); the decision reads all of them, whatever part the import holds (only
+// the IR of a `module`'s private import, only the exported part at the exported level). Otherwise the module is
+// taken to differ, and its native code is not used. The verdict is kept per process for the module, `lib_dir` and
+// the contents of all of the module's files.
+bool toolchain_module_differs(b_obj_arg mod, b_obj_arg data, b_obj_arg ir, std::string const & lib_dir) {
+    std::vector<std::pair<uint32_t, content_hash>> files;
+    std::vector<std::pair<uint32_t, object *>> parts;
+    std::string root;
+    bool is_module = false;
+    if (lib_dir.empty() || !bound_module_files(mod, data, ir, files) ||
+        !packed_module_olean_parts(mod, data, parts, root, is_module))
+        return true;
+    // (the verdict for the module's files, the directory they were packed from and `lib_dir`, decided once)
+    std::string key = paperlean_name_string(name(mod, true));
+    key += '\0';
+    key += lib_dir;
+    key += '\0';
+    key += root;
+    for (auto const & f : files)
+        key += "\n" + std::to_string(f.first) + ":" + std::to_string(f.second.lo) + ":" + std::to_string(f.second.hi);
+    static std::mutex cache_mutex;
+    static auto * cache = new std::unordered_map<std::string, bool>();
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        auto it = cache->find(key);
+        if (it != cache->end()) return it->second;
+    }
+    bool differs = true;
+    // (all of a toolchain's modules have the same root: canonical once per process)
+    static auto * canon_of = new std::unordered_map<std::string, std::string>();
+    std::string canon;
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        auto it = canon_of->find(root);
+        if (it != canon_of->end()) canon = it->second;
+    }
+    if (canon.empty() && canonical_path(root, canon)) {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        canon_of->emplace(root, canon);
+    }
+    uint32_t kinds = 0;
+    for (auto const & pt : parts) kinds |= 1u << pt.first;
+    uint32_t want = is_module ? ((1u << file_olean) | (1u << file_olean_server) | (1u << file_olean_private))
+                              : (1u << file_olean);
+    if (!canon.empty() && canon == lib_dir && kinds == want && parts.size() == (is_module ? 3u : 1u)) {
+        // (the parts are persistent objects of the pack)
+        object * arr = lean_alloc_array(parts.size(), parts.size());
+        for (size_t i = 0; i < parts.size(); i++) lean_array_set_core(arr, i, parts[i].second);
+        object * r = lean_paperlean_toolchain_module_data_differs(arr, lean_io_mk_world());
+        differs = !lean_io_result_is_ok(r) || lean_unbox(lean_io_result_get_value(r));
+        lean_dec(r);
+    }
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    cache->emplace(key, differs);
+    return differs;
+}
+
+// The IR type of an `[init]` declaration of `Lean.PaperLean.nativeInitDecls`: the constructor index of `IRType`,
+// which is `ir_types.h`'s `type`.
+uint8_t init_decl_type(object * e) { return static_cast<uint8_t>(lean_unbox(cnstr_get(cnstr_get(cnstr_get(e, 1), 1), 0))); }
+
+// Whether one of `decls` (`Lean.PaperLean.nativeInitDecls`) has a type whose native store the initializer does not
+// follow with `lean_mark_persistent` (`EmitC` `emitMarkPersistent`: only `IRType.isObj`, i.e. `object`, `tobject`,
+// `tagged`, `void`): a scalar (whose global would not even tell afterwards whether it was stored: a stored `0` is the
+// global's `0` before), `erased`, a `struct` or a `union`.
+bool has_scalar_init(object * decls) {
+    for (size_t i = 0; i < array_size(decls); i++) {
+        uint8_t t = init_decl_type(lean_array_get_core(decls, i));
+        if (t != 7 && t != 8 && t != 12 && t != 13) return true;
+    }
+    return false;
+}
+
+// `decls`, the regular `[init]` declarations with a value of a module whose code is in the library `lib`
+// (`Lean.PaperLean.nativeInitDecls`, `native_init::values`), each with the address of its native global there, which
+// `dlsym(RTLD_DEFAULT, ...)` finds as the interpreter does (`lookup_symbol_in_cur_exe`); one found elsewhere or not at
+// all is left out (the interpreter would not use that address either).
+std::vector<init_value_decl> init_values(object * decls, int32_t lib) {
+    std::vector<init_value_decl> out;
+    for (size_t i = 0; i < array_size(decls); i++) {
+        // `Name × String × UInt8 × Bool`
+        object * e = lean_array_get_core(decls, i);
+        object * rest = cnstr_get(e, 1);
+        object * rest2 = cnstr_get(rest, 1);
+        void * addr = dlsym(RTLD_DEFAULT, lean_string_cstr(cnstr_get(rest, 0)));
+        if (!addr || owner_of(reinterpret_cast<uintptr_t>(addr)) != lib) continue;
+        object * decl = cnstr_get(e, 0);
+        lean_inc(decl);
+        out.push_back({ decl, addr, static_cast<uint8_t>(lean_unbox(cnstr_get(rest2, 0))),
+                        lean_unbox(cnstr_get(rest2, 1)) != 0 });
+    }
+    return out;
+}
+
 // The library whose native code the interpreter uses for each imported module of `env` for `opts`,
 // whether only for its `meta` declarations, and the module initializers that the import may run
 // natively.
@@ -675,6 +885,10 @@ bool verify(b_obj_arg env, b_obj_arg opts, char const * list, native_modules & m
     size_t n = array_size(names);
     if (import_timing_enabled()) import_timing_mark("native.info");
     if (array_size(datas) != n) return false;
+    // the IR module data that this import uses for each module (`noteImportIR`); none noted: nothing is verified
+    object * irs = g_noted_mods == datas && g_noted_ir && lean_is_array(g_noted_ir) && array_size(g_noted_ir) == n
+        ? g_noted_ir : nullptr;
+    auto ir_of = [&](size_t idx) -> object * { return irs ? lean_array_get_core(irs, idx) : nullptr; };
     auto init_name = [&](size_t idx) { return lean_string_cstr(lean_array_get_core(init_names, idx)); };
     std::unordered_multimap<uint64_t, uint32_t> by_hash;
     for (size_t i = 0; i < n; i++) by_hash.emplace(lean_name_hash(lean_array_get_core(names, i)), static_cast<uint32_t>(i));
@@ -697,6 +911,7 @@ bool verify(b_obj_arg env, b_obj_arg opts, char const * list, native_modules & m
     std::vector<int32_t> verified_by(n, -1);
     std::vector<uint32_t> init_flags(n, 0);
     std::vector<std::vector<std::pair<uint32_t, content_hash>>> files_of(n);
+    std::vector<std::shared_ptr<interp_set const>> interp_by(n);
     // whether a manifest lists the module, verified or not: its code is then in that library too
     std::vector<bool> listed(n, false);
     std::vector<std::pair<uint32_t, content_hash>> files;
@@ -709,12 +924,13 @@ bool verify(b_obj_arg env, b_obj_arg opts, char const * list, native_modules & m
                 uint32_t idx = it->second;
                 if (verified_by[idx] >= 0) continue;
                 object * nm = lean_array_get_core(names, idx);
-                if (name(nm, true).to_string() != m.str(mm.name)) continue;
+                if (paperlean_name_string(name(nm, true)) != m.str(mm.name)) continue;
                 listed[idx] = true;
-                if (packed_module_files(nm, lean_array_get_core(datas, idx), files) && same_files(m, mm, files)) {
+                if (bound_module_files(nm, lean_array_get_core(datas, idx), ir_of(idx), files) && same_files(m, mm, files)) {
                     verified_by[idx] = static_cast<int32_t>(mi);
                     init_flags[idx] = mm.flags;
                     files_of[idx] = files;
+                    interp_by[idx] = m.interp_of(mm);
                     m.needed = true;
                 }
             }
@@ -811,6 +1027,7 @@ bool verify(b_obj_arg env, b_obj_arg opts, char const * list, native_modules & m
     lib_of.assign(n, -1);
     meta_only.assign(n, false);
     mods.init_lib.assign(n, -1);
+    mods.interp.assign(n, nullptr);
     // 0: not visited, 1: being visited, 2: visited
     std::vector<uint8_t> state(n, 0);
     std::vector<bool> full_ok(n, false), meta_ok(n, false);
@@ -862,10 +1079,26 @@ bool verify(b_obj_arg env, b_obj_arg opts, char const * list, native_modules & m
             uint32_t flags = verified_by[x] >= 0 ? init_flags[x] : 0;
             bool known = flags & native_init_known;
             bool differs = known ? (flags & native_differs) : lean_unbox(lean_array_get_core(env_differs, x));
+            // (a toolchain library's module, which no manifest describes: from all of its data, as the import's
+            // part of them may not tell, bound to the files the import has and the toolchain's own directory)
+            if (!known && owner_in_snapshot(own) && toolchain[own])
+                differs = toolchain_module_differs(lean_array_get_core(names, x), lean_array_get_core(datas, x), ir_of(x),
+                                                   lean_lib_dir());
             // Code that Lean loaded otherwise (`--load-dynlib`, a plugin) is used as Lean uses it, unless
             // a library has its module too, whose code for the module's importers would use its own
             // copy; a library's code is used only for a module that runs as interpreted.
-            bool code_ok = own == g_elsewhere ? !listed[x] : verified && !differs;
+            // A module with a regular `[init]` declaration whose type is not an object is interpreted: Lean makes each
+            // value visible by name as soon as its initializer succeeded (`run_init`), also to a nested import that a
+            // later initializer starts and after an initializer that fails, and the native initializer is seen storing
+            // a value only when it marks it persistent, which it does for objects alone (`native_init_stored`).
+            object_ref init_decls;  // (`Lean.PaperLean.nativeInitDecls`)
+            bool scalar_init = false;
+            if (owner_in_snapshot(own)) {
+                lean_inc(env);
+                init_decls = object_ref(lean_paperlean_native_init_decls(env, lean_box(x)));
+                scalar_init = has_scalar_init(init_decls.raw());
+            }
+            bool code_ok = own == g_elsewhere ? !listed[x] : verified && !differs && !scalar_init;
             bool runs_init = known ? (flags & native_runtime_init_runs) : lean_unbox(lean_array_get_core(has_init, x));
             bool meta_inits = known ? (flags & native_meta_init_initializes) : true;
             bool runtime_inits = known ? (flags & native_runtime_init_initializes) : true;
@@ -874,10 +1107,11 @@ bool verify(b_obj_arg env, b_obj_arg opts, char const * list, native_modules & m
             bool enters_meta = known && (flags & native_meta_code_enters_meta);
             bool mixed = known ? (flags & native_runtime_init_runs) && (flags & native_meta_init_runs)
                 : lean_unbox(lean_array_get_core(mixed_inits, x));
-            // a module whose native initializers ran in an earlier import
+            // a module whose native initializers ran in an earlier import (none since the first import alone uses
+            // these libraries, `lean_paperlean_load_native_libs`; kept as a second guard)
             bool ran_meta_only = false;
             if (own >= 0) {
-                std::string mod = name(lean_array_get_core(names, x), true).to_string();
+                std::string mod = paperlean_name_string(name(lean_array_get_core(names, x), true));
                 std::shared_lock<std::shared_mutex> lock(g_libs_mutex);
                 auto it = g_initialized_modules->find(mod);
                 if (it != g_initialized_modules->end()) {
@@ -930,6 +1164,7 @@ bool verify(b_obj_arg env, b_obj_arg opts, char const * list, native_modules & m
                 } else if (of_dependency(built, packages, x)) {
                     char const * why = verified_by[x] < 0 ? (listed[x] ? g_files_changed : unlisted_why(names, datas, x))
                         : verified && differs ? g_rejected
+                        : scalar_init ? g_scalar_init
                         : !code_ok ? g_not_usable
                         : !imports_ok ? (import_why ? import_why : g_import_not_used)
                         : !order ? g_order
@@ -944,8 +1179,10 @@ bool verify(b_obj_arg env, b_obj_arg opts, char const * list, native_modules & m
             if (!owner_in_snapshot(own) || !meta_ok[x]) continue;
             lib_of[x] = own;
             meta_only[x] = !full_ok[x];
-            auto init = std::make_shared<native_init const>(native_init{ own, name(lean_array_get_core(names, x), true).to_string(),
-                                                                       init_name(x), !full_ok[x], files_of[x] });
+            mods.interp[x] = interp_by[x];
+            auto init = std::make_shared<native_init const>(native_init{ own, paperlean_name_string(name(lean_array_get_core(names, x), true)),
+                                                                       init_name(x), !full_ok[x], files_of[x], interp_by[x],
+                                                                       init_values(init_decls.raw(), own) });
             for (char const * prefix : g_init_prefixes)
                 if (full_ok[x] || prefix[0] == 'm')
                     inits.emplace(std::string(prefix) + init_name(x), init);
@@ -974,6 +1211,36 @@ bool any_init_lib(native_modules const & mods) {
 #endif
 }
 
+/* noteImportIR (mods : @& Array ModuleData) (ir : @& Array ModuleData) : BaseIO Unit (see `g_noted_ir`) */
+extern "C" LEAN_EXPORT obj_res lean_paperlean_note_import_ir(b_obj_arg mods, b_obj_arg ir, obj_arg) {
+    g_noted_mods = mods;
+    g_noted_ir = ir;
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* forgetImportIR (ir : @& Array ModuleData) : BaseIO Unit */
+extern "C" LEAN_EXPORT obj_res lean_paperlean_forget_import_ir(b_obj_arg ir, obj_arg) {
+    if (g_noted_ir == ir) {
+        g_noted_mods = nullptr;
+        g_noted_ir = nullptr;
+    }
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* toolchainModuleVerdict (mod : @& Name) (data : @& ModuleData) (libDir : @& String) : IO Bool
+   `toolchain_module_differs` with `libDir` standing for the toolchain libraries' directory (for tests). */
+extern "C" LEAN_EXPORT obj_res lean_paperlean_toolchain_module_verdict(b_obj_arg mod, b_obj_arg data, b_obj_arg lib_dir,
+                                                                       obj_arg) {
+#ifdef PAPERLEAN_NATIVE_LIBS
+    std::string dir;
+    bool differs = !canonical_path(lean_string_cstr(lib_dir), dir) || toolchain_module_differs(mod, data, data, dir);
+    return lean_io_result_mk_ok(lean_box(differs));
+#else
+    (void)mod; (void)data; (void)lib_dir;
+    return lean_io_result_mk_ok(lean_box(1));
+#endif
+}
+
 void * filter_native_symbol(b_obj_arg env, b_obj_arg fn, void * addr) {
 #ifdef PAPERLEAN_NATIVE_LIBS
     if (!addr || !g_any_loaded.load(std::memory_order_acquire)) return addr;
@@ -993,40 +1260,22 @@ void * filter_native_symbol(b_obj_arg env, b_obj_arg fn, void * addr) {
         lean_inc(env); lean_inc(fn);
         uint32 idx = lean_paperlean_const_module_idx(env, fn);
         if (idx != 0 && idx - 1 < mods->lib_of.size() && mods->lib_of[idx - 1] == owner) {
+            // (the module's code is used, except for these: interpreted, they evaluate closed terms as
+            // often as the interpreter does; and those that read a name that another environment's initializer gave
+            // a value since, which Lean's interpreter reads by name, `note_init_value_kept`)
+            if (interpret_only(mods->interp[idx - 1], fn)) return nullptr;
+            if (shadow_interpreted(fn)) return nullptr;
             if (!mods->meta_only[idx - 1]) return addr;
             lean_inc(env); lean_inc(fn);
             if (lean_paperlean_is_meta_const(env, fn)) return addr;
         }
     }
-    // a module whose native initializers ran in this process: its native code if the module has the
-    // same files, otherwise the values of its `[init]` declarations
-    lean_inc(env); lean_inc(fn);
-    name mod(lean_paperlean_const_module_name(env, fn));
-    initialized_module im;
-    {
-        std::shared_lock<std::shared_mutex> lock(g_libs_mutex);
-        auto it = g_initialized_modules->find(mod.to_string());
-        if (it == g_initialized_modules->end() || it->second.lib != owner) return nullptr;
-        im = it->second;
-    }
-    lean_inc(env); lean_inc(fn);
-    uint32 idx = lean_paperlean_const_module_idx(env, fn);
-    object * datas = imports_id(env);
-    std::vector<std::pair<uint32_t, content_hash>> files;
-    bool same = !im.files.empty() && idx != 0 && idx - 1 < array_size(datas) &&
-        packed_module_files(mod.raw(), lean_array_get_core(datas, idx - 1), files) && files == im.files;
-    if (!same) {
-        // its `[init]` attribute: in the exported attribute entries, or, for a non-`meta` `initialize`
-        // of a `module`, only in that module's `.ir` entries (the value the earlier native initializer
-        // stored is what a plain import keeps in `g_init_globals`)
-        lean_inc(env); lean_inc(fn);
-        if (!lean_paperlean_imported_has_init(env, fn, idx)) return nullptr;
-    }
-    if (im.meta_only) {
-        lean_inc(env); lean_inc(fn);
-        if (!lean_paperlean_is_meta_const(env, fn)) return nullptr;
-    }
-    return addr;
+    // Nothing else: an import does not use the native code of a module that it does not approve (above), also if the
+    // module's native initializers ran in an earlier import of this process (a later import approves nothing,
+    // `lean_paperlean_load_native_libs`). The values that those initializers stored are found by the interpreter in
+    // its table, by name (`begin_native_initializer`), not through a module of this import: as in Lean, a declaration
+    // of that name elsewhere gets the first value, and an initializer of that name that runs later does not replace it.
+    return nullptr;
 #else
     (void)env; (void)fn;
     return addr;
@@ -1071,7 +1320,7 @@ bool skip_native_lookup(b_obj_arg env, b_obj_arg fn) {
     bool meta = mods->lib_of[idx - 1] == lib;
     if (meta && !mods->meta_only[idx - 1]) return false;
     lean_inc(env); lean_inc(fn);
-    std::string mod = name(lean_paperlean_const_module_name(env, fn)).to_string();
+    std::string mod = paperlean_name_string(name(lean_paperlean_const_module_name(env, fn)));
     {
         std::shared_lock<std::shared_mutex> lock(g_libs_mutex);
         if (g_initialized_modules->count(mod)) return false;
@@ -1107,13 +1356,191 @@ void * filter_native_initializer(char const * sym, void * addr) {
     if (it == f->inits->end() || it->second->lib != owner) return nullptr;
     native_init const & init = *it->second;
     std::unique_lock<std::shared_mutex> lock(g_libs_mutex);
-    if (g_initialized_modules->emplace(init.module, initialized_module{ owner, init.meta_only, init.files, f->serial }).second)
+    auto r = g_initialized_modules->emplace(init.module, initialized_module{ owner, init.meta_only, init.files, f->serial });
+    if (r.second)
         for (char const * prefix : g_init_prefixes)
             g_initialized_inits->emplace(std::string(prefix) + init.init_name, init.module);
     return addr;
 #else
     (void)sym;
     return addr;
+#endif
+}
+
+#ifdef PAPERLEAN_NATIVE_LIBS
+extern "C" thread_local void (*lean_paperlean_mark_persistent_hook)(object *);
+extern "C" object * lean_paperlean_keep_init_global(b_obj_arg decl, object * value);
+extern "C" obj_res lean_paperlean_shadow_affected(obj_arg env, obj_arg n, obj_arg native);
+extern "C" obj_res lean_paperlean_importers_closure(obj_arg env, obj_arg mods);
+
+// A native module initializer running on this thread (`begin_native_initializer`): its module, its `[init]` values of
+// its phase, and which of them are visible by name already.
+struct running_init {
+    std::string module;
+    std::vector<init_value_decl> values;
+    std::vector<char> published;
+};
+LEAN_THREAD_PTR(std::vector<running_init>, g_running_inits);
+static thread_local bool g_publishing = false;
+
+// The environment of the import that uses these libraries (held; `lean_paperlean_load_native_libs`), and per module
+// index of it whether its code is native (an `Array Bool`, held): what `note_init_value_kept` checks names against.
+std::atomic<object *> g_native_env{nullptr};
+object * g_native_flags = nullptr;
+// The declarations of the environment whose native code is in use that are interpreted since another environment's
+// initializer kept a value under a name that they read (`note_init_value_kept`), by `name_key`. (`g_libs_mutex`)
+std::atomic<bool> g_any_shadowed{false};
+std::unordered_set<std::string> * g_shadow_interpreted = new std::unordered_set<std::string>();
+
+// Makes each value that the running native initializers stored visible by name, as `run_init` does once an initializer
+// succeeded: the interpreter's table of initialized values keeps the first value of a name; if a nested import's
+// interpreted initializer stored that name first, Lean's later initializer of the name only runs, and its module's code
+// reads the first value, so the native global gets that value too. (An object global is `NULL` until stored: a Lean
+// value never is.)
+static void publish_stored() {
+    if (!g_running_inits || g_publishing) return;
+    flet<bool> publishing(g_publishing, true);
+    for (running_init & r : *g_running_inits) {
+        for (size_t i = 0; i < r.values.size(); i++) {
+            if (r.published[i]) continue;
+            object ** global = static_cast<object **>(r.values[i].addr);
+            object * stored = *global;
+            if (!stored) continue;
+            object * kept = lean_paperlean_keep_init_global(r.values[i].decl, stored);
+            if (kept != stored) *global = kept;
+            r.published[i] = 1;
+        }
+    }
+}
+
+// `lean_mark_persistent`'s hook on a thread while a native initializer runs there: the generated initializer calls it
+// right after each store of an `[init]` value of an object type (`EmitC` `emitDeclInit`).
+static void native_init_stored(object *) {
+    if (g_running_inits && !g_running_inits->empty()) publish_stored();
+}
+#endif
+
+bool begin_native_initializer(char const * sym) {
+#ifdef PAPERLEAN_NATIVE_LIBS
+    if (!g_finalizing || g_finalizing->empty()) return false;
+    native_inits const & f = g_finalizing->back();
+    if (!f.inits) return false;
+    auto it = f.inits->find(sym);
+    if (it == f.inits->end()) return false;
+    native_init const & init = *it->second;
+    {
+        // (only for the initializer that `filter_native_initializer` just allowed in this finalization: not for one that
+        // it found run already)
+        std::shared_lock<std::shared_mutex> lock(g_libs_mutex);
+        auto im = g_initialized_modules->find(init.module);
+        if (im == g_initialized_modules->end() || im->second.serial != f.serial) return false;
+    }
+    // (which phase's initializer this is: `runtime_`, `meta_`, or the one for all phases)
+    std::string s(sym);
+    bool runtime = s.compare(0, 8, "runtime_") == 0, meta = s.compare(0, 5, "meta_") == 0;
+    running_init r;
+    r.module = init.module;
+    for (init_value_decl const & v : init.values)
+        if (!(runtime && v.meta) && !(meta && !v.meta)) r.values.push_back(v);
+    r.published.assign(r.values.size(), 0);
+    if (!g_running_inits) g_running_inits = new std::vector<running_init>();
+    g_running_inits->push_back(std::move(r));
+    // (this thread's only: no other thread's `lean_mark_persistent` sees it)
+    lean_paperlean_mark_persistent_hook = &native_init_stored;
+    return true;
+#else
+    (void)sym;
+    return false;
+#endif
+}
+
+void end_native_initializer() {
+#ifdef PAPERLEAN_NATIVE_LIBS
+    if (!g_running_inits || g_running_inits->empty()) return;
+    // (what it stored and was not seen yet: nothing, as it marks each value it stores; also after an error, where it
+    // stopped at the failing initializer and stored nothing after it)
+    publish_stored();
+    g_running_inits->pop_back();
+    if (g_running_inits->empty()) lean_paperlean_mark_persistent_hook = nullptr;
+#endif
+}
+
+bool shadow_interpreted(b_obj_arg fn) {
+#ifdef PAPERLEAN_NATIVE_LIBS
+    if (!g_any_shadowed.load(std::memory_order_acquire)) return false;
+    std::string k = name_key(name(fn, true));
+    std::shared_lock<std::shared_mutex> lock(g_libs_mutex);
+    return g_shadow_interpreted->count(k) > 0;
+#else
+    (void)fn;
+    return false;
+#endif
+}
+
+bool package_native_code(void * addr) {
+#ifdef PAPERLEAN_NATIVE_LIBS
+    if (!addr || !g_any_loaded.load(std::memory_order_acquire)) return false;
+    return owner_of(reinterpret_cast<uintptr_t>(addr)) >= 0;
+#else
+    (void)addr;
+    return false;
+#endif
+}
+
+void note_init_value_kept(b_obj_arg decl, object *) {
+#ifdef PAPERLEAN_NATIVE_LIBS
+    object * env = g_native_env.load(std::memory_order_acquire);
+    if (!env) return;
+    uncounted_heartbeats uncounted;
+    lean_inc(env); lean_inc(decl);
+    if (lean_paperlean_const_module_idx(env, decl) == 0) return;
+    lean_inc(env); lean_inc(decl); lean_inc(g_native_flags);
+    object_ref affected(lean_paperlean_shadow_affected(env, decl, g_native_flags));
+    size_t n = array_size(affected.raw());
+    if (n == 0) return;
+    // (`Array (Name × Nat)`: the declarations, with their module indices)
+    std::vector<size_t> modules;
+    {
+        std::unique_lock<std::shared_mutex> lock(g_libs_mutex);
+        for (size_t i = 0; i < n; i++) {
+            object * e = lean_array_get_core(affected.raw(), i);
+            g_shadow_interpreted->insert(name_key(name(cnstr_get(e, 0), true)));
+            modules.push_back(lean_unbox(cnstr_get(e, 1)));
+        }
+    }
+    g_any_shadowed.store(true, std::memory_order_release);
+    // A module of the import being finalized on this thread (a nested import during its finalization) whose native
+    // initializers have not started and that has such declarations is interpreted instead, with the modules that import
+    // it (their native code would call its own), so that its initializers run as Lean's interpreter runs them, once,
+    // reading the value kept. (Native code that already runs, or that was obtained before, keeps the values it had.)
+    lean_object * h = imports_id(env);
+    native_inits * f = nullptr;
+    if (g_finalizing)
+        for (native_inits & x : *g_finalizing)
+            if (x.imports == h && x.inits) f = &x;
+    if (!f) return;
+    object * seeds = lean_alloc_array(0, modules.size());
+    for (size_t m : modules) seeds = lean_array_push(seeds, lean_box(m));
+    lean_inc(env);
+    object_ref closure(lean_paperlean_importers_closure(env, seeds));
+    lean_inc(env);
+    object_ref info(lean_paperlean_import_packages(env));
+    object * names = cnstr_get(info.raw(), 0);
+    std::unique_lock<std::shared_mutex> lock(g_libs_mutex);
+    auto it = g_native_modules->find(h);
+    if (it == g_native_modules->end()) return;
+    native_modules & mods = it->second;
+    for (size_t i = 0; i < array_size(closure.raw()); i++) {
+        size_t x = lean_unbox(lean_array_get_core(closure.raw(), i));
+        if (x >= mods.lib_of.size() || x >= array_size(names) || mods.lib_of[x] < 0) continue;
+        std::string mod = paperlean_name_string(name(lean_array_get_core(names, x), true));
+        if (g_initialized_modules->count(mod)) continue;
+        mods.lib_of[x] = -1;
+        for (auto e = f->inits->begin(); e != f->inits->end();)
+            e = e->second->module == mod ? f->inits->erase(e) : std::next(e);
+    }
+#else
+    (void)decl;
 #endif
 }
 
@@ -1166,6 +1593,34 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_load_native_libs(b_obj_arg env, b_
     g_finalizing->push_back({ h, nullptr, nullptr, 0, ++g_finalizations });
     // only for imports that are never freed, which their module data identifies for good
     if (lean_is_scalar(h) || !lean_is_persistent(h)) return lean_box(0);
+    // Native libraries serve an import only while no module initializer outside Lean's own code has run in the process
+    // (2026-12-03; it bounds the cases of state carried from one import into a later one, among them the
+    // interpreted-first case). Once an import has code of these libraries approved, or modules whose initializers are
+    // in them (`g_native_modules`, which an import that runs any of their initializers is in), or Lean's interpreter
+    // has run a module's `[init]` declarations (`interpretedModInits`, which every value it stores, `g_init_globals`,
+    // comes with: also in an import that is not persistent, which returns above, or that this check served but whose
+    // modules it did not approve), a later import is not checked and uses none of their code: its finalization has no
+    // `inits`, so its modules' initializers of these libraries are interpreted (`filter_native_initializer`), except
+    // those that ran already, natively or in the interpreter, which do not run again (`already_initialized`,
+    // `interpretedModInits`), and its declarations are interpreted (`filter_native_symbol`), except `[init]`
+    // declarations whose values earlier native initializers stored, which the interpreter keeps by name, as it keeps
+    // its own. No native code then reads a value of its own copy. An ordinary compile imports once.
+    // (`g_native_import_mutex`: the check and the record are one step for imports on several threads.)
+    std::lock_guard<std::mutex> first(g_native_import_mutex);
+    bool later;
+    {
+        std::shared_lock<std::shared_mutex> lock(g_libs_mutex);
+        later = !g_native_modules->empty() || !g_initialized_modules->empty();
+    }
+    if (!later) {
+        object * r = lean_paperlean_any_interpreted_mod_inits(lean_io_mk_world());
+        later = !lean_io_result_is_ok(r) || lean_unbox(lean_io_result_get_value(r));
+        lean_dec(r);
+    }
+    if (later) {
+        if (import_timing_enabled()) import_timing_mark("native later-import");
+        return lean_box(0);
+    }
     try {
         native_modules mods;
         auto * inits = new std::unordered_map<std::string, std::shared_ptr<native_init const>>();
@@ -1174,6 +1629,16 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_load_native_libs(b_obj_arg env, b_
         uint64_t generation = 0;
         bool used = verify(env, opts, list, mods, *inits, *found, generation);
         g_finalizing->back().generation = generation;
+        if (used) {
+            // (the environment whose native code is used, and per module whether it is, for `note_init_value_kept`;
+            // one per process)
+            object * flags = lean_alloc_array(mods.lib_of.size(), mods.lib_of.size());
+            for (size_t i = 0; i < mods.lib_of.size(); i++) lean_array_set_core(flags, i, lean_box(mods.lib_of[i] >= 0));
+            lean_mark_persistent(flags);
+            g_native_flags = flags;
+            lean_inc(env);
+            g_native_env.store(env, std::memory_order_release);
+        }
         if (used || any_init_lib(mods)) {
             std::unique_lock<std::shared_mutex> lock(g_libs_mutex);
             g_native_modules->emplace(h, std::move(mods));
@@ -1938,6 +2403,24 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_load_error(b_obj_arg olib) {
 #endif
 }
 
+/* nativeManifestInterpretOnly (manifest : @& String) : IO (Array String)
+   The interpret-only declarations (`native_interp`) of all modules of the manifest `manifest`. */
+extern "C" LEAN_EXPORT obj_res lean_paperlean_native_manifest_interpret_only(b_obj_arg opath) {
+#ifdef PAPERLEAN_NATIVE_LIBS
+    manifest m;
+    m.path = lean_string_cstr(opath);
+    char const * why = nullptr;
+    if (!read_manifest(m, why))
+        return io_result_mk_error((sstream() << "nativeManifestInterpretOnly: " << m.path << ": " << why).str().c_str());
+    object * r = lean_mk_empty_array();
+    for (uint32_t i = 0; i < m.hdr.num_interps; i++) r = lean_array_push(r, lean_mk_string(m.str(m.interps()[i].name).c_str()));
+    return io_result_mk_ok(r);
+#else
+    (void)opath;
+    return io_result_mk_error("nativeManifestInterpretOnly: native libraries are supported only on Linux and macOS");
+#endif
+}
+
 /* writeNativeManifestFiles (out lib : @& String) (deps : @& Array String)
      (modules : @& Array NativeManifestModule) (extSymbols : @& Array String) : IO (Array String)
    Writes the manifest of the native library `lib` of `modules`, each with the `.c` file compiled into
@@ -1975,8 +2458,11 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_write_native_manifest(b_obj_arg oo
     std::vector<native_module> mods;
     std::vector<std::string> whys;
     std::vector<native_part> parts;
-    // `NativeManifestModule`, `ModuleNativeData`
+    std::vector<native_interp> interps;
+    // `NativeManifestModule`, `ModuleNativeData` (objects: `metaSymbols`, `exports`, `externs`, `why`,
+    // `interpretOnly`; then `differs`)
     auto symbols_of = [](object * p) { return lean_ctor_get(lean_ctor_get(p, 3), 0); };
+    auto interp_of = [](object * p) { return lean_ctor_get(lean_ctor_get(p, 3), 4); };
     std::unordered_set<std::string> all;
     auto add_symbols = [&](object * a) {
         for (size_t j = 0; j < lean_array_size(a); j++) all.insert(lean_string_cstr(lean_array_get_core(a, j)));
@@ -1990,7 +2476,7 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_write_native_manifest(b_obj_arg oo
         object * n = lean_ctor_get(p, 0);
         char const * cfile = lean_string_cstr(lean_ctor_get(p, 1));
         object * hashes = lean_ctor_get(p, 2);
-        bool differs = lean_ctor_get_uint8(lean_ctor_get(p, 3), 4 * sizeof(void *));
+        bool differs = lean_ctor_get_uint8(lean_ctor_get(p, 3), 5 * sizeof(void *));
         native_module m;
         memset(&m, 0, sizeof(m));
         c_unit u;
@@ -2002,7 +2488,7 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_write_native_manifest(b_obj_arg oo
         bool both_phases = (m.flags & native_runtime_init_runs) && (m.flags & native_meta_init_runs);
         whys.push_back(both_phases ? "it has `[init]` declarations of both phases, which its native initializers would run in another order" : "");
         // as the loader compares the imported modules' names
-        m.name = add(name(n, true).to_string());
+        m.name = add(paperlean_name_string(name(n, true)));
         m.name_hash = lean_name_hash(n);
         m.first_part = static_cast<uint32_t>(parts.size());
         if (lean_array_size(hashes) != num_module_file_kinds) return fail("expected a hash per kind of file");
@@ -2020,6 +2506,15 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_write_native_manifest(b_obj_arg oo
             parts.push_back(part);
         }
         m.num_parts = static_cast<uint32_t>(parts.size()) - m.first_part;
+        object * interp = interp_of(p);
+        m.first_interp = static_cast<uint32_t>(interps.size());
+        for (size_t j = 0; j < lean_array_size(interp); j++) {
+            native_interp e;
+            memset(&e, 0, sizeof(e));
+            e.name = add(lean_string_cstr(lean_array_get_core(interp, j)));
+            interps.push_back(e);
+        }
+        m.num_interps = static_cast<uint32_t>(interps.size()) - m.first_interp;
         mods.push_back(m);
     }
     std::vector<native_string> deps;
@@ -2032,16 +2527,19 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_write_native_manifest(b_obj_arg oo
     hdr.num_modules = static_cast<uint32_t>(mods.size());
     hdr.num_parts = static_cast<uint32_t>(parts.size());
     hdr.num_deps = static_cast<uint32_t>(deps.size());
+    hdr.num_interps = static_cast<uint32_t>(interps.size());
     hdr.modules_off = sizeof(hdr);
     hdr.parts_off = hdr.modules_off + mods.size() * sizeof(native_module);
     hdr.deps_off = hdr.parts_off + parts.size() * sizeof(native_part);
-    hdr.strings_off = hdr.deps_off + deps.size() * sizeof(native_string);
+    hdr.interps_off = hdr.deps_off + deps.size() * sizeof(native_string);
+    hdr.strings_off = hdr.interps_off + interps.size() * sizeof(native_interp);
     hdr.strings_size = strings.size();
     hdr.size = hdr.strings_off + strings.size();
     std::string body;
     body.append(reinterpret_cast<char const *>(mods.data()), mods.size() * sizeof(native_module));
     body.append(reinterpret_cast<char const *>(parts.data()), parts.size() * sizeof(native_part));
     body.append(reinterpret_cast<char const *>(deps.data()), deps.size() * sizeof(native_string));
+    body.append(reinterpret_cast<char const *>(interps.data()), interps.size() * sizeof(native_interp));
     body += strings;
     hdr.common.checksum = native_checksum(hdr, body.data(), body.size());
     side_file_output output(out_path);

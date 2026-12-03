@@ -2300,7 +2300,27 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_olean_pack_write(b_obj_arg ochains
             do { rc = flock(fd, LOCK_EX); } while (rc != 0 && errno == EINTR);
             return rc == 0;
         };
-        if (!dfd || !lock(dfd.get()) || !lock(ofd.fd()) || !ofd.publish(true))
+        // ONE lock that every writer of the directory takes, whatever its filesystem or environment: the directory's
+        // file `.paperlean-publish.lock`, opened through the directory's descriptor (the same file for every spelling
+        // of the pack's path). Where the filesystem allows, writers also lock the directory itself, after the file
+        // (one order for all), which is all that earlier releases lock: publication stays serialized with them. On
+        // NFS `flock` is emulated by byte-range locks and a directory cannot be locked exclusively (EBADF); there the
+        // file lock alone serializes. (2026-12-01: a writer that fell back to the file locked another inode than a
+        // writer that locked the directory, so their pack and identity renames could interleave.) The file is opened
+        // read-write (NFS needs a writable descriptor for an exclusive lock), read-only where a shared directory
+        // allows no more (a local filesystem locks read-only descriptors too).
+        if (!dfd)
+            throw exception((sstream() << "failed to publish pack '" << out << "': " << strerror(errno)).str());
+        int lfd = openat(dfd.get(), ".paperlean-publish.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+        if (lfd < 0 && errno == EACCES) lfd = openat(dfd.get(), ".paperlean-publish.lock", O_RDONLY | O_CLOEXEC);
+        file_descriptor plock(lfd);
+        if (!plock || !lock(plock.get()))
+            throw exception((sstream() << "failed to lock '" << (parent == "." ? std::string("./") : parent)
+                             << ".paperlean-publish.lock' to publish pack '"
+                             << out << "': " << strerror(errno)).str());
+        if (!lock(dfd.get()) && errno != EBADF)
+            throw exception((sstream() << "failed to publish pack '" << out << "': " << strerror(errno)).str());
+        if (!lock(ofd.fd()) || !ofd.publish(true))
             throw exception((sstream() << "failed to publish pack '" << out << "': " << strerror(errno)).str());
         if (sync) side_file_sync(dfd.get());
         write_pack_identity(out, ofd.fd(), hdr.common.checksum, sync);
@@ -2522,6 +2542,32 @@ bool packed_module_files(b_obj_arg n, b_obj_arg data, std::vector<std::pair<uint
     for (size_t i = 1; i < files.size(); i++)
         if (files[i].first == files[i - 1].first) return false;
     return true;
+}
+
+bool packed_module_olean_parts(b_obj_arg n, b_obj_arg data, std::vector<std::pair<uint32_t, object *>> & parts,
+                               std::string & root, bool & is_module) {
+    parts.clear();
+    uint32_t m = lean_paperlean_pack_module_find(n);
+    if (m == g_no_pack_module) return false;
+    uint32_t idx;
+    loaded_pack * p = pack_of(m, idx);
+    loaded_pack * dp = nullptr;
+    pack_part const * pp = p ? packed_part(data, &dp) : nullptr;
+    if (!pp || dp != p) return false;
+    pack_module const & pm = p->modules[idx];
+    uint32_t chain = p->entries[pp - p->parts].chain;
+    if (static_cast<int32_t>(chain) != pm.olean_chain && static_cast<int32_t>(chain) != pm.ir_chain) return false;
+    if (pm.olean_chain < 0 || pm.root_idx >= p->roots.size() || !chain_unchanged(*p, pm.olean_chain)) return false;
+    pack_chain const & c = p->chains[pm.olean_chain];
+    for (uint32_t i = c.first; i < c.first + c.count; i++) {
+        pack_entry const & e = p->entries[i];
+        uint32_t kind = module_file_kind_of(std::string_view(p->begin + p->hdr.strings_off + e.path.off, e.path.len));
+        if (kind > file_olean_private || e.root_idx != pm.root_idx || e.root == 0) return false;
+        parts.push_back({ kind, reinterpret_cast<object *>(e.root) });
+    }
+    root = p->roots[pm.root_idx];
+    is_module = (pm.flags & pack_module_is_module) != 0;
+    return !parts.empty();
 }
 
 #if defined(LEAN_MMAP) && !defined(LEAN_WINDOWS)

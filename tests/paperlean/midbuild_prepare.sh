@@ -9,6 +9,9 @@
 # leaves the build on the interpreter path with the same outputs. A required package without built
 # modules (`empty`) has an empty pack, which no preparation may try to bind. Without root imports, the
 # import image of a preparation during a dependency's own build describes its built modules.
+# (these cases test the preparation with the build paused throughout: the overlap, the default for a dependency
+# package, has its own test, `midbuild_overlap.sh`)
+export PAPERLEAN_MIDBUILD_OVERLAP=0
 
 WS="$(cd "$TMP_DIR" && pwd -P)/ws"
 DEP="$TMP_DIR/dep"

@@ -6,33 +6,13 @@ Author: Sofia Rodrigues, Henrik Böving
 */
 #include "runtime/uv/event_loop.h"
 #include "runtime/thread.h"
-
-
-/*
-This file builds a thread safe event loop on top of the thread unsafe libuv event loop.
-We achieve this by always having a `uv_async_t` associated with the libuv event loop.
-As `uv_async_t` are a thread safe primitive it is safe to send a notification to it from another
-thread. Once this notification arrives the event loop suspends its own execution and unlocks a mutex
-that protects it. This mutex can then be taken by another thread that wants to work with the event
-loop. After that work is done it signals a condition variable that the event loop is waiting on
-to continue its execution.
-*/
+#include <cstring>
 
 namespace lean {
 #ifndef LEAN_EMSCRIPTEN
 using namespace std;
 
-event_loop_t global_ev;
-
-// Helpers
-
-void lean_promise_resolve_with_code(int status, obj_arg promise) {
-    obj_arg res = status == 0
-        ? mk_except_ok(lean_box(0))
-        : mk_except_err(lean_decode_uv_error(status, nullptr));
-
-    lean_promise_resolve(res, promise);
-}
+event_loop global_ev;
 
 // Utility function for error checking. This function is only used inside the
 // initializition of the event loop.
@@ -43,130 +23,130 @@ static void check_uv(int result, const char * msg) {
     }
 }
 
-// The callback that stops the loop when it's called.
-void async_callback(uv_async_t * handle) {
-    uv_stop(handle->loop);
+void event_loop::start() {
+    m_loop = uv_default_loop();
+    check_uv(uv_mutex_init_recursive(&m_mutex), "Failed to initialize mutex");
+    check_uv(uv_cond_init(&m_cond), "Failed to initialize condition variable");
+    check_uv(uv_async_init(m_loop, &m_async, nullptr), "Failed to initialize async");
+    m_waiters = 0;
+    // PaperLean: the loop thread is started by the first `lock`, so a process that never uses libuv
+    // (a proof compile) has no loop thread.
 }
 
-// Interrupts the event loop and stops it so it can receive future requests.
-void event_loop_interrupt(event_loop_t * event_loop) {
-    int result = uv_async_send(&event_loop->async);
-    (void)result;
-    lean_assert(result == 0);
-}
-
-// Initializes the event loop
-void event_loop_init(event_loop_t * event_loop) {
-    event_loop->loop = uv_default_loop();
-    check_uv(uv_mutex_init_recursive(&event_loop->mutex), "Failed to initialize mutex");
-    check_uv(uv_cond_init(&event_loop->cond_var), "Failed to initialize condition variable");
-    check_uv(uv_async_init(event_loop->loop, &event_loop->async, NULL), "Failed to initialize async");
-    event_loop->n_waiters = 0;
-}
-
-// Locks the event loop for the side of the requesters.
-void event_loop_lock(event_loop_t * event_loop) {
-    // Proof-only processes never need a libuv worker. Concurrent first requesters
-    // share a single thread, and the loop's async handle is already initialized.
-    if (event_loop == &global_ev) {
-        [[maybe_unused]] static const bool started = [] {
-            lthread([] { event_loop_run_loop(&global_ev); });
-            return true;
-        }();
-    }
-    if (uv_mutex_trylock(&event_loop->mutex) != 0) {
-        event_loop->n_waiters++;
-        event_loop_interrupt(event_loop);
-        uv_mutex_lock(&event_loop->mutex);
-        event_loop->n_waiters--;
+void event_loop::lock() {
+    // PaperLean: concurrent first requesters share a single loop thread. It waits for the mutex
+    // like any later iteration, so a requester that holds it finishes its registration first.
+    std::call_once(m_started, [this]() { lthread([this]() { run(); }); });
+    if (uv_mutex_trylock(&m_mutex) != 0) {
+        m_waiters++;
+        int result = uv_async_send(&m_async);
+        (void)result;
+        lean_assert(result == 0);
+        uv_mutex_lock(&m_mutex);
+        m_waiters--;
     }
 }
 
-// Unlock event loop
-void event_loop_unlock(event_loop_t * event_loop) {
-    if (event_loop->n_waiters == 0) {
-        uv_cond_signal(&event_loop->cond_var);
+void event_loop::unlock() {
+    if (m_waiters == 0) {
+        uv_cond_signal(&m_cond);
     }
-    uv_mutex_unlock(&event_loop->mutex);
+    uv_mutex_unlock(&m_mutex);
 }
 
-// Runs the loop and stops when it needs to register new requests.
-void event_loop_run_loop(event_loop_t * event_loop) {
-    for (;;) {
-        uv_mutex_lock(&event_loop->mutex);
-        if (!uv_loop_alive(event_loop->loop)) {
-            uv_mutex_unlock(&event_loop->mutex);
-            return;
+bool event_loop::alive(event_loop_guard const &) {
+    // `m_async` only wakes the loop for waiting threads and is always active, so it is left out.
+    uv_unref((uv_handle_t*)&m_async);
+    bool alive = uv_loop_alive(m_loop);
+    uv_ref((uv_handle_t*)&m_async);
+    return alive;
+}
+
+// `nullptr` if `size` is a valid receive buffer size. libuv reports an empty buffer as `UV_ENOBUFS`,
+// which would read as a resource shortage.
+lean_obj_res recv_size_error(uint64_t size) {
+    if (size != 0) {
+        return nullptr;
+    }
+    return lean_io_result_mk_error(lean_mk_io_error_invalid_argument(EINVAL, lean_mk_string("receive buffer size must be positive")));
+}
+
+// Sets the size of a receive buffer to the `nread` bytes it received. A read that fills less than half
+// of it is moved to a buffer of its own size instead, so that many small reads do not each keep a
+// full-sized buffer alive.
+lean_object * fit_read_buffer(lean_object * byte_array, size_t nread) {
+    if (nread * 2 >= lean_sarray_capacity(byte_array)) {
+        lean_sarray_set_size(byte_array, nread);
+        return byte_array;
+    }
+    lean_object * fitted = lean_alloc_sarray(1, nread, nread);
+    memcpy(lean_sarray_cptr(fitted), lean_sarray_cptr(byte_array), nread);
+    lean_dec(byte_array);
+    return fitted;
+}
+
+// The loop thread's body.
+void event_loop::run() {
+    while (true) {
+        uv_mutex_lock(&m_mutex);
+
+        while (m_waiters != 0) {
+            uv_cond_wait(&m_cond, &m_mutex);
         }
 
-        while (event_loop->n_waiters != 0) {
-            uv_cond_wait(&event_loop->cond_var, &event_loop->mutex);
+        // Checked with the lock held, since `alive` unreferences `m_async` under it.
+        if (!uv_loop_alive(m_loop)) {
+            uv_mutex_unlock(&m_mutex);
+            break;
         }
 
-        uv_run(event_loop->loop, UV_RUN_ONCE);
-        /*
-         * We leave `uv_run` only when `uv_stop` is called as there is always the `uv_async_t` so
-         * we can never run out of things to wait on. `uv_stop` is only called from `async_callback`
-         * when another thread wants to work with the event loop so we need to give up the mutex.
-         */
+        // `m_async` is always active, so the loop never runs out of things to wait on. A waiting thread
+        // sends on it to make `uv_run` return, so that the mutex is released.
+        uv_run(m_loop, UV_RUN_ONCE);
 
-        uv_mutex_unlock(&event_loop->mutex);
+        uv_mutex_unlock(&m_mutex);
     }
 }
 
-/* Std.Internal.UV.Loop.configureChecked (options : @& Loop.Options) : IO Unit */
-extern "C" LEAN_EXPORT lean_obj_res lean_uv_event_loop_configure_checked(b_obj_arg options) {
+/* Std.Internal.UV.Loop.configure (options : @& Loop.Options) : IO Unit */
+extern "C" LEAN_EXPORT lean_obj_res lean_uv_event_loop_configure(b_obj_arg options) {
     bool accum = lean_ctor_get_uint8(options, 0);
     bool block = lean_ctor_get_uint8(options, 1);
 
-    event_loop_lock(&global_ev);
+    int result = 0;
 
-    if (accum) {
-        int result = uv_loop_configure(global_ev.loop, UV_METRICS_IDLE_TIME);
-        if (result != 0) {
-            event_loop_unlock(&global_ev);
-            return lean_io_result_mk_error(lean_decode_uv_error(result, NULL));
+    {
+        event_loop_guard guard;
+
+        if (accum) {
+            result = uv_loop_configure(global_ev.m_loop, UV_METRICS_IDLE_TIME);
         }
-    }
 
-    #if !defined(WIN32) && !defined(_WIN32)
-    if (block) {
-        int result = uv_loop_configure(global_ev.loop, UV_LOOP_BLOCK_SIGNAL, SIGPROF);
-        if (result != 0) {
-            event_loop_unlock(&global_ev);
-            return lean_io_result_mk_error(lean_decode_uv_error(result, NULL));
+        #if !defined(WIN32) && !defined(_WIN32)
+        if (result == 0 && block) {
+            result = uv_loop_configure(global_ev.m_loop, UV_LOOP_BLOCK_SIGNAL, SIGPROF);
         }
+        #endif
     }
-    #else
-    if (block) {
-        event_loop_unlock(&global_ev);
-        return io_result_mk_error("blocking SIGPROF is not supported on this platform");
-    }
-    #endif
 
-    event_loop_unlock(&global_ev);
+    if (result != 0) {
+        return io_result_mk_uv_error(result);
+    }
 
     return lean_io_result_mk_ok(lean_box(0));
 }
 
 /* Std.Internal.UV.Loop.alive : BaseIO Bool */
 extern "C" LEAN_EXPORT uint8_t lean_uv_event_loop_alive() {
-    event_loop_lock(&global_ev);
-    int is_alive = uv_loop_alive(global_ev.loop);
-    event_loop_unlock(&global_ev);
-
-    return is_alive;
-}
-
-void initialize_libuv_loop() {
-    event_loop_init(&global_ev);
+    event_loop_guard guard;
+    return global_ev.alive(guard);
 }
 
 #else
 
-/* Std.Internal.UV.Loop.configureChecked (options : @& Loop.Options) : IO Unit */
-extern "C" LEAN_EXPORT lean_obj_res lean_uv_event_loop_configure_checked(b_obj_arg options) {
-    return io_result_mk_error("lean_uv_event_loop_configure_checked is not supported");
+/* Std.Internal.UV.Loop.configure (options : @& Loop.Options) : IO Unit */
+extern "C" LEAN_EXPORT lean_obj_res lean_uv_event_loop_configure(b_obj_arg options) {
+    return io_result_mk_error("lean_uv_event_loop_configure is not supported");
 }
 
 /* Std.Internal.UV.Loop.alive : BaseIO Bool */
@@ -175,14 +155,5 @@ extern "C" LEAN_EXPORT uint8_t lean_uv_event_loop_alive() {
 }
 
 #endif
-
-// The rc3 BaseIO ABI consumes options and returns scalar Unit on every path.
-// configureChecked borrows options and owns its IOResult.
-extern "C" LEAN_EXPORT lean_obj_res lean_uv_event_loop_configure(obj_arg options) {
-    lean_object * result = lean_uv_event_loop_configure_checked(options);
-    lean_dec(options);
-    lean_dec(result);
-    return lean_box(0);
-}
 
 }

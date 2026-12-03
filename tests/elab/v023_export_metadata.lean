@@ -2,7 +2,6 @@ module
 
 public meta import Lean.Declaration
 public meta import Lean.Expr
-meta import Lean.PaperLean.ExportJson
 import LeanExport.Parse
 import all LeanExport.Parse
 

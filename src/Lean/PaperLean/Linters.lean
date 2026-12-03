@@ -30,11 +30,11 @@ open Lean Elab Command Linter UnusedVariables
 /-- For each type constant seen that is an inductive type: its constructors that have 0 fields, with
 the last components of their names. Pattern variables can't be confused with constructors that want
 arguments. -/
-private abbrev NullaryCtors := Std.HashMap Name (Option (Array (String × Name)))
+abbrev NullaryCtors := Std.HashMap Name (Option (Array (String × Name)))
 
 /-- The constructors of the inductive type `tn` that have 0 fields (`NullaryCtors`), if it is
 one. -/
-private def nullaryCtorsOf? (cache : IO.Ref NullaryCtors) (tn : Name) :
+def nullaryCtorsOf? (cache : IO.Ref NullaryCtors) (tn : Name) :
     CommandElabM (Option (Array (String × Name))) := do
   if let some cs? := (← cache.get)[tn]? then
     return cs?
@@ -52,7 +52,7 @@ private def nullaryCtorsOf? (cache : IO.Ref NullaryCtors) (tn : Name) :
 
 /-- The type of the binder `ti` of `ldecl` after `instantiateMVars` and `whnf` in `runMetaM`, up to
 `mdata`. -/
-private def binderTypeWhnf (cache : IO.Ref NullaryCtors) (ci : ContextInfo) (ti : TermInfo)
+def binderTypeWhnf (cache : IO.Ref NullaryCtors) (ci : ContextInfo) (ti : TermInfo)
     (ldecl : LocalDecl) : CommandElabM Expr := do
   -- (`inferType` of the variable is the type of `ldecl`)
   let ty := ti.expectedType?.getD ldecl.type
@@ -70,7 +70,7 @@ private def binderTypeWhnf (cache : IO.Ref NullaryCtors) (ci : ContextInfo) (ti 
 
 /-- `Lean.Linter.constructorNameAsVariable`, which computes the types of binders without `runMetaM`
 where `whnf` keeps them, and the constructors of each inductive type once. -/
-private def constructorNameAsVariable : Linter where
+def constructorNameAsVariable : Linter where
   name := ``Lean.Linter.constructorNameAsVariable
   run cmdStx := do
     unless getLinterValue linter.constructorNameAsVariable (← getLinterOptions) do
@@ -131,7 +131,7 @@ The nodes of info trees that `collectMacroExpansions?` visits (`InfoTree.visitM`
 for `macroExpansionsIn?`: each one's range, its macro expansion if it is one, its parent's index
 plus one (0 for none), and the end of its subtree.
 -/
-private structure ExpansionNodes where
+structure ExpansionNodes where
   ranges : Array (Option Syntax.Range) := #[]
   expansions : Array (Option Elab.MacroExpansionInfo) := #[]
   parents : Array Nat := #[]
@@ -142,7 +142,7 @@ private structure ExpansionNodes where
 
 /-- Pushes the nodes of `tree`, a child of the node `parent` (plus one), under a context if
 `hasCtx`. -/
-private partial def ExpansionNodes.push (nodes : ExpansionNodes) (hasCtx : Bool) (parent : Nat)
+partial def ExpansionNodes.push (nodes : ExpansionNodes) (hasCtx : Bool) (parent : Nat)
     (tree : Elab.InfoTree) : ExpansionNodes :=
   match tree with
   | .context ci t =>
@@ -165,7 +165,7 @@ expansions among the node where it ends and that node's ancestors, from the bott
 into the first child with a node in its subtree that contains `range` as long as there is one: to
 the first node that contains `range`, then the first in that node's subtree, and so on.
 -/
-private def macroExpansionsIn? (nodes : ExpansionNodes) (start stop : Nat) (range : Syntax.Range) :
+def macroExpansionsIn? (nodes : ExpansionNodes) (start stop : Nat) (range : Syntax.Range) :
     Option (List Elab.MacroExpansionInfo) := Id.run do
   let mut found := none
   let mut bound := stop
@@ -186,7 +186,7 @@ private def macroExpansionsIn? (nodes : ExpansionNodes) (start stop : Nat) (rang
   return some expansions.toList
 
 /-- Lean's `hasSorry` of `Lean.Linter.UnusedVariables`, which is private. -/
-private def hasSorry (stx : Syntax) : Bool :=
+def hasSorry (stx : Syntax) : Bool :=
   stx.find? (fun
     -- `@[unused_variables_ignore_fn]` can be used to extend this list
     | `(sorry) | `(tactic| sorry) | `(tactic| admit) => true
@@ -194,7 +194,7 @@ private def hasSorry (stx : Syntax) : Bool :=
 
 /-- `Lean.Linter.UnusedVariables.unusedVariables`, which finds the macro expansions of all of the
 candidate variables of a command with one walk of its info trees. -/
-private def unusedVariables : Linter where
+def unusedVariables : Linter where
   name := ``Lean.Linter.UnusedVariables.unusedVariables
   run cmdStx := do
     unless getLinterUnusedVariables (← getLinterOptions) do

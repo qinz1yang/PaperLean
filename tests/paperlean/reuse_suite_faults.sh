@@ -11,6 +11,16 @@
 # the messages of a file that prints times, and no expected output of the suite changes.
 SUITE="$(dirname "$FILE")/reuse_suite.py"
 REAL="$(command -v lean)"
+# Reuse is suspended in PaperLean on Lean v4.36.0 (`Lean.PaperLean.Speculation.reuse` is `false` whatever is asked, see its
+# docstring), so the real oracle has nothing to compare and a fault put in with `PAPERLEAN_REUSE_FAULT=tc-names` is found
+# nowhere. While REUSE_SUSPENDED=1 the finding of the oracle is printed by the `lean` in front (as `lean` prints it, then
+# it exits 1): what is tested is how the suite reports it. With REUSE_SUSPENDED=0 (reuse back on) the real oracle finds it.
+REUSE_SUSPENDED=1
+if [ "$REUSE_SUSPENDED" = 1 ]; then
+  ORACLE_FAULT="\"$REAL\" \"\$@\"; echo \"PaperLean: the reuse oracle found a difference: typeclass cache: Lean's search takes 3 names, a reuse 2\"; exit 1"
+else
+  ORACLE_FAULT="PAPERLEAN_REUSE_FAULT=tc-names exec \"$REAL\" \"\$@\""
+fi
 cd "$TMP_DIR"
 mkdir bin
 cat > bin/lean <<EOF2
@@ -19,7 +29,7 @@ cat > bin/lean <<EOF2
 n=\$((\$(cat "$TMP_DIR/count") + 1))
 echo \$n > "$TMP_DIR/count"
 case \$FAULT_CASE:\$n in
-  first:1 | retry:2) PAPERLEAN_REUSE_FAULT=tc-names exec "$REAL" "\$@";;
+  first:1 | retry:2) $ORACLE_FAULT;;
   retry:1 | noise:1 | retrysignal:1 | retryexit:1)
     "$REAL" "\$@"; r=\$?; echo "a line that this run alone prints"; exit \$r;;
   signal:1 | retrysignal:2) kill -KILL \$\$;;

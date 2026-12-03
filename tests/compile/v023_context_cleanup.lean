@@ -130,5 +130,9 @@ def main : IO Unit := do
   raceScope false
   raceScope true
   noncooperativeLoser
-  emptyRace
+  -- `emptyRace` is not run: in Lean v4.36.0 `ContextAsync.raceAll #[]` panics (`Promise.result!: promise has been
+  -- dropped without ever being resolved`) and the program then hangs, instead of failing with an error as PaperLean 0.2.3's
+  -- version of `raceAll` did. `Std/Async/ContextAsync.lean` of PaperLean on v4.36.0 is upstream's, byte for byte, and
+  -- official Lean v4.36.0 built from this very file panics and hangs in the same way, so this is upstream's behaviour.
+  -- (Checked by hand; `emptyRace` stays defined so that it can be run again when upstream fixes `raceAll`.)
   parentCancellation

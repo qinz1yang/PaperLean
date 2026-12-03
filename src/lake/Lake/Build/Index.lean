@@ -25,7 +25,7 @@ open System (FilePath)
 
 namespace Lake
 
-private def cacheJob (certified : Bool) (info : BuildInfo) (produce : FetchM (Job (BuildData info.key))) :
+def cacheJob (certified : Bool) (info : BuildInfo) (produce : FetchM (Job (BuildData info.key))) :
     FetchM (Job (BuildData info.key)) := do
   unless certified do return ← fetchOrCreate info.key produce
   if let some job ← fetch? info.key then return job
@@ -33,7 +33,7 @@ private def cacheJob (certified : Bool) (info : BuildInfo) (produce : FetchM (Jo
   PaperLean.saveSetupJob info job
 
 /-- Recursive build function for anything in the Lake build index. -/
-private def recBuildCore (certified : Bool) (info : BuildInfo) : FetchM (Job (BuildData info.key)) :=
+def recBuildCore (certified : Bool) (info : BuildInfo) : FetchM (Job (BuildData info.key)) :=
   match info with
   | .target pkg target => do
     if let some decl := pkg.findTargetDecl? target then
@@ -77,7 +77,7 @@ and a topological / suspending scheduler.
 @[inline] public nonrec def FetchT.run (x : FetchT m α) : RecBuildT m α :=
   x.run recFetchWithIndex
 
-private def recFetchPlain : (info : BuildInfo) → RecBuildM (Job (BuildData info.key)) :=
+def recFetchPlain : (info : BuildInfo) → RecBuildM (Job (BuildData info.key)) :=
   inline <| recFetchAcyclic (β := (Job <| BuildData ·.key)) BuildInfo.key (recBuildCore false)
 
 /-- Select the normal memoizing dispatcher once for a run without shared setups.

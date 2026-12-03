@@ -7,6 +7,12 @@
 # without reuse, with `PAPERLEAN_EXACT=1`, and asked to reuse with the oracle, where the second
 # frontend of the process turns both off with a message on the standard error.
 
+# Reuse is suspended in PaperLean on Lean v4.36.0 (`Lean.PaperLean.Speculation.reuse` is `false` whatever is asked, see
+# its docstring), so the second frontend of a process has no reuse or oracle to turn off and says nothing about it. While
+# REUSE_SUSPENDED=1 this test checks that no such notice is printed (the outputs and exit codes are still compared with
+# official Lean's in every mode); with REUSE_SUSPENDED=0 (reuse back on) the notice is expected, as before.
+REUSE_SUSPENDED=1
+
 cd "$TMP_DIR"
 
 cat > Success.lean <<'EOF'
@@ -122,8 +128,12 @@ check() {
     $DIFF -- $f.expected $f.out || fail "the output of $f.lean differs from Lean's ($mode)"
   done
   # (`Thrown` ends before its frontend starts)
-  [ $f = Thrown ] || grep -q "PaperLean: a further frontend in this process (.*): reuse of results and its oracle are off" $f.err ||
-    fail "$f.lean did not say that reuse is off: $(cat $f.err)"
+  if [ "$REUSE_SUSPENDED" = 1 ]; then
+    ! grep -q "PaperLean: a further frontend" $f.err || fail "$f.lean says that reuse is turned off, which was never on: $(cat $f.err)"
+  else
+    [ $f = Thrown ] || grep -q "PaperLean: a further frontend in this process (.*): reuse of results and its oracle are off" $f.err ||
+      fail "$f.lean did not say that reuse is off: $(cat $f.err)"
+  fi
 }
 check Success 0
 check InnerError 0

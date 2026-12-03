@@ -4,9 +4,10 @@
 #include <stdio.h>
 
 extern void lean_initialize_runtime_module(void);
+/* Lean v4.36.0's ABI: `configure (options : @& Options) : IO Unit` borrows its options and returns
+   an `IO` result that reports a failure to apply an option. */
 extern lean_object *lean_uv_event_loop_configure(lean_object *);
 extern lean_object *l_Std_Internal_UV_Loop_configure___boxed(lean_object *, lean_object *);
-extern lean_object *lean_uv_event_loop_configure_checked(lean_object *);
 extern uint8_t lean_uv_event_loop_alive(void);
 
 #ifdef UV_ABI_INJECT
@@ -32,25 +33,23 @@ static lean_object *options(int enable) {
 
 static int exercise(int at) {
     lean_object *opt = options(at != 0);
-    for (int route = 0; route < 3; ++route) {
+    for (int route = 0; route < 2; ++route) {
 #ifdef UV_ABI_INJECT
         fail_at = at;
         calls = failures = 0;
 #endif
-        if (route < 2) {
-            lean_inc(opt); /* the legacy entry owns its argument */
-            lean_object *unit = route == 0
-                ? lean_uv_event_loop_configure(opt)
-                : l_Std_Internal_UV_Loop_configure___boxed(opt, lean_box(0));
-            if (unit != lean_box(0) || !lean_is_exclusive(opt)) return 1 + route;
+        lean_object *result;
+        if (route == 0) {
+            result = lean_uv_event_loop_configure(opt); /* borrows its argument */
         } else {
-            lean_object *result = lean_uv_event_loop_configure_checked(opt);
-            if (!lean_is_exclusive(opt)) return 3;
-            if (at ? !lean_io_result_is_error(result) :
-                     !lean_io_result_is_ok(result) || lean_io_result_get_value(result) != lean_box(0))
-                return 4;
-            lean_dec(result);
+            lean_inc(opt); /* the boxed entry owns its argument and releases it */
+            result = l_Std_Internal_UV_Loop_configure___boxed(opt, lean_box(0));
         }
+        if (!lean_is_exclusive(opt)) return 1 + route;
+        if (at ? !lean_io_result_is_error(result) :
+                 !lean_io_result_is_ok(result) || lean_io_result_get_value(result) != lean_box(0))
+            return 3 + route;
+        lean_dec(result);
 #ifdef UV_ABI_INJECT
         if (calls != at || failures != (at != 0)) return 5;
 #endif

@@ -4,7 +4,10 @@ import all Lean.Meta.Basic
 import all Lean.PaperLean.SectionVars
 open Lean Meta PaperLean.SectionVars
 
--- Frozen 9854b799 map rebuild, without semantic edits.
+-- Frozen 9854b799 map rebuild, without semantic edits, but for the cache of `synthInstance`: v4.36.0's
+-- holds a list of entries with the dependencies they were computed under for each key, and PaperLean's
+-- `rmCache` passes it on untouched (a recording that left entries there is not reused:
+-- `Lean.PaperLean.SectionVars`), so the reference does so too, and the test checks that it is passed on as is.
 private unsafe def referenceRmCache (c : Meta.Cache) : RemapM Meta.Cache := do
   let inferType ← c.inferType.foldlM (init := {}) fun acc k v =>
     return acc.insert { k with expr := ← rmExpr k.expr } (← rmExpr v)
@@ -22,33 +25,16 @@ private unsafe def referenceRmCache (c : Meta.Cache) : RemapM Meta.Cache := do
       return (acc.erase k).insert { k with expr := ← rmExpr k.expr } v
     else
       return acc
-  let synthInstance ← c.synthInstance.foldlM (init := {}) fun acc k v => do
-    let k' := { k with type := ← rmExpr k.type, localInsts := ← rmLocalInsts k.localInsts }
-    let v' ← v.mapM fun r => return { r with
-      expr := ← rmExpr r.expr, mvars := ← r.mvars.mapM rmExpr }
-    return acc.insert k' v'
+  let synthInstance := c.synthInstance
   return { c with inferType, whnf, funInfo, synthInstance }
 
 
-private def exactResult (a b : Option AbstractMVarsResult) : Bool :=
-  match a, b with
-  | some a, some b => a.paramNames == b.paramNames && a.expr.equal b.expr &&
-    a.mvars.size == b.mvars.size && (a.mvars.zip b.mvars).all fun (x, y) => x.equal y
-  | none, none => true
-  | _, _ => false
-
-private def exactCaches (a b : Meta.Cache) : Bool :=
+private unsafe def exactCaches (a b : Meta.Cache) : Bool :=
   a.inferType.toList.length == b.inferType.toList.length &&
   a.inferType.foldl (init := true) (fun ok k v => ok &&
     (b.inferType.findEntry? k).any fun (k', v') =>
       k.configKey == k'.configKey && k.expr.equal k'.expr && v.equal v') &&
-  a.synthInstance.toList.length == b.synthInstance.toList.length &&
-  a.synthInstance.foldl (init := true) (fun ok k v => ok &&
-    (b.synthInstance.findEntry? k).any fun (k', v') =>
-      k.type.equal k'.type && k.synthPendingDepth == k'.synthPendingDepth &&
-      k.localInsts.size == k'.localInsts.size &&
-      (k.localInsts.zip k'.localInsts).all (fun (x, y) =>
-        x.className == y.className && x.fvar.equal y.fvar) && exactResult v v')
+  ptrEq a.synthInstance.root b.synthInstance.root
 
 private unsafe def mapTests : Bool := Id.run do
   let f := shiftName `test 0 16 16
@@ -60,10 +46,11 @@ private unsafe def mapTests : Bool := Id.run do
   let exprs := #[closed, fv, mv, lm, outside,
     mkFVar ⟨Name.num `test 17⟩, -- collides with shifted fv
     mkLambda `named .implicit closed (mkApp fv (mkBVar 0))]
-  let result (e : Expr) (mvars : Array Expr := #[]) : Option AbstractMVarsResult :=
-    some { paramNames := #[`u], mvars, expr := e }
+  let result (e : Expr) (mvars : Array Expr := #[]) : List SynthInstanceCacheEntry :=
+    [{ deps := default, result? := some { paramNames := #[`u], mvars, expr := e } }]
   let synthKey (e : Expr) (is : LocalInstances := #[]) : SynthInstanceCacheKey :=
-    { type := e, localInsts := is, synthPendingDepth := 3 }
+    { type := e, localInsts := is, synthPendingDepth := 3, maxResultSize := 128, optionFlags := default,
+      tracing := false, isExporting := false }
   let localInst (e : Expr) : LocalInstance := { className := `TestClass, fvar := e }
   -- Closed and out-of-range identifiers preserve entire maps, keys and values.
   for e in [closed, outside] do

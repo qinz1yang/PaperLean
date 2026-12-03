@@ -10,6 +10,13 @@
 # and no recording of them is used. Each file gives what Lean gives, i.e. what PaperLean gives when it
 # reuses nothing (`PAPERLEAN_EXACT`), and the debug log (`PAPERLEAN_DEBUG_REUSE`) says why.
 
+# Reuse is suspended in PaperLean on Lean v4.36.0 (`Lean.PaperLean.Speculation.reuse` is `false` whatever is asked, see its
+# docstring), so no elaboration is recorded or refused and the debug log has no reasons. While REUSE_SUSPENDED=1 the check
+# that the debug log says why is replaced by: a run with the debug log gives exactly what a run that reuses nothing gives;
+# every other check is kept (what each file gives is what Lean gives, and each file tests what it should). With
+# REUSE_SUSPENDED=0 (reuse back on) the original check runs.
+REUSE_SUSPENDED=1
+
 unset PAPERLEAN_EXACT PAPERLEAN_REUSE_ORACLE PAPERLEAN_REUSE_STATS
 export PAPERLEAN_REUSE=1
 cd "$TMP_DIR"
@@ -191,8 +198,12 @@ for f in UvEnv GlobalRef WorkingDir ExtRef InnerRef Promise Counter Handle Chmod
   [ $r1 = $r2 ] && cmp -s $f.reuse.out $f.exact.out ||
     fail "$f.lean differs from a run that reuses nothing (exit $r1 vs $r2):
 $(diff $f.reuse.out $f.exact.out)"
+  if [ "$REUSE_SUSPENDED" = 1 ]; then
+    cmp -s $f.debug.out $f.exact.out || fail "$f.lean: the debug run differs from a run that reuses nothing: $(diff $f.debug.out $f.exact.out)"
+  else
   grep -q "section variables not kept: not recordable: .*not on the whitelist" $f.debug.out ||
     fail "$f.lean: the debug log does not say why: $(grep PaperLean $f.debug.out)"
+  fi
   # (a file whose state does not change in Lean tests nothing)
   case $f in
     FsChange) grep -q "t0 : False → True" $f.exact.out && grep -q "t1 : True → True" $f.exact.out;;

@@ -200,7 +200,7 @@ def PreparedData.checkPaths (d : PreparedData) : Except String PreparedData := d
   return d
 
 /-- The first line of `e`, without the line that names the file. -/
-private def firstLine (e : IO.Error) : String :=
+def firstLine (e : IO.Error) : String :=
   ((toString e).split '\n' |>.toStringList).headD ""
 
 /-- Whether `p` is a FIFO or another special file, which only damage puts at a side file: opening it
@@ -281,7 +281,7 @@ public def availableSpace (dir : FilePath) : IO Nat := do
 public def freshGeneration : BaseIO Nat := Lean.PaperLean.nextFileGeneration
 
 -- The handle's scope ends before its caller may rename or remove the temporary.
-private def fillNew (file : FilePath) (write : IO.FS.Handle → IO Unit) :
+def fillNew (file : FilePath) (write : IO.FS.Handle → IO Unit) :
     IO (Option (Except IO.Error Unit)) := do
   let h ← try IO.FS.Handle.mk file .writeNew catch
     | .alreadyExists .. => return none
@@ -297,7 +297,7 @@ public def writeNewFile (file : FilePath) (write : IO.FS.Handle → IO Unit) : I
     throw err
   return true
 
-private partial def writeSibling (file : FilePath) (pid : UInt32) (write : IO.FS.Handle → IO Unit) :
+partial def writeSibling (file : FilePath) (pid : UInt32) (write : IO.FS.Handle → IO Unit) :
     IO FilePath := do
   let tmp := file.addExtension s!"tmp.{pid}-{← freshGeneration}"
   if ← writeNewFile tmp write then return tmp
@@ -360,6 +360,15 @@ public def explicitDataVars : BaseIO Bool := do
   if (← IO.getEnv dataMarker).isSome then return false
   dataVars.anyM fun v => return (← IO.getEnv v).isSome
 
+/-- The values that `applyWorkspaceData` gives `dataVars` and `dataMarker` (`none`: unset). -/
+public def workspaceDataVars (wsDir : FilePath) : BaseIO (Array (String × Option String)) := do
+  let dir := dataDir wsDir
+  let vars := match ← readPreparedData wsDir with
+    | some (.ok d) => if d.mismatch?.isNone then d.vars dir else #[]
+    | _ => #[]
+  return dataVars.map (fun name => (name, (vars.find? (·.1 == name)).map (·.2))) |>.push
+    (dataMarker, if vars.isEmpty then none else some dir.toString)
+
 /--
 Lets every `lean` that Lake starts for the workspace in `wsDir` use its prepared data, if Lake runs
 for a `paperlean` command (`accelerated`), the user set none of `dataVars` and the data is for this
@@ -368,30 +377,14 @@ workspace that they were set to is replaced). Says nothing; `paperlean status` a
 report.
 -/
 public def applyWorkspaceData (wsDir : FilePath) : BaseIO Unit := do
-  let dir := dataDir wsDir
-  let vars := match ← readPreparedData wsDir with
-    | some (.ok d) => if d.mismatch?.isNone then d.vars dir else #[]
-    | _ => #[]
-  for name in dataVars do
-    Lean.PaperLean.setEnv name ((vars.find? (·.1 == name)).map (·.2))
-  Lean.PaperLean.setEnv dataMarker (if vars.isEmpty then none else some dir.toString)
+  for (name, value) in ← workspaceDataVars wsDir do
+    Lean.PaperLean.setEnv name value
 
 /-- `applyWorkspaceData`, unless a later command must not replace variables that the user set. -/
 public def useWorkspaceData (wsDir : FilePath) : BaseIO Unit := do
   unless ← accelerated do return
   if ← explicitDataVars then return
   if (← IO.getEnv dataMarker) == some (dataDir wsDir).toString then return
-  applyWorkspaceData wsDir
-
-/--
-Replaces the prepared data that this process and its later children use with the workspace's current
-data (`applyWorkspaceData`), as a build does after it prepared part of a package (`paperlean build`
-only; `Lake.PaperLean.MidBuild`). Children already started keep the variables that they were started
-with; later ones inherit the new data. Does nothing where `useWorkspaceData` may not set them.
--/
-public def reloadWorkspaceData (wsDir : FilePath) : BaseIO Unit := do
-  unless ← accelerated do return
-  if ← explicitDataVars then return
   applyWorkspaceData wsDir
 
 /--
@@ -421,11 +414,18 @@ public def dataLockFile (dir : FilePath) : FilePath :=
   dir.withFileName s!"{dir.fileName.getD "paperlean"}-lock.paperlean"
 
 /-- Opens the file `lock`, which `withDataLock` and `withDataInUse` lock. -/
-private def openDataLock (lock : FilePath) : IO IO.FS.Handle := do
+def openDataLock (lock : FilePath) : IO IO.FS.Handle := do
   if ← isSpecialFile lock then throw <| IO.userError "it is not a regular file"
   if let some parent := lock.parent then IO.FS.createDirAll parent
-  -- (appending creates the file if it is missing and never truncates it)
-  IO.FS.Handle.mk lock .append
+  -- created if missing, then opened to read and write (`r+`: never truncates): on NFS, where `flock` is emulated
+  -- by byte-range locks, the shared lock of `withDataInUse` needs a readable descriptor and the exclusive one a
+  -- writable descriptor (EBADF otherwise: a write-only `.append` handle failed `lake paperlean build` on NFS)
+  unless ← lock.pathExists do
+    try discard <| IO.FS.Handle.mk lock .writeNew catch
+      | .alreadyExists .. => pure ()
+      | e => throw e
+  if ← isSpecialFile lock then throw <| IO.userError "it is not a regular file"
+  IO.FS.Handle.mk lock .readWrite
 
 /--
 Runs `act` holding the exclusive lock of the prepared data in `dir` (an operating-system lock on

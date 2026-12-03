@@ -15,9 +15,16 @@
 # `paperlean build` says it in its summary. It needs official Lean, at `$OFFICIAL_LEAN_TOOLCHAIN` or
 # elan's, and fails without it.
 
-OFFICIAL=${OFFICIAL_LEAN_TOOLCHAIN:-$HOME/.elan/toolchains/leanprover--lean4---v4.35.0-rc3}
+# Reuse is suspended in PaperLean on Lean v4.36.0 (`Lean.PaperLean.Speculation.reuse` is `false` whatever is asked, see its
+# docstring), so no recording is run, none is refused, and the statistics and the summary of `paperlean build` hold no
+# reasons ("not on the whitelist", "reads ..."). While REUSE_SUSPENDED=1 the checks of what the statistics and the summary
+# say are not made; everything else is: every output and exit code is official Lean's, in `PAPERLEAN_EXACT=1` and with a
+# request to reuse, every `.olean` is that of a run that reuses nothing, and nothing is reused. With REUSE_SUSPENDED=0
+# (reuse back on) the original checks run.
+REUSE_SUSPENDED=1
+OFFICIAL=${OFFICIAL_LEAN_TOOLCHAIN:-$HOME/.elan/toolchains/leanprover--lean4---v4.36.0}
 [ -x "$OFFICIAL/bin/lean" ] ||
-  fail "official Lean 4.35.0-rc3 is not at $OFFICIAL (set OFFICIAL_LEAN_TOOLCHAIN to where it is)"
+  fail "official Lean v4.36.0 is not at $OFFICIAL (set OFFICIAL_LEAN_TOOLCHAIN to where it is)"
 export XDG_CACHE_HOME="$(cd "$TMP_DIR" && pwd -P)/cache"
 cd "$TMP_DIR"
 official() { "$OFFICIAL/bin/lean" "$@"; }
@@ -75,7 +82,7 @@ check() {
     $DIFF -- $f.official.out $f.exact.out || fail "$f: the output of exact differs from official Lean's"
     $DIFF -- $f.official.out $f.reuse.out || fail "$f: the output of reuse differs from official Lean's"
     # (the reason is the fallback's report; the reuse must not have happened behind it)
-    grep -q "$why" $f$v.stats || fail "$f: the statistics do not say why: $(cat $f$v.stats)"
+    [ "$REUSE_SUSPENDED" = 1 ] || grep -q "$why" $f$v.stats || fail "$f: the statistics do not say why: $(cat $f$v.stats)"
     awk -F '\t' '$6 == 0' $f$v.stats | grep -q . || fail "$f: reused its variables: $(cat $f$v.stats)"
   done
 }
@@ -266,7 +273,7 @@ PAPERLEAN_REUSE=1 PAPERLEAN_REUSE_STATS=mod_main.stats lean --setup ModMain.json
 set -e
 [ $r1 = 1 ] && [ $r2 = 1 ] || fail "ModMain.lean: official $r1, reuse $r2: $(cat mod_main.reuse.out)"
 $DIFF -- mod_main.official.out mod_main.reuse.out || fail "ModMain.lean: the output differs from official Lean's"
-grep -q "$READS" mod_main.stats || fail "ModMain.lean does not say why: $(cat mod_main.stats)"
+[ "$REUSE_SUSPENDED" = 1 ] || grep -q "$READS" mod_main.stats || fail "ModMain.lean does not say why: $(cat mod_main.stats)"
 
 # code that Lean's own functions run, in a table that no name of a recording leads to: a simproc is
 # evaluated when its module is imported
@@ -447,7 +454,7 @@ EOF
   rm -f ext.stats
   PAPERLEAN_REUSE=1 PAPERLEAN_REUSE_STATS=ext.stats lean -DmaxRecDepth=0 ExtMain.lean > ext.out 2>&1 ||
     fail "ExtMain.lean with $p: $(cat ext.out)"
-  grep -q "$READS" ext.stats || fail "$p: the statistics do not say why: $(cat ext.stats)"
+  [ "$REUSE_SUSPENDED" = 1 ] || grep -q "$READS" ext.stats || fail "$p: the statistics do not say why: $(cat ext.stats)"
   awk -F '\t' '$6 == 0' ext.stats | grep -q . || fail "$p: reused its variables: $(cat ext.stats)"
 done
 
@@ -474,5 +481,5 @@ theorem t2 : True := h
 theorem t3 : True := h
 EOF
 capture lake paperlean build
-grep -Eq "^  3 section variables: not recordable: the elaborator .*ChooseProp.*, not on the whitelist \(Root\.lean:[0-9]+:[0-9]+\)$" "$CAPTURED.out.produced" ||
+[ "$REUSE_SUSPENDED" = 1 ] || grep -Eq "^  3 section variables: not recordable: the elaborator .*ChooseProp.*, not on the whitelist \(Root\.lean:[0-9]+:[0-9]+\)$" "$CAPTURED.out.produced" ||
   fail "the summary does not say why: $(cat "$CAPTURED.out.produced")"

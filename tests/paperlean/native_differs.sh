@@ -5,8 +5,9 @@
 # code differs from interpreting it, while other modules keep theirs:
 # - a nullary constant whose evaluation has effects (a reference, the time, `dbgTrace`, a panic, also in
 #   Lean's library or a primitive of the runtime), which native code evaluates once per process and the
-#   interpreter in each of its runs, or a closed term in a function that does; a token for `IO` code
-#   may come from anywhere that can give one a value;
+#   interpreter in each of its runs; a token for `IO` code may come from anywhere that can give one a
+#   value; a closed term that panics (which native code evaluates at its first use since Lean v4.36.0)
+#   leaves the module's code native except for what can reach it, which is interpreted;
 # - what a primitive gets back from a closure and gives to the next one counts, and what cannot be
 #   told of the flow of closures counts as an effect;
 # - a library with a symbol that nothing defines, which fails to load instead of killing the process
@@ -347,7 +348,10 @@ native ArrPanic UseArrPanic.lean
 check_out_contains "paperlean-timing native libs=0 modules=0"
 ! grep -q PANIC "$CAPTURED.out.produced" || fail "importing evaluated a constant that panics"
 same_as_plain UseArrPanic.lean
-# in a closed term of a function that nothing calls
+# In a closed term of a function: since Lean v4.36.0 native code evaluates a closed term at its first use
+# (`EmitC`'s `lean_once_cell_t`), once per process, and the interpreter once per run, so the function is
+# interpreted all the same (`ModuleNativeData.interpretOnly`) and the rest of the module's code is native:
+# each run panics, as with the interpreter (official Lean v4.36.0 prints one PANIC per `#eval` here).
 cat > ClosedPanic.lean <<'END'
 def inFunction (n : Nat) : Nat := n + "y".toNat!
 def closedPanic1 (n : Nat) : Nat := n + 1
@@ -359,9 +363,78 @@ import ClosedPanic
 #eval inFunction 1
 END
 build ClosedPanic
+capture env LEAN_PATH="$LIB" lean --run "$TMP_DIR/native_helper.lean" interp ClosedPanic
+check_out_contains "interp ClosedPanic: inFunction"
+check_out_contains "interp-done=true"
+! grep -q "interp ClosedPanic: closedPanic1" "$CAPTURED.out.produced" || fail "closedPanic1 cannot reach the closed term"
 native ClosedPanic UseClosedPanic.lean
-check_out_contains "paperlean-timing native libs=0 modules=0"
+check_out_contains "paperlean-timing native libs=1 modules=1"
+[ "$(grep -c PANIC "$CAPTURED.out.produced")" = 2 ] || fail "the closed term did not panic in each run"
 same_as_plain UseClosedPanic.lean
+# (the same library without its interpret-only declarations: the closed term panics once, which is what
+# they are for)
+export NATIVE_HELPER_NO_INTERP=1
+build ClosedPanic
+unset NATIVE_HELPER_NO_INTERP
+native ClosedPanic UseClosedPanic.lean
+check_out_contains "paperlean-timing native libs=1 modules=1"
+[ "$(grep -c PANIC "$CAPTURED.out.produced")" = 1 ] || fail "without interpret-only declarations, the closed term should panic once"
+# What reaches such a function from another module (directly, or as a closure that an eager constant
+# holds) is interpreted too; the other code of both modules is native.
+cat > ClosedPanicUser.lean <<'END'
+import ClosedPanic
+def useIt (n : Nat) : Nat := inFunction n * 2
+structure Handler where
+  run : Nat → Nat
+def handler : Handler := ⟨fun n => inFunction (n + 1)⟩
+def other (n : Nat) : Nat := closedPanic1 n + 3
+END
+cat > UseClosedPanicUser.lean <<'END'
+import ClosedPanicUser
+#eval other 1
+#eval useIt 1
+#eval useIt 2
+#eval handler.run 1
+#eval handler.run 2
+END
+build ClosedPanic ClosedPanicUser
+capture env LEAN_PATH="$LIB" lean --run "$TMP_DIR/native_helper.lean" interp ClosedPanic ClosedPanicUser
+check_out_contains "interp ClosedPanicUser: useIt"
+check_out_contains "interp ClosedPanicUser: handler"
+! grep -q "interp ClosedPanicUser: other$" "$CAPTURED.out.produced" || fail "other cannot reach the closed term"
+native ClosedPanic UseClosedPanicUser.lean
+check_out_contains "paperlean-timing native libs=1 modules=2"
+[ "$(grep -c PANIC "$CAPTURED.out.produced")" = 4 ] || fail "a caller of the closed term ran natively"
+same_as_plain UseClosedPanicUser.lean
+# An `[init]` declaration that holds such a function: its native initializer would make a native closure of
+# it, which the interpreter would then run, so the module is not pure.
+cat > ClosedPanicInit.lean <<'END'
+import ClosedPanic
+initialize hook : IO.Ref (Nat → Nat) ← IO.mkRef inFunction
+def runHook (n : Nat) : IO Nat := return (← hook.get) n
+END
+build ClosedPanic ClosedPanicInit
+capture env LEAN_PATH="$LIB" lean --run "$TMP_DIR/native_helper.lean" check ClosedPanic ClosedPanicInit
+check_out_contains "impure ClosedPanicInit.olean: its \`[init]\` declaration"
+check_out_contains "bad=1"
+# Quoted identifiers can hold tabs, newlines and dots: the analysis's records and the manifest carry names as
+# `nameKey`s, which the loader compares with its own `name_key` of each declaration (were the two texts to
+# differ, these would run natively and panic once). `«dot.ted»` (one component) can reach the closed term,
+# `dot.ted` (two) cannot.
+printf 'def «tab\there» (n : Nat) : Nat := n + "y".toNat!\ndef «new\nline» (n : Nat) : Nat := n + "z".toNat!\n' > Quoted.lean
+printf 'def «dot.ted» (n : Nat) : Nat := «tab\there» n + 1\ndef dot.ted (n : Nat) : Nat := n + 5\n' >> Quoted.lean
+printf 'def quotedPure (n : Nat) : Nat := n + 2\n' >> Quoted.lean
+printf 'import Quoted\n#eval quotedPure 1\n#eval «tab\there» 1\n#eval «tab\there» 2\n#eval «new\nline» 1\n#eval «new\nline» 2\n#eval «dot.ted» 1\n#eval dot.ted 1\n' > UseQuoted.lean
+build Quoted
+capture env LEAN_PATH="$LIB" lean --run "$TMP_DIR/native_helper.lean" interp Quoted
+check_out_contains "interp Quoted: «dot.ted»"
+check_out_contains "interp-done=true malformed=0"
+! grep -q "interp Quoted: dot.ted$" "$CAPTURED.out.produced" || fail "dot.ted cannot reach the closed term"
+! grep -q "interp Quoted: quotedPure" "$CAPTURED.out.produced" || fail "quotedPure cannot reach the closed term"
+native Quoted UseQuoted.lean
+check_out_contains "paperlean-timing native libs=1 modules=1"
+[ "$(grep -c PANIC "$CAPTURED.out.produced")" = 5 ] || fail "a declaration with a quoted name that can reach the closed term ran natively"
+same_as_plain UseQuoted.lean
 cat > Fires.lean <<'END'
 def goodNat : Nat := "12".toNat!
 def goodAssert : Nat := assert! (goodNat == 12); goodNat + 1

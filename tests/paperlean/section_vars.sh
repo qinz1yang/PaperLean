@@ -22,6 +22,15 @@
 # a reuse renames the binder names of the quotation context in the keys of Lean's `funInfo` cache,
 # which the oracle compares with their binder names.
 
+# Re-targeted to Lean v4.36.0. Reuse is suspended in PaperLean on v4.36.0: `Lean.PaperLean.Speculation.reuse` is `false`
+# whatever is asked (see its docstring: v4.36.0's cache of typeclass results across commands is not covered by what a reuse
+# records), so a request to reuse reuses nothing, the oracle has nothing to compare, a fault put in on purpose
+# (`PAPERLEAN_REUSE_FAULT`) applies nowhere, and the statistics hold zeros without reasons. While REUSE_SUSPENDED=1 every
+# comparison of an output or an `.olean` with Lean's is kept, the checks that variables were reused, or why they were not,
+# say that nothing was, the oracle's faults are not found, and a further frontend has nothing to turn off, so it says
+# nothing; with REUSE_SUSPENDED=0 (reuse back on) the original checks run.
+REUSE_SUSPENDED=1
+
 export PAPERLEAN_REUSE=1
 
 cat > "$TMP_DIR/SectionVars.lean" <<'EOF'
@@ -141,8 +150,12 @@ $DIFF -- expected.out run.out || fail "the output with the oracle differs from L
 lean Stats.lean > stats.out 2>&1
 R=$(sed -n 's/.*reused \([0-9]*\), elaborated \([0-9]*\), of them after a change \([0-9]*\).*/\1 \3/p' stats.out)
 set -- $R
+if [ "$REUSE_SUSPENDED" = 1 ]; then
+  [ "$R" = "0 0" ] || fail "reuse is suspended, but: $(tail -2 stats.out)"
+else
 [ -n "${1:-}" ] && [ "$1" -ge 6 ] || fail "too few reuses: $(tail -2 stats.out)"
 [ "${2:-0}" -ge 3 ] || fail "the changed name resolutions were not noticed: $(tail -2 stats.out)"
+fi
 # `PAPERLEAN_EXACT` reuses nothing
 PAPERLEAN_EXACT=1 lean Stats.lean > exact.out 2>&1
 grep -q "reused 0," exact.out || fail "the exact run reused: $(grep reused exact.out)"
@@ -186,10 +199,15 @@ theorem e3 : n + 0 = n := rfl
 EOF2
 PAPERLEAN_REUSE_STATS=user_elab.stats lean UserElab.lean > user_elab.out 2>&1 ||
   fail "UserElab.lean failed: $(cat user_elab.out)"
+if [ "$REUSE_SUSPENDED" = 1 ]; then
+  awk -F '\t' '$1 == "UserElab.lean" && $6 == 0' user_elab.stats | grep -q . ||
+    fail "binders of a user elaborator were reused: $(cat user_elab.stats)"
+else
 awk -F '\t' '$1 == "UserElab.lean" && $6 == 0 && $7 == 3' user_elab.stats | grep -q . ||
   fail "binders of a user elaborator were reused: $(cat user_elab.stats)"
 grep -q "NatType.*not on the whitelist=3@" user_elab.stats ||
   fail "UserElab.lean does not say why: $(cat user_elab.stats)"
+fi
 # binders with a numeral (`2 ^ n`, whose default instances are tried) are reused
 cat > Numeral.lean <<'EOF2'
 import Lean
@@ -201,7 +219,7 @@ theorem t3 : True := trivial
 EOF2
 PAPERLEAN_REUSE_STATS=numeral.stats lean Numeral.lean > numeral.out 2>&1 ||
   fail "Numeral.lean failed: $(cat numeral.out)"
-awk -F '\t' '$1 == "Numeral.lean" && $6 >= 2' numeral.stats | grep -q . ||
+[ "$REUSE_SUSPENDED" = 1 ] || awk -F '\t' '$1 == "Numeral.lean" && $6 >= 2' numeral.stats | grep -q . ||
   fail "binders with a numeral were not reused: $(cat numeral.stats)"
 # an elaborator that starts a task makes the elaboration unusable: the task's work is not recorded
 cat > Task.lean <<'EOF2'
@@ -215,7 +233,7 @@ theorem e3 : n + 0 = n := rfl
 EOF2
 PAPERLEAN_DEBUG_REUSE=1 PAPERLEAN_REUSE_STATS=task.stats lean Task.lean > task.out 2>&1 ||
   fail "Task.lean failed: $(cat task.out)"
-grep -q "section variables not kept: not recordable: .*a task" task.out ||
+[ "$REUSE_SUSPENDED" = 1 ] || grep -q "section variables not kept: not recordable: .*a task" task.out ||
   fail "the task was not noticed: $(cat task.out)"
 awk -F '\t' '$1 == "Task.lean" && $6 == 0' task.stats | grep -q . ||
   fail "section variables whose elaborator starts a task were reused: $(cat task.stats)"
@@ -334,7 +352,7 @@ lean Mvars.lean > mvars.out 2>&1 && fail "Mvars.lean did not fail as in Lean"
 $DIFF -- mvars.expected mvars.out || fail "metavariables are numbered otherwise than in Lean"
 { echo "import Lean"; cat Mvars.lean; echo 'run_cmd do let (r, _, _) ← Lean.PaperLean.SectionVars.stats; Lean.logInfo m!"reused {r}"'; } > MvarsStats.lean
 lean MvarsStats.lean > mvars_stats.out 2>&1 || true
-grep -q "reused [1-9]" mvars_stats.out || fail "Mvars.lean reused nothing: $(tail -2 mvars_stats.out)"
+[ "$REUSE_SUSPENDED" = 1 ] || grep -q "reused [1-9]" mvars_stats.out || fail "Mvars.lean reused nothing: $(tail -2 mvars_stats.out)"
 # the elaboration of the variables after instances of their classes and macros of their syntax kinds
 # are added, and the typeclass results reused across these changes (the expected output is official
 # Lean's)
@@ -375,8 +393,12 @@ PAPERLEAN_REUSE_ORACLE=1 lean Deps.lean > deps_oracle.out 2>&1 ||
 lean DepsStats.lean > deps_stats.out 2>&1
 R=$(sed -n 's/.*reused \([0-9]*\), elaborated \([0-9]*\), of them after a change \([0-9]*\).*/\1 \3/p' deps_stats.out)
 set -- $R
+if [ "$REUSE_SUSPENDED" = 1 ]; then
+  [ "$R" = "0 0" ] || fail "reuse is suspended, but: $(tail -2 deps_stats.out)"
+else
 [ -n "${1:-}" ] && [ "$1" -ge 3 ] || fail "too few reuses: $(tail -2 deps_stats.out)"
 [ "${2:-0}" -ge 2 ] || fail "the changes of instances and macros were not noticed: $(tail -2 deps_stats.out)"
+fi
 # variables whose names and types have names with macro scopes (an instance binder, an arrow, the
 # binder of a macro, an inaccessible binder): the declarations are Lean's, also in their binder names
 # (the module is the one of a run that reuses nothing)
@@ -396,7 +418,7 @@ PAPERLEAN_REUSE_STATS=hyg.stats lean -o hyg/reuse.olean Hygiene.lean > hyg.out 2
   fail "Hygiene.lean failed: $(cat hyg.out)"
 PAPERLEAN_EXACT=1 lean -o hyg/exact.olean Hygiene.lean > hyg_exact.out 2>&1 ||
   fail "Hygiene.lean failed without reuse: $(cat hyg_exact.out)"
-awk -F '\t' '$1 == "Hygiene.lean" && $6 >= 3' hyg.stats | grep -q . ||
+[ "$REUSE_SUSPENDED" = 1 ] || awk -F '\t' '$1 == "Hygiene.lean" && $6 >= 3' hyg.stats | grep -q . ||
   fail "Hygiene.lean reused too few elaborations: $(cat hyg.stats)"
 cmp -s hyg/reuse.olean hyg/exact.olean || fail "the declarations of Hygiene.lean differ from Lean's"
 $DIFF -- hyg_exact.out hyg.out || fail "the output of Hygiene.lean differs from Lean's"
@@ -415,7 +437,7 @@ PAPERLEAN_EXACT=1 lean Auto.lean > auto_exact.out 2>&1
 $DIFF -- auto_exact.out auto.out || fail "the output of Auto.lean differs from Lean's"
 grep -q "@a2 : ∀ {α β : Sort u_1} (x : α) (y : β), x ≍ y → y ≍ x" auto.out ||
   fail "Auto.lean does not test what it should: $(cat auto.out)"
-awk -F '\t' '$1 == "Auto.lean" && $6 >= 2' auto.stats | grep -q . ||
+[ "$REUSE_SUSPENDED" = 1 ] || awk -F '\t' '$1 == "Auto.lean" && $6 >= 2' auto.stats | grep -q . ||
   fail "variables with auto-bound implicits were not reused: $(cat auto.stats)"
 # the oracle checks every entry of Lean's caches that a reuse sets: with a fault put in on purpose
 # (`PAPERLEAN_REUSE_FAULT=stale-cache` keeps an entry of the `inferType` cache under its key from
@@ -446,6 +468,12 @@ PAPERLEAN_EXACT=1 lean Stale.lean > stale_exact.out 2>&1
 oracle_fails() {
   local fault=$1 what=$2 f=$3 r=0
   PAPERLEAN_REUSE_FAULT=$fault PAPERLEAN_REUSE_ORACLE=1 lean $f > oracle_fault.out 2> oracle_fault.err || r=$?
+  if [ "$REUSE_SUSPENDED" = 1 ]; then
+    # (nothing is reused, so the oracle has nothing to compare and the fault is put in nowhere)
+    [ $r = 0 ] || fail "$f: lean failed with a fault put in though nothing is reused: $(cat oracle_fault.out oracle_fault.err)"
+    ! grep -q "wrong entries: 1" oracle_fault.out || fail "$f: a wrong entry was observed: $(cat oracle_fault.out)"
+    return
+  fi
   [ $r != 0 ] || fail "$f: the oracle let a wrong entry pass: $(cat oracle_fault.out)"
   grep -q "PaperLean: the reuse oracle found a difference: section variables: elaborated differently ($what" oracle_fault.err ||
     fail "$f: the oracle did not say what differs: $(cat oracle_fault.err)"
@@ -472,8 +500,12 @@ PAPERLEAN_EXACT=1 lean --run Driver.lean > driver_exact.out 2>&1 ||
 PAPERLEAN_REUSE_FAULT=stale-cache PAPERLEAN_REUSE_ORACLE=1 lean --run Driver.lean \
   > driver.out 2> driver.err || fail "Driver.lean failed: $(cat driver.out driver.err)"
 $DIFF -- driver_exact.out driver.out || fail "the output of a further frontend differs from Lean's"
+if [ "$REUSE_SUSPENDED" = 1 ]; then
+  ! grep -q "PaperLean: a further frontend" driver.err || fail "a further frontend says that reuse is turned off, which was never on: $(cat driver.err)"
+else
 grep -q "PaperLean: a further frontend in this process (<inner>): reuse of results and its oracle are off from here on" driver.err ||
   fail "a further frontend did not say that reuse is off: $(cat driver.err)"
+fi
 # variables elaborated with info trees off are not reused with them on, nor the other way round
 # (the fresh names may differ, which `P` drops); the oracle finds no difference
 cat > InfoEnabled.lean <<'EOF2'
@@ -501,7 +533,7 @@ PAPERLEAN_EXACT=1 lean InfoEnabled.lean 2>&1 | sed "$P" > info_exact.out
 [ "$(grep -c "isBinder := true" info_exact.out)" -ge 3 ] ||
   fail "InfoEnabled.lean does not test what it should: $(cat info_exact.out)"
 $DIFF -- info_exact.out info.out || fail "variables were reused across the enabling of info trees"
-awk -F '\t' '$1 == "InfoEnabled.lean" && $6 >= 1' info.stats | grep -q . ||
+[ "$REUSE_SUSPENDED" = 1 ] || awk -F '\t' '$1 == "InfoEnabled.lean" && $6 >= 1' info.stats | grep -q . ||
   fail "InfoEnabled.lean reused nothing: $(cat info.stats)"
 PAPERLEAN_REUSE_ORACLE=1 lean InfoEnabled.lean > info_oracle.out 2>&1 ||
   fail "InfoEnabled.lean failed with the oracle: $(cat info_oracle.out)"
@@ -519,7 +551,7 @@ theorem t4 : n = n := rfl
 EOF2
 PAPERLEAN_REUSE_STATS=otc.stats lean OracleTc.lean > /dev/null
 PAPERLEAN_REUSE_ORACLE=1 PAPERLEAN_REUSE_STATS=otc_oracle.stats lean OracleTc.lean > /dev/null
-awk -F '\t' '$6 >= 3' otc.stats | grep -q . || fail "OracleTc.lean reused too little: $(cat otc.stats)"
+[ "$REUSE_SUSPENDED" = 1 ] || awk -F '\t' '$6 >= 3' otc.stats | grep -q . || fail "OracleTc.lean reused too little: $(cat otc.stats)"
 [ "$(cut -f2 otc.stats)" = "$(cut -f2 otc_oracle.stats)" ] ||
   fail "the oracle's elaboration reused typeclass results: $(cat otc.stats otc_oracle.stats)"
 # the keys of Lean's `funInfo` cache have the binder names of their quotation context, here of the
@@ -560,7 +592,7 @@ LEAN_PATH=. PAPERLEAN_EXACT=1 lean FunInfoKey.lean > fun_info_exact.out 2>&1
 [ "$(grep -c "_hygCtx" fun_info_exact.out)" = 3 ] &&
   [ "$(grep "_hygCtx" fun_info_exact.out | sort -u | wc -l)" -eq 3 ] ||
   fail "FunInfoKey.lean does not test what it should: $(cat fun_info_exact.out)"
-awk -F '\t' '$1 == "FunInfoKey.lean" && $6 >= 2' fun_info.stats | grep -q . ||
+[ "$REUSE_SUSPENDED" = 1 ] || awk -F '\t' '$1 == "FunInfoKey.lean" && $6 >= 2' fun_info.stats | grep -q . ||
   fail "FunInfoKey.lean reused too little: $(cat fun_info.stats)"
 $DIFF -- fun_info_exact.out fun_info.out || fail "a key of the funInfo cache has the recording's names"
 LEAN_PATH=. PAPERLEAN_REUSE_ORACLE=1 lean FunInfoKey.lean > fun_info_oracle.out 2>&1 ||

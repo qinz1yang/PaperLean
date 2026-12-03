@@ -19,7 +19,7 @@ script runCollision (args) do
   let some initial := ws.findModule? `Bench.Early | error "missing first module"
   let some later := ws.findModule? `Bench.Late | error "missing later module"
   discard <| ws.runBuild do
-    discard <| (← initial.leanArts.fetch).await
+    discard <| (← initial.elabArts.fetch).await
     let dirs ← (ws.dir / ".lake" / "paperlean-setup").readDir
     let some dir := dirs[0]? | error "no run directory"
     let input ← (← later.input.fetch).await
@@ -36,7 +36,7 @@ script runCollision (args) do
       IO.FS.writeBinFile other bytes
       discard <| IO.Process.run {cmd := "ln", args := #["-s", other.toString, file.toString]}
     try
-      discard <| (← later.leanArts.fetch).await
+      discard <| (← later.elabArts.fetch).await
       let side := later.irPath "setup.paperlean"
       let json ← IO.ofExcept <| Json.parse (← IO.FS.readFile side)
       let raw ← IO.ofExcept <| Lean.PaperLean.setupFromJsonCompact? json
@@ -55,10 +55,10 @@ script fifoSource do
   let some late := ws.findModule? `Bench.Late | error "no late"
   discard <| ws.runBuild do
     discard <| (← root.input.fetch).await
-    discard <| (← early.leanArts.fetch).await
+    discard <| (← early.elabArts.fetch).await
     IO.FS.removeFile late.leanFile
     IO.FS.writeFile late.leanFile "module\n@[expose] public def ready := 17\n"
-    discard <| (← root.leanArts.fetch).await
+    discard <| (← root.elabArts.fetch).await
     let actual ← Lean.ModuleSetup.load (root.irPath "setup.paperlean")
     let stock ← (← root.setup.fetch).await
     unless toJson actual.importArts == toJson stock.importArts do error "wrong generated import"

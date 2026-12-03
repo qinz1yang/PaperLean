@@ -129,18 +129,18 @@ def concurrentlyAll (xs : Array (ContextAsync α))
   let ctx ← getContext
   let concurrentCtx ← ctx.fork
 
-  try
-    let tasks : Array (AsyncTask α) ← xs.mapM fun ctxAsync => do
-      let childCtx ← concurrentCtx.fork
-      async (prio := prio)
-        (try
-          ctxAsync childCtx
-        catch err => do
-          concurrentCtx.cancel .cancel
-          throw err
-        finally
-          childCtx.cancel .cancel)
+  let tasks : Array (AsyncTask α) ← xs.mapM fun ctxAsync => do
+    let childCtx ← concurrentCtx.fork
+    async (prio := prio)
+      (try
+        ctxAsync childCtx
+      catch err => do
+        concurrentCtx.cancel .cancel
+        throw err
+      finally
+        childCtx.cancel .cancel)
 
+  try
     tasks.mapM await
   finally
     concurrentCtx.cancel .cancel
@@ -172,32 +172,31 @@ def disown (action : ContextAsync α) (prio := Task.Priority.default) : ContextA
   Async.background (action childCtx) prio
 
 /--
-Runs all computations concurrently and returns the first result or propagates the first error.
-Each computation runs in its own child context within a group; when the first completes, the group
-is cancelled without cancelling the caller's context or unrelated siblings. Cancellation is cooperative
-and this function does not wait for losing computations to finish. Throws an error if `xs` is empty.
+Runs all computations concurrently and returns the result of the first to complete, which is an
+exception if that computation failed. Each computation runs in its own child context; once the first
+completes, all of these contexts are cancelled.
 -/
 def raceAll [ForM ContextAsync c (ContextAsync α)] (xs : c)
     (prio := Task.Priority.default) : ContextAsync α := do
-  let parent ← getContext
-  let group ← parent.fork
-  try
-    let promise ← IO.Promise.new
-    let started ← IO.mkRef false
+  let raceCtx ← (← getContext).fork
+  let promise ← IO.Promise.new
 
-    ForM.forM xs fun x => do
-      started.set true
-      let ctx ← group.fork
-      let task : AsyncTask α ← liftM (m := Async) <|
-        EAsync.async (try x ctx finally ctx.cancel .cancel) prio
-      BaseIO.chainTask task fun result => promise.resolve result
+  ForM.forM xs fun x => do
+    let ctx ← raceCtx.fork
+    let task ← async (x ctx) prio
 
-    unless ← started.get do
-      throw <| .userError "ContextAsync.raceAll requires at least one computation"
+    -- Not `ContextAsync.background`, whose own child context would stay alive until a losing
+    -- computation that ignores cancellation finishes.
+    Async.background (prio := prio) do
+      try
+        let result ← await task
+        promise.resolve (.ok result)
+      catch e =>
+        discard $ promise.resolve (.error e)
 
-    Async.ofExcept (← await promise)
-  finally
-    group.cancel .cancel
+  let result ← await promise
+  raceCtx.cancel .cancel
+  Async.ofExcept result
 
 /--
 Launches a `ContextAsync` computation as an asynchronous task with a forked child context.
@@ -240,8 +239,19 @@ instance : MonadAwait AsyncTask ContextAsync where
   await t := fun _ => await t
 
 /--
-Runs two computations concurrently and returns the result of the first to complete. Each computation runs
-in its own child context; when either completes, the other is cancelled immediately.
+Runs `f` as a loop in constant space. The generic `Loop.forIn` would nest one bind per iteration.
+-/
+@[inline]
+protected def forIn {β : Type} (init : β) (f : Unit → β → ContextAsync (ForInStep β))
+    (prio := Task.Priority.default) : ContextAsync β :=
+  fun ctx => EAsync.forIn init (fun u b => f u b ctx) prio
+
+instance : ForIn ContextAsync Lean.Loop Unit where
+  forIn _ := ContextAsync.forIn
+
+/--
+Runs two computations concurrently and returns the result of the first to complete. Each computation
+runs in its own child context; once the first completes, both of these contexts are cancelled.
 -/
 @[inline, specialize]
 def race [Inhabited α] (x : ContextAsync α) (y : ContextAsync α)
@@ -250,21 +260,18 @@ def race [Inhabited α] (x : ContextAsync α) (y : ContextAsync α)
   let ctx1 ← CancellationContext.fork parent
   let ctx2 ← CancellationContext.fork parent
 
-  -- Do not use `ContextAsync.async` here: it forks an extra context from the
-  -- caller's context, not from `ctx1`/`ctx2`, and that extra context is only
-  -- cancelled by the wrapper's `finally` when the (possibly noncooperative)
-  -- losing computation ends.  Fork only the two explicit contexts and cancel
-  -- each one when its own computation ends.
-  let task1 : AsyncTask α ← liftM (m := Async) <|
-    EAsync.async (try x ctx1 finally ctx1.cancel .cancel) prio
-  let task2 : AsyncTask α ← liftM (m := Async) <|
-    EAsync.async (try y ctx2 finally ctx2.cancel .cancel) prio
+  -- Not `ContextAsync.async`, whose own child context would stay alive until a losing computation
+  -- that ignores cancellation finishes.
+  let task1 ← EAsync.async (x ctx1) prio
+  let task2 ← EAsync.async (y ctx2) prio
 
   let promise ← IO.Promise.new
   BaseIO.chainTask task1 fun result => liftM (promise.resolve result) *> ctx2.cancel .cancel
   BaseIO.chainTask task2 fun result => liftM (promise.resolve result) *> ctx1.cancel .cancel
 
   let result ← MonadAwait.await promise
+  ctx1.cancel .cancel
+  ctx2.cancel .cancel
   Async.ofExcept result
 
 end ContextAsync

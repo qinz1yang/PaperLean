@@ -426,7 +426,7 @@ def finalizeBuild
 
 /-- All three public runners bracket the same resources. Passive queries register their
 own context without enabling build accelerators, even when invoked inside another run. -/
-private def withPaperLeanBuildState (ws : Workspace) (ctx : BuildContext) (enable : Bool)
+def withPaperLeanBuildState (ws : Workspace) (ctx : BuildContext) (enable : Bool)
     (act : BaseIO α) : BaseIO α := do
   let compile := enable && !ctx.noBuild
   let scheduler ← PaperLean.Schedule.startFor ctx ws.dir compile

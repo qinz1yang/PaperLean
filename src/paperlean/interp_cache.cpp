@@ -8,6 +8,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #include "runtime/object.h"
 #include "paperlean/fast_import.h"
 #include "paperlean/interp_cache.h"
+#include "paperlean/native_libs.h"
 
 namespace lean {
 // `Lean.PaperLean.Import`; the arguments are owned
@@ -77,6 +78,8 @@ bool find_shared_symbol(object * key, b_obj_arg fn, shared_symbol & s) {
         if (other != key) continue;
         shared_entry * e = find_in(*g_tables[k].load(std::memory_order_acquire), fn);
         if (!e) return false;
+        // (native code of a declaration that is interpreted since: looked up again, `shadow_interpreted`)
+        if (e->s.addr && shadow_interpreted(fn)) return false;
         s = e->s;
         return true;
     }

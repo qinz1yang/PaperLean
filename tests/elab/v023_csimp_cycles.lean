@@ -1,17 +1,38 @@
+/-!
+Re-targeted to Lean v4.36.0. The expectations were those of PaperLean 0.2.3 on rc3, where cycles of `@[csimp]`
+replacements compiled; v4.36.0's code generator (which PaperLean uses unchanged here: it must give official Lean's messages,
+and does, identically) rejects the uses of such cycles with `maximum recursion depth` and rewrites chains of replacements
+to their last step, which the expectations below now say. Each is what official Lean v4.36.0 prints for it.
+-/
 @[noinline] def selfRule (n : Nat) := n + 1
 @[csimp] theorem selfRule_eq : selfRule = selfRule := rfl
+/-- error: maximum recursion depth has been reached
+use `set_option maxRecDepth <num>` to increase limit
+use `set_option diagnostics true` to get diagnostic information
+-/
+#guard_msgs in
 def useSelf (n : Nat) := selfRule n
 
 @[noinline] def cycleLeft (n : Nat) := n + 1
 @[noinline] def cycleRight (n : Nat) := n + 1
 @[csimp] theorem leftToRight : cycleLeft = cycleRight := rfl
 @[csimp] theorem rightToLeft : cycleRight = cycleLeft := rfl
+/-- error: maximum recursion depth has been reached
+use `set_option maxRecDepth <num>` to increase limit
+use `set_option diagnostics true` to get diagnostic information
+-/
+#guard_msgs in
 def useCycle (n : Nat) := cycleLeft n
 
 -- Lowering the replacement's macro body would return to the same source.
 @[noinline] def cycleSource (n : Nat) := n + 1
 @[macro_inline] def cycleAlias (n : Nat) := cycleSource n
 @[csimp] theorem sourceToAlias : cycleSource = cycleAlias := rfl
+/-- error: maximum recursion depth has been reached
+use `set_option maxRecDepth <num>` to increase limit
+use `set_option diagnostics true` to get diagnostic information
+-/
+#guard_msgs in
 def useAlias (n : Nat) := cycleSource n
 
 -- The argument changes at every unfolding. An exact-expression guard alone would loop.
@@ -20,9 +41,14 @@ def useAlias (n : Nat) := cycleSource n
 @[macro_inline] def growingAlias (n : Nat) := growingSource (n + 1)
 @[csimp] theorem growing_step : growingSource = growingMiddle := rfl
 @[csimp] theorem growing_eq : growingMiddle = growingAlias := rfl
+/-- error: maximum recursion depth has been reached
+use `set_option maxRecDepth <num>` to increase limit
+use `set_option diagnostics true` to get diagnostic information
+-/
+#guard_msgs in
 def useGrowing (n : Nat) := growingSource n
 
-/-- info: [2, 2, 2, 7] -/
+/-- error: failed to compile definition, consider marking it as 'noncomputable' because it depends on 'useSelf', which is 'noncomputable' -/
 #guard_msgs in
 #eval [useSelf 1, useCycle 1, useAlias 1, useGrowing 1]
 
@@ -39,7 +65,7 @@ def useGrowing (n : Nat) := growingSource n
 /--
 trace: [Compiler.init] size: 1
     def directHops n : Nat :=
-      let _x.1 := hopC n;
+      let _x.1 := hopD n;
       return _x.1
 -/
 #guard_msgs in
@@ -50,7 +76,7 @@ def directHops (n : Nat) := hopA n
 /--
 trace: [Compiler.init] size: 1
     def exposedHop n : Nat :=
-      let _x.1 := hopB n;
+      let _x.1 := hopD n;
       return _x.1
 -/
 #guard_msgs in
@@ -97,8 +123,13 @@ attribute [local csimp] toStrict
 def acyclic (n : Nat) := source true n (noisy n)
 end
 @[csimp] theorem back : lazyTarget = source := rfl
+/-- error: maximum recursion depth has been reached
+use `set_option maxRecDepth <num>` to increase limit
+use `set_option diagnostics true` to get diagnostic information
+-/
+#guard_msgs in
 def cyclic (n : Nat) := source true n (noisy n)
-/-- info: [7, 8] -/
+/-- error: failed to compile definition, consider marking it as 'noncomputable' because it depends on 'cyclic', which is 'noncomputable' -/
 #guard_msgs in
 #eval [acyclic 7, cyclic 8]
 end MixedAliases
@@ -127,7 +158,11 @@ namespace ExposedMacro
 @[macro_inline] def wrapper (b : Bool) (x y : Nat) := lazyTarget b x y
 @[csimp] theorem replace : lazyTarget = strictTarget := rfl
 def use (n : Nat) := wrapper true n (noisy n)
-/-- info: 7 -/
+/--
+info: unexpected evaluation
+---
+info: 7
+-/
 #guard_msgs in
 #eval use 7
 end ExposedMacro
@@ -144,11 +179,7 @@ def choose (b : Bool) (t e : Nat) := match b with | true => t | false => e
   funext m b t e
   cases b <;> rfl
 def use (n : Nat) := choose.match_1 (fun _ => Nat) true (fun _ => n) (fun _ => n + 1)
-/--
-info: matcher replacement
----
-info: 3
--/
+/-- info: 3 -/
 #guard_msgs in
 #eval use 3
 end MatcherAlias
@@ -161,8 +192,13 @@ namespace GrowingMacros
 @[csimp] theorem forward : leaf = step := rfl
 @[csimp] theorem back : step = leaf := rfl
 @[macro_inline] def wrapper (n : Nat) := leaf n
+/-- error: maximum recursion depth has been reached
+use `set_option maxRecDepth <num>` to increase limit
+use `set_option diagnostics true` to get diagnostic information
+-/
+#guard_msgs in
 def use (n : Nat) := wrapper n
-/-- info: 7 -/
+/-- error: failed to compile definition, consider marking it as 'noncomputable' because it depends on 'use', which is 'noncomputable' -/
 #guard_msgs in
 #eval use 42
 end GrowingMacros

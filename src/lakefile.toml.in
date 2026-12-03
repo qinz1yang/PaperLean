@@ -48,6 +48,7 @@ moreGlobalServerArgs = [${LEAN_SERVER_OPTS_TOML}]
 
 # Enable core-only linters
 leanOptions.linter.coreInternal = true
+leanOptions.linter.redundantVisibility = true
 
 # Add "-DmaxErrors=1" to limit number of reported errors further in case of overwhelming cmdline output
 weakLeanArgs = [${PAPERLEAN_STAGE0_SHIM_OPTS_TOML}]
@@ -82,8 +83,7 @@ globs = [
 
 [[lean_lib]]
 name = "LeanExport"
-# Include the strict JSON reader in the archive that owns the export parser.
-globs = ["LeanExport.*", "Lean.PaperLean.ExportJson"]
+globs = ["LeanExport.*"]
 # `Lake` links the parser into `libLake_shared`, so the export facet is required as well
 defaultFacets = ["static", "static.export"]
 

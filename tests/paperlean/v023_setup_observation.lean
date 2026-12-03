@@ -35,12 +35,13 @@ private def saveInput (ctx : BuildContext) (store : IO.Ref BuildStore) (m : Lake
   unless unsafe ptrEq raw.task selected.task do throw <| IO.userError "a selected input acquired a wrapper"
   checkResult ctx store m.input selected
 
+-- Since Lake v4.36.0 importers (and the setup index) read `metaExportInfo` (`Module.fetchExportInfo`), not `exportInfo`.
 private def saveExport (ctx : BuildContext) (store : IO.Ref BuildStore) (m : Lake.Module)
-    (job : Job ModuleExportInfo) : IO Unit := do
-  let raw : Job (BuildData m.exportInfo.key) := cast (by simp) job
-  let selected ← storeJob ctx store m.exportInfo raw
+    (job : Job ModuleMetaExportInfo) : IO Unit := do
+  let raw : Job (BuildData m.metaExportInfo.key) := cast (by simp) job
+  let selected ← storeJob ctx store m.metaExportInfo raw
   unless unsafe ptrEq raw.task selected.task do throw <| IO.userError "a selected export acquired a wrapper"
-  checkResult ctx store m.exportInfo selected
+  checkResult ctx store m.metaExportInfo selected
 
 def main : IO Unit := do
   let ctx : BuildContext := {opaqueWs := ws, registeredJobs := ← mkJobQueue, leanTrace := .nil, leanIncludeDirs := #[]}
@@ -56,13 +57,14 @@ def main : IO Unit := do
     input := fun m _ => inputs.modify (·.push m.name)
     exports := fun m e => exports.modify (·.push (m.name, e.arts.olean?.map (·.toString) |>.getD ""))
   }
-  for m in #[root, middle, leaf, unused] do enterProvider ctx store m.leanArts fetch true
+  -- (`elabArts` is the provider whose dispatcher `Build/Fetch.lean` keeps; `leanArts` is deprecated since v4.36.0)
+  for m in #[root, middle, leaf, unused] do enterProvider ctx store m.elabArts fetch true
   saveInput ctx store root (.pure (input #[middle]))
   saveInput ctx store middle (.pure (input #[leaf]))
   saveInput ctx store leaf (.pure (input #[]))
-  let pending : IO.Promise (JobResult ModuleExportInfo) ← IO.Promise.new
+  let pending : IO.Promise (JobResult ModuleMetaExportInfo) ← IO.Promise.new
   saveExport ctx store middle (.ofTask (pending.resultD (.error 0 {})))
-  let leafExport := {(default : ModuleExportInfo) with arts := .ofArrays #[#["moved/Leaf.olean"]]}
+  let leafExport := {(default : ModuleMetaExportInfo) with arts := .ofArrays #[#["moved/Leaf.olean"]]}
   saveExport ctx store leaf (.pure leafExport)
   let unresolved : IO.Promise (JobResult ModuleInput) ← IO.Promise.new
   saveInput ctx store unused (.ofTask (unresolved.resultD (.error 0 {})))
@@ -71,8 +73,8 @@ def main : IO Unit := do
   unless ← prepareStored ctx root do throw <| IO.userError "explicit input-only graph was not ready"
   unless (← exports.get).isEmpty do throw <| IO.userError "the input-only query read an export"
   if ← mayIndex ctx store fetch root then throw <| IO.userError "pending imported export was ignored"
-  pending.resolve (.ok {(default : ModuleExportInfo) with arts := .ofArrays #[#["moved/Middle.olean"]]} {})
-  let some selected := (← store.get).get? middle.exportInfo.key | throw <| IO.userError "missing selected export"
+  pending.resolve (.ok {(default : ModuleMetaExportInfo) with arts := .ofArrays #[#["moved/Middle.olean"]]} {})
+  let some selected := (← store.get).get? middle.metaExportInfo.key | throw <| IO.userError "missing selected export"
   discard <| IO.wait selected.task
   unless ← mayIndex ctx store fetch root do throw <| IO.userError "completed export did not unblock the graph"
   unless ← mayIndex ctx store fetch root do throw <| IO.userError "certified graph was lost"

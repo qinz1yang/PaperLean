@@ -76,12 +76,12 @@ public def defaultModules (pkg : Package) : IO (Array Module) := do
 
 /-- A prepare command uses the same verified source headers as builtin module inputs.
 Older workspace-local header files are not inputs to dependency selection. -/
-private abbrev ImportHeaders := SourceInputs.HeaderReader
+abbrev ImportHeaders := SourceInputs.HeaderReader
 
-private def readImportHeaders (ws : Workspace) (write := false) : IO ImportHeaders :=
+def readImportHeaders (ws : Workspace) (write := false) : IO ImportHeaders :=
   SourceInputs.headerReader ws.dir write
 
-private def sourceImports (headers : ImportHeaders) (mod : Module) : IO (Array Name) := do
+def sourceImports (headers : ImportHeaders) (mod : Module) : IO (Array Name) := do
   let some h ← headers.read mod.leanFile | return #[]
   return h.imports.map (·.module)
 
@@ -130,9 +130,10 @@ def importersIn (headers : ImportHeaders) (modules : Array Module) (below : Name
   return out
 
 /-- The built modules of `pkg` in libraries that Lake loads as plugins for whatever imports them. -/
-def pluginModules (pkg : Package) : IO (Array Name) := do
+def pluginModules (pkg : Package) (modsOf : Package → IO (Array Module) := builtModules) :
+    IO (Array Name) := do
   unless pkg.leanLibs.any (·.shouldPrecompile) do return #[]
-  return ((← builtModules pkg).filter (·.lib.shouldPrecompile)).map (·.name)
+  return ((← modsOf pkg).filter (·.lib.shouldPrecompile)).map (·.name)
 
 /-- The total size of the files below `root` with an extension in `exts`. -/
 def filesSize (root : FilePath) (exts : Array String) : IO Nat := do
@@ -177,6 +178,12 @@ public structure PrepareOptions where
   /-- Do not delete what the previous `env.json` named: another command or build may have it in use
   while this one replaces the data (a build's mid-build preparation; the next `prepare` cleans). -/
   keepOld : Bool := false
+  /-- Run once the files that this run reads of the packages it prepares are fixed (listed and hashed),
+  with those lists: the run uses them, never listing the packages again (`modsOf` of `nativeInputs`,
+  `planNativeLib`, `evalImpurities`, `pluginModules`), so a build's mid-build preparation resumes its
+  compiles here, which then write only files that this run does not read. Only with `duringBuild` and
+  without `root` (packing the root package lists its directory again). -/
+  onInputsFixed : Array (Package × Array Module) → IO Unit := fun _ => pure ()
 
 /-- The name by which `env.json` records the package `pkg`. -/
 public def pkgKey (pkg : Package) : String := pkg.baseName.toString (escape := false)
@@ -303,9 +310,11 @@ public def currentFindings (ws : Workspace) (l : PreparedNative) : PreparedNativ
 
 /-- A digest of the modules of the default libraries of `pkg` and of the files of each, which why its
 library could not be built holds only for, as for `packageConfig`. -/
-public def nativeInputs (pkg : Package) : IO String := do
+public def nativeInputs (pkg : Package) (modsOf? : Option (Package → IO (Array Module)) := none) :
+    IO String := do
+  let modsOf := modsOf?.getD builtModules
   let mut h : UInt64 := 7
-  for mod in ← libraryModules pkg do
+  for mod in (← modsOf pkg).filter inDefaultLib do
     h := mixHash h (hash mod.name)
     for f in Lean.PaperLean.moduleFiles mod.oleanFile ++ #[mod.cFile, mod.traceFile] do
       h := mixHash h (hash (← Lean.PaperLean.fileIdentity f.toString))
@@ -406,7 +415,7 @@ def nativeView (pkg : Package) (n : NativeEntry) (imported : NameSet) :
 
 /-- The full identity of a regular owned cache file. Reject special files before opening them,
 including a FIFO in place of JSON; cache entries never need symlinks. -/
-private def regularFileStamp (file : FilePath) : BaseIO (Option ByteArray) :=
+def regularFileStamp (file : FilePath) : BaseIO (Option ByteArray) :=
   Lean.PaperLean.OLeanPack.ownedFileIdentity file.toString
 
 def regularFileIdentity (file : FilePath) : BaseIO (Option String) :=
@@ -445,7 +454,7 @@ def readNativeEntry (root : FilePath) (entry pkg : String) : IO (Option NativeEn
 
 /-- Preparation checks the bytes as well as the file identities. A malformed symbol sidecar or
 an incorrect but well-formed digest in native.json makes the entry eligible for repair. -/
-private def readNativeSymbols (root : FilePath) (entry pkg : String) :
+def readNativeSymbols (root : FilePath) (entry pkg : String) :
     IO (Option (NativeEntry × Array String)) := do
   let some n ← readNativeEntry root entry pkg | return none
   try
@@ -459,12 +468,12 @@ private def readNativeSymbols (root : FilePath) (entry pkg : String) :
     return some (n, own)
   catch _ => return none
 
-private def readPreparedNativeEntry (root : FilePath) (entry pkg : String) : IO (Option NativeEntry) :=
+def readPreparedNativeEntry (root : FilePath) (entry pkg : String) : IO (Option NativeEntry) :=
   return (← readNativeSymbols root entry pkg).map (·.1)
 
 /-- The exact symbol lists and payload identities of the dependency entries held under lock.
 Never infer a published library's capabilities from the current workspace. -/
-private def dependencyData (root : FilePath) (libs : Array PreparedNative) :
+def dependencyData (root : FilePath) (libs : Array PreparedNative) :
     LoggerIO (Array String × Array (String × String)) := do
   let mut symbols := #[]
   let mut files := #[]
@@ -565,6 +574,15 @@ def traceNativeRepairs (phase : String) (entries : Array (Package × String)) : 
     IO.FS.createDirAll dir
     let file := dir / s!"{phase}-{← IO.Process.getPID}.json"
     publishFile file (·.putStr ((toJson (entries.map (pkgKey ·.1))).compress ++ "\n"))
+
+/-- Opt-in diagnostics for the fixed-list regression (`prepare_fixed_lists.sh`): the plugin modules that this run's
+plugin check took for each package so far (`pluginModules` of the run's own lists), one marker per process. -/
+def tracePluginModules (entries : Array (String × Array Name)) : IO Unit := do
+  if let some events ← IO.getEnv "PAPERLEAN_PREPARE_LIST_EVENTS" then
+    let dir : FilePath := events
+    IO.FS.createDirAll dir
+    let file := dir / s!"plugins-{← IO.Process.getPID}.json"
+    publishFile file (·.putStr ((toJson (entries.map fun (e : String × Array Name) => (e.1, e.2.map fun (n : Name) => n.toString))).compress ++ "\n"))
 
 /-- Prints examples of the modules of the native entry `n` that run in the interpreter, of which those
 of `left` are left out of it. -/
@@ -763,7 +781,21 @@ def prepareIn (ws : Workspace) (opts : PrepareOptions) (dir : FilePath) (stamp :
       let fresh := deps.filter (built.contains <| pkgKey ·)
       let current ← currentArtifact deps
       let files ← deps.mapM (packableFiles · current)
-      let modsOf ← fresh.mapM fun pkg => return (← builtModules pkg).partition inDefaultLib
+      -- (this run's lists of the built modules of every package of the workspace, the retained ones too, taken
+      -- once here, before the files are hashed and before a mid-build preparation lets the build's compiles resume
+      -- (`onInputsFixed`): `nativeInputs`, the native plan, the constants' evaluation and the plugin check get them
+      -- from here and never list a package again, whatever a build writes meanwhile; nothing of them is shared with
+      -- another run)
+      let pkgsAll := ws.packages
+      let listedAll ← pkgsAll.mapM fun pkg => (builtModules pkg : IO _)
+      let listedOf (pkg : Package) : Option (Array Module) :=
+        (pkgsAll.findIdx? (pkgKey · == pkgKey pkg)).map (listedAll[·]!)
+      let builtOf := fresh.map fun pkg => (listedOf pkg).getD #[]
+      let listed : Package → IO (Array Module) := fun pkg =>
+        match listedOf pkg with
+        | some mods => pure mods
+        | none => throw (IO.userError s!"`prepare` did not list the modules of {pkg.prettyName}")
+      let modsOf := builtOf.map (·.partition inDefaultLib)
       let all := files.flatten ++ if native then modsOf.flatMap (·.1.map (·.cFile.toString)) else #[]
       let record := dir / "hashes.paperlean"
       let startHash ← IO.monoMsNow
@@ -779,6 +811,7 @@ def prepareIn (ws : Workspace) (opts : PrepareOptions) (dir : FilePath) (stamp :
       let withPacks := (packed.filter (!·.isEmpty)).size
       IO.println s!"Hashed the files of {deps.size} packages ({showTime ((← IO.monoMsNow) - startHash)}); \
         {withPacks - missing.size} of their {withPacks} packs are in the cache"
+      if opts.duringBuild && !opts.root then opts.onInputsFixed (fresh.zip builtOf)
       let sizeOf (fs : Array String) := fs.foldl (fun n f => n + identitySize (hashes.getD f default).1) 0
       unless ← enoughSpace cdir (missing.foldl (fun n (_, i) => n + sizeOf packed[i]!) 0) "packing" do
         return 1
@@ -880,8 +913,8 @@ def prepareIn (ws : Workspace) (opts : PrepareOptions) (dir : FilePath) (stamp :
       -- (first: what changes while it is built then shows as something else)
       let (inputs, plans) ← try
           let inputs ← toBuild.foldlM (init := ({} : Std.HashMap String String)) fun m (pkg, _) =>
-            return m.insert (pkgKey pkg) (← nativeInputs pkg)
-          pure (inputs, ← toBuild.mapM fun (pkg, _) => planNativeLib lean pkg jobs)
+            return m.insert (pkgKey pkg) (← nativeInputs pkg (some listed))
+          pure (inputs, ← toBuild.mapM fun (pkg, _) => planNativeLib lean pkg jobs listed)
         catch e =>
           let _ ← IO.wait packTask
           for h in locks do h.unlock
@@ -908,8 +941,37 @@ def prepareIn (ws : Workspace) (opts : PrepareOptions) (dir : FilePath) (stamp :
         if plans.isEmpty then return ({} : Lean.PaperLean.EvalVerdicts)
         let start ← IO.monoMsNow
         let toolchain? ← IO.ofExcept (← IO.wait toolchainTask)
+        -- What the libraries that the packages built now are linked against, and that are not built now
+        -- (kept, or entries of the cache), interpret all the same: the packages' code must not reach it
+        -- natively either. Each is read from its entry under `cacheRoot` (whose lock is held), as the link
+        -- reads it; a package one of whose libraries does not tell gets no native code (`blocked`).
+        let readSeeds (d entry : String) : IO (Except String (Array String)) := do
+          let some n ← readPreparedNativeEntry cacheRoot entry d
+            | return .error s!"the entry of {d}'s native library cannot be read"
+          if n.lib.failed || n.lib.modules == 0 then return .ok #[]
+          try return .ok (← Lean.PaperLean.nativeManifestInterpretOnly (cacheRoot / n.lib.manifest).toString)
+          catch e => return .error s!"the manifest of {d}'s native library cannot be read ({e})"
+        let mut depSeeds : Array String := #[]
+        let mut read : Std.HashMap String (Except String (Array String)) := {}
+        let mut blocked : Array (Package × String) := #[]
+        for (pkg, _) in toBuild do
+          for d in needsOf pkg do
+            if builtNow.contains d then continue
+            let some entry := nativeEntries[d]? | continue
+            unless read.contains d do
+              let r ← readSeeds d entry
+              if let .ok ks := r then depSeeds := depSeeds ++ ks
+              read := read.insert d r
+            if let some (.error why) := read[d]? then
+              blocked := blocked.push (pkg, s!"{why}, which tells what it interprets all the same")
         let verdicts ← evalImpurities ws (toBuild.map (·.1)) (depPacks dir cacheRoot #[] toolchain?) hashes
+          depSeeds blocked listed
         IO.println s!"  evaluated the packages' constants ({showTime ((← IO.monoMsNow) - start)})"
+        unless verdicts.interpretOnly.isEmpty do
+          let n := verdicts.interpretOnly.fold (fun n _ ds => n + ds.size) 0
+          IO.println s!"  {n} declarations of {verdicts.interpretOnly.size} modules are interpreted all the same: \
+            they can reach a closed term that panics ({verdicts.lazyPanics.size} found), which native code \
+            evaluates once per process and the interpreter once per run"
         return verdicts
       let done ← IO.mkRef 0
       let last ← IO.mkRef 0
@@ -945,9 +1007,13 @@ def prepareIn (ws : Workspace) (opts : PrepareOptions) (dir : FilePath) (stamp :
         for t in tmps do removePath t
         for h in locks do h.unlock
       try
+        let mut pluginLists : Array (String × Array Name) := #[]
         for pkg in deps do
           let key := pkgKey pkg
-          for m in ← pluginModules pkg do pluginCode := pluginCode.insert m
+          let plugins ← pluginModules pkg listed
+          for m in plugins do pluginCode := pluginCode.insert m
+          pluginLists := pluginLists.push (key, plugins)
+          tracePluginModules pluginLists
           unless built.contains key do
             if let some lib := keptLibs.find? (·.pkg == key) then
               libs := libs.push lib

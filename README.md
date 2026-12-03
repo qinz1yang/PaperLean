@@ -25,11 +25,11 @@ A proof that exhausts Lean’s heartbeat budget may pass in PaperLean. The guara
 ## How to use
 
 ```bash
-elan toolchain install qinz1yang/PaperLean:v0.2.4-lean4.35.0-rc3
-elan run qinz1yang/PaperLean:v0.2.4-lean4.35.0-rc3 paperlean install
+elan toolchain install qinz1yang/PaperLean:v0.2.5-lean4.36.0
+elan run qinz1yang/PaperLean:v0.2.5-lean4.36.0 paperlean install
 ```
 
-In a project on Lean `v4.35.0-rc3`:
+In a project on Lean `v4.36.0`:
 
 ```bash
 lake exe cache get
@@ -37,7 +37,7 @@ paperlean prepare
 paperlean build
 ```
 
-`lake build` stays official Lean. `paperlean prepare` compiles the tactics, elaborators and linters of the dependencies to native code, and packs their built `.olean` files with prebuilt import states. The packs and native code are kept per package in a cache that all projects share (`~/.cache/paperlean`, or `PAPERLEAN_CACHE_DIR`), so a second project on the same Mathlib reuses them, and running `paperlean prepare` again redoes only the packages whose files changed; `paperlean clean --cache` deletes what no project uses. Every declaration of the project is still elaborated, with exact reuse, and checked by the kernel. Releases are for Linux x86-64 and macOS 26 on Apple silicon. Where normal code is not accelerated, `paperlean build` says so: a short summary at its end of what was not reused, why, and where.
+`lake build` stays official Lean. `paperlean prepare` compiles the tactics, elaborators and linters of the dependencies to native code, and packs their built `.olean` files with prebuilt import states. The packs and native code are kept per package in a cache that all projects share (`~/.cache/paperlean`, or `PAPERLEAN_CACHE_DIR`), so a second project on the same Mathlib reuses them, and running `paperlean prepare` again redoes only the packages whose files changed; `paperlean clean --cache` deletes what no project uses. Every declaration of the project is still elaborated and checked by the kernel. This release is for Linux x86-64. Where normal code is not accelerated, `paperlean build` says so: a short summary at its end of what was not reused, why, and where.
 
 ## Quadratic growth in Lean
 
@@ -55,7 +55,6 @@ As Mathlib and other Lean libraries grow, including those maintained by AI, thes
 
 - **Import** — olean packs, prebuilt simp and instance states, parallel header reading.
 - **Meta code** — tactics, elaborators and linters of dependencies run as native code.
-- **Reuse** — type class results and section variables across commands.
 - **Setup** — a shared index replaces repeated transitive artifact paths in `paperlean build`.
 - **Build** — release toolchains use [PGO and, on Linux, BOLT](doc/dev/optimized-builds.md). A default source build uses neither.
 

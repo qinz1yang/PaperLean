@@ -7,7 +7,7 @@
 # `st_dev` on each machine, so data prepared on one host would look changed on every other one and be
 # refused (packs and native libraries unused: plain `.olean` reads, interpreted tactics).
 # (1) `fileIdentity`'s device field is 0 and its inode and size are the file's.
-# (2) On Linux, with a C compiler: a pack written by one process is used by a process that sees every
+# (2) On Linux (a C compiler is required, `preload_cc`): a pack written by one process is used by a process that sees every
 #     file with another device number (an `LD_PRELOAD` library adds to `st_dev` in the `stat` family),
 #     as by a process on another host of a network filesystem.
 cd "$TMP_DIR"
@@ -67,10 +67,7 @@ int fstat(int fd, struct stat * b) { NEXT(fs_t, "fstat") int r = next(fd, b); if
 int fstatat(int d, const char * p, struct stat * b, int f) { NEXT(fsat_t, "fstatat") int r = next(d, p, b, f); if (r == 0) shifted(&b->st_dev); return r; }
 #endif
 END
-if ! ${CC:-cc} -shared -fPIC -O1 -o fakedev.so fakedev.c -ldl > cc.log 2>&1; then
-  echo "skipping the cross-host pack check: no C compiler for the LD_PRELOAD library ($(head -1 cc.log))"
-  exit 0
-fi
+preload_cc "$TMP_DIR/fakedev.so" "$TMP_DIR/fakedev.c"
 mkdir -p lib
 printf 'def a := 1\n' > A.lean
 printf 'def b := 2\n' > B.lean

@@ -10,7 +10,7 @@ import Lean.Compiler.ExternAttr
 import Lean.Compiler.ExportAttr
 import Lean.Compiler.InitAttr
 import Lean.Compiler.IR.CompilerM
-import Lean.Environment
+public import Lean.Environment
 import Init.Data.String.Legacy
 import Lean.Compiler.NameMangling
 import Lean.PaperLean.System
@@ -48,17 +48,22 @@ public structure ModuleNativeData where
   externs : Array String := #[]
   /-- Why it `differs`, as far as its data tell. -/
   why : String := ""
+  /-- Its declarations whose native code the interpreter is not given, though the module's is used: those
+  that can reach a closed term whose evaluation panics (`interpretOnlySet`), as `nameKey`s, which
+  `filter_native_symbol` compares with its `name_key` of the declaration. (An object field after `why`:
+  `lean_paperlean_write_native_manifest` reads the fields by position.) -/
+  interpretOnly : Array String := #[]
 
 /-- A new string object with the characters of `s` (which `"".append s` and the like need not be). -/
 @[extern "lean_paperlean_copy_string"]
 opaque copyString (s : @& String) : String
 
 /--
-`ModuleNativeData` of the module whose `.olean` parts (`.olean`, then `.olean.server` and
-`.olean.private` if it has them) are `parts`.
+`ModuleNativeData` of the module whose `.olean` parts' data are `data` (all of its parts: `.olean`, and for a
+`module` also `.olean.server` and `.olean.private`). The strings it holds are copies, so that the data may be
+freed afterwards.
 -/
-public def moduleNativeData (parts : Array System.FilePath) : IO ModuleNativeData := do
-  let data ← readModuleDataParts parts
+def nativeDataOf (data : Array ModuleData) : IO ModuleNativeData := do
   let exts := #[externAttr.ext.name, builtinInitAttr.ext.name]
   -- (in `IO`, with copies of the strings of the data, and without references to the data left, so
   -- that nothing reads them after the regions are freed)
@@ -67,7 +72,7 @@ public def moduleNativeData (parts : Array System.FilePath) : IO ModuleNativeDat
   let mut pkg? : Option PkgId := none
   let mut exports : Array String := #[]
   let mut externs : Array String := #[]
-  for (d, _) in data do
+  for d in data do
     for (n, es) in d.entries do
       if !es.isEmpty && exts.contains n then
         differs := true
@@ -88,13 +93,13 @@ public def moduleNativeData (parts : Array System.FilePath) : IO ModuleNativeDat
             pkg? := some (copyString p)
   let pre := mkPackageSymbolPrefix pkg?
   let mut stems : Std.HashSet String := {}
-  for (d, _) in data do
+  for d in data do
     for (n, es) in d.entries do
       if n == metaExt.name then
         for e in es do
           stems := stems.insert (copyString ((unsafe unsafeCast e : Name).mangle pre))
   let mut symbols : Array String := #[]
-  for (d, _) in data do
+  for d in data do
     for (n, es) in d.entries do
       if n == exportAttr.ext.name then
         for e in es do
@@ -103,12 +108,79 @@ public def moduleNativeData (parts : Array System.FilePath) : IO ModuleNativeDat
             symbols := symbols.push (copyString exportName.toString)
   for s in stems do
     symbols := symbols.push s |>.push (mkMangledBoxedName s)
-  let regions : Array CompactedRegion := data.map (·.2)
-  for region in regions.reverse do
-    unsafe region.free
   if h : externs.size > 0 then
     why := s!"it declares the `@[extern]` function {externs[0]}"
   return { differs, exports, externs, metaSymbols := symbols.qsort (· < ·), why }
+
+/--
+`ModuleNativeData` of the module whose `.olean` parts (`.olean`, then `.olean.server` and
+`.olean.private` if it has them) are `parts`.
+-/
+public def moduleNativeData (parts : Array System.FilePath) : IO ModuleNativeData := do
+  let data ← readModuleDataParts parts
+  let r ← nativeDataOf (data.map (·.1))
+  let regions : Array CompactedRegion := data.map (·.2)
+  for region in regions.reverse do
+    unsafe region.free
+  return r
+
+/--
+Whether the native code of a module of a library of the toolchain (Lake's, say) that a package's native library is
+linked against can do what interpreting it would not (`ModuleNativeData.differs`: it declares `@[extern]` functions
+or has `builtin_initialize` declarations), decided from `data`, the data of all of the module's `.olean` parts as a
+pack holds them (`.olean`, and for a `module` also `.olean.server` and `.olean.private`, whose private declarations'
+attribute entries the other parts lack). `native_libs.cpp` (`toolchain_module_differs`) gives it these only for a
+module whose files the import got from that pack, unchanged and taken from the toolchain libraries' own directory,
+with every part present; it takes any other module as differing. Used for the modules of toolchain libraries, for
+which no manifest records it.
+-/
+@[export lean_paperlean_toolchain_module_data_differs]
+public def toolchainModuleDataDiffers (data : Array ModuleData) : IO Bool :=
+  return (← nativeDataOf data).differs
+
+/--
+Whether Lean's interpreter has run the `[init]` declarations of a module in this process (`runInitAttrForMod`, which
+records the module in `interpretedModInits` before it stores any value). `loadNativeLibs` then gives a later import no
+native code: a native initializer would run them again and keep values of its own, which native code would read.
+-/
+@[export lean_paperlean_any_interpreted_mod_inits]
+public def anyInterpretedModInits : IO Bool :=
+  return !(← interpretedModInits.get).isEmpty
+
+/--
+`native_libs.cpp`'s verdict on the module `mod` of a toolchain library, whose data the import holds as `data` (the
+root of a part), with `libDir` standing for the toolchain libraries' directory: whether its native code is taken to
+differ (`toolchainModuleDataDiffers`, or `true` without complete evidence bound to `data`'s files). For tests.
+-/
+@[extern "lean_paperlean_toolchain_module_verdict"]
+public opaque toolchainModuleVerdict (mod : @& Name) (data : @& ModuleData) (libDir : @& String) : IO Bool
+
+/-- The constructor index of an IR type, which is the interpreter's `type` (`ir_types.h`). -/
+def irTypeIdx : IR.IRType → UInt8
+  | .float => 0 | .uint8 => 1 | .uint16 => 2 | .uint32 => 3 | .uint64 => 4 | .usize => 5
+  | .erased => 6 | .object => 7 | .tobject => 8 | .float32 => 9 | .struct .. => 10 | .union .. => 11
+  | .tagged => 12 | .void => 13
+
+/--
+The regular `[init]` declarations with a value (an initializer that is not `IO Unit`) of the module `modIdx` of `env`,
+from its `.olean` and IR entries as `runInitAttrForMod` takes them, each with its native symbol (as the interpreter
+looks it up: `getSymbolStem`, or the `@[export]` name), the constructor index of its IR type and whether it is `meta`.
+Once a native initializer of the module has run, `native_libs.cpp` gives the values it stored to the interpreter,
+which keeps them by name as it keeps those of the initializers it runs (`g_init_globals`): Lean looks a value up there
+by the declaration's name, whatever module of a later import declares that name, and a later initializer of the name
+does not replace it.
+-/
+@[export lean_paperlean_native_init_decls]
+public def nativeInitDecls (env : Environment) (modIdx : Nat) : Array (Name × String × UInt8 × Bool) :=
+  let entries := regularInitAttr.ext.getModuleEntries env modIdx
+  let entries := entries ++ (regularInitAttr.ext.getModuleIREntries env modIdx).filter (!entries.contains ·)
+  entries.filterMap fun (decl, initDecl) => do
+    guard !initDecl.isAnonymous
+    let d ← IR.findEnvDecl env decl
+    let sym := match getExportNameFor? env decl with
+      | some (.str _ s) => s
+      | _ => getSymbolStem env decl
+    return (decl, sym, irTypeIdx d.resultType, isMarkedMeta env decl)
 
 /-! ### What evaluating a module's nullary constants does
 
@@ -161,6 +233,20 @@ it runs: it panics, fails or does not finish either always or never. So a panic 
 by looking at the code, as nearly all constants can reach one in an impossible branch of Lean's
 library, but is decided by evaluating the constant once: `evalImpuritiesCore` evaluates all of them in
 the interpreter, and a module one of whose constants panics, fails or takes too long is impure.
+Except for a closed term that `ExtractClosed` made (`<decl>._closed_<i>`, an IR declaration that is not a
+constant of the module, `lazyClosedTerm`): since Lean v4.36.0 native code does not evaluate these at
+import but at their first use (`EmitC`: a `lean_once_cell_t` read with `lean_obj_once`), as the
+interpreter does, so that only how often differs: once per process, against once per run of the
+interpreter. One that panics (a call of `Lean.Core.instMonadWithOptionsCoreM.reportViolation` that the
+compiler hoisted out of the branch that reports a misuse, in Mathlib) therefore does not make its module
+impure; the declarations that can reach it (`interpretOnlySet`: what calls it or creates a closure of
+it, directly or not, across modules) are interpreted, with the rest of the module's code native
+(`ModuleNativeData.interpretOnly`, which the interpreter is given no native code for,
+`filter_native_symbol`). Native code outside that set never runs one inside it, so the closed term is only
+evaluated by the interpreter, as often as by official Lean's. An eager constant in the set is evaluated
+by native initializers too, but only native code of the set reads its value; an `[init]` declaration
+(or its initializer) or an `@[export]` in it would give the interpreter or C code native code of the
+set, which makes its module impure.
 A constant that depends on an `[init]` declaration, also of Lean's, depends on its value, which may
 differ from run to run, so that its evaluation decides nothing: it is impure if its own code runs anything, as anything
 may panic on some value. (Not the code of the constants that it reads: these are decided on their
@@ -171,13 +257,13 @@ with the initializers run.
 
 open IR in
 /-- What a declaration does when it runs. -/
-private structure DeclEffects where
+structure DeclEffects where
   calls : Array Name := #[]
   closures : Array Name := #[]
   applies : Bool := false
 
 open IR in
-private partial def collectEffects (b : FnBody) : StateM DeclEffects Unit := do
+partial def collectEffects (b : FnBody) : StateM DeclEffects Unit := do
   match b with
   | .vdecl _ _ v b =>
     match v with
@@ -192,7 +278,7 @@ private partial def collectEffects (b : FnBody) : StateM DeclEffects Unit := do
 
 open IR in
 /-- The declarations of the modules, for `evalImpuritiesCore`. -/
-private structure EvalState where
+structure EvalState where
   decls : Std.HashMap Name (Decl × Bool) := {}   -- with whether it is of a package
   inits : Std.HashSet Name := {}                 -- `[init]` declarations, whose value is not evaluated
   initFns : Std.HashMap Name Name := {}          -- their initializers
@@ -201,7 +287,7 @@ private structure EvalState where
 
 open IR in
 /-- The function that the `_redArg` function `n` reduces. -/
-private def dropRedArg : Name → Name
+def dropRedArg : Name → Name
   | .str p "_redArg" => p
   | .str p s => .str (dropRedArg p) s
   | .num p i => .num (dropRedArg p) i
@@ -210,7 +296,7 @@ private def dropRedArg : Name → Name
 /-- Whether the last parameter of `n` is a world token (or of the function that `n` boxes). A `_redArg`
 function without other parameters may have a `void` one only so that it is not a constant; it has a
 token if the function that it reduces has one. -/
-private def takesWorld (s : EvalState) (n : Name) : Bool :=
+def takesWorld (s : EvalState) (n : Name) : Bool :=
   let base := if n.isStr && n.getString! == "_boxed" then n.getPrefix else n
   let last (m : Name) := match s.decls[m]? with
     | some (d, _) => d.params.back?.any (·.ty matches .void)
@@ -225,43 +311,43 @@ private def takesWorld (s : EvalState) (n : Name) : Bool :=
 /-- The primitives without a world token that may run closures that they are given, also in what an
 `Environment` or a `ShareCommon.StateFactory` holds. (`native_differs.sh` compares this with the
 primitives that have a parameter that can hold a function, and with the C++ code that applies one.) -/
-private def closureRunner (fn : String) : Bool :=
+def closureRunner (fn : String) : Bool :=
   ["lean_thunk_", "lean_task_", "lean_find_", "lean_replace_", "lean_profileit", "lean_paperlean_",
    "lean_idbg_", "lean_string_any", "lean_string_foldl", "lean_string_nextwhile", "lean_substring_all",
    "lean_substring_takewhile", "lean_add_decl", "lean_elab_add_decl", "lean_kernel_",
    "lean_mk_cases_on", "lean_state_sharecommon"].any (fn.startsWith ·)
 
 /-- Whether the declaration is a primitive that runs closures that it is given. -/
-private def runsClosures : IR.Decl → Bool
+def runsClosures : IR.Decl → Bool
   | .extern _ _ _ ext => ext.entries.any fun
     | .standard _ fn => closureRunner fn
     | _ => false
   | _ => false
 
 /-- Whether `c` is a closure of what reads an address or a reference count. -/
-private def readsAddress (c : Name) : Bool :=
+def readsAddress (c : Name) : Bool :=
   [``ptrAddrUnsafe, ``isExclusiveUnsafe].any fun n => c == n || c == n ++ `_boxed
 
 /-- What a value may be: a closure, by its function and how many arguments it still wants, what
 a constructor made, by the declaration and variable (`varKey`) that hold it there, or anything. -/
-private inductive FlowAtom where
+inductive FlowAtom where
   | closure (fn : Name) (remaining : Nat)
   | object (decl : Name) (var : Nat)
   | unknown
 
 -- (local: an instance of a module of `Lean` would be one of every environment that imports it)
-private local instance : BEq FlowAtom where
+local instance : BEq FlowAtom where
   beq
     | .closure f r, .closure g q => f == g && r == q
     | .object d x, .object e y => d == e && x == y
     | .unknown, .unknown => true
     | _, _ => false
 
-private abbrev FlowVal := Array FlowAtom
+abbrev FlowVal := Array FlowAtom
 
 /-- What `flowImpurity` knows: by declaration and variable (`varKey`), what values may be there, what the
 fields of objects may hold, and which functions run. -/
-private structure FlowState where
+structure FlowState where
   vals : Std.HashMap (Name × Nat) FlowVal := {}
   fields : Std.HashMap (Name × Nat × Nat) FlowVal := {}
   /-- How many fields the objects have. -/
@@ -273,23 +359,23 @@ private structure FlowState where
   changed : Bool := false
   bad : Option String := none
 
-private abbrev FlowM := StateM FlowState
+abbrev FlowM := StateM FlowState
 
 open IR in
 /-- The index of a variable in `FlowState.vals`. The value that a function returns has index 0. -/
-private def varKey (x : VarId) : Nat := x.idx + 1
+def varKey (x : VarId) : Nat := x.idx + 1
 
-private def flowAdd (key : Name × Nat) (v : FlowVal) : FlowM Unit :=
+def flowAdd (key : Name × Nat) (v : FlowVal) : FlowM Unit :=
   unless v.isEmpty do
     modify fun σ =>
       let old := σ.vals[key]?.getD #[]
       let new := v.foldl (fun acc x => if acc.contains x then acc else acc.push x) old
       if new.size == old.size then σ else { σ with vals := σ.vals.insert key new, changed := true }
 
-private def flowGet (key : Name × Nat) : FlowM FlowVal :=
+def flowGet (key : Name × Nat) : FlowM FlowVal :=
   return (← get).vals[key]?.getD #[]
 
-private def flowAddField (key : Name × Nat × Nat) (v : FlowVal) : FlowM Unit :=
+def flowAddField (key : Name × Nat × Nat) (v : FlowVal) : FlowM Unit :=
   unless v.isEmpty do
     modify fun σ =>
       let old := σ.fields[key]?.getD #[]
@@ -297,7 +383,7 @@ private def flowAddField (key : Name × Nat × Nat) (v : FlowVal) : FlowM Unit :
       if new.size == old.size then σ else { σ with fields := σ.fields.insert key new, changed := true }
 
 /-- All that `v` may hold, down through fields, for what primitives do with it: closures and `unknown`. -/
-private partial def flowFlatten (v : FlowVal) : FlowM FlowVal := do
+partial def flowFlatten (v : FlowVal) : FlowM FlowVal := do
   let mut out : FlowVal := #[]
   let mut seen : Array FlowAtom := #[]
   let mut todo := v
@@ -315,27 +401,27 @@ private partial def flowFlatten (v : FlowVal) : FlowM FlowVal := do
   return out
 
 open IR in
-private def flowArg (f : Name) : Arg → FlowM FlowVal
+def flowArg (f : Name) : Arg → FlowM FlowVal
   | .var x => flowGet (f, varKey x)
   | .erased => pure #[]
 
-private def flowRun (f : Name) : FlowM Unit :=
+def flowRun (f : Name) : FlowM Unit :=
   modify fun σ => if σ.runningSet.contains f then σ else
     { σ with running := σ.running.push f, runningSet := σ.runningSet.insert f, changed := true }
 
-private def flowBad (why : String) : FlowM Unit :=
+def flowBad (why : String) : FlowM Unit :=
   modify fun σ => if σ.bad.isSome then σ else { σ with bad := some why }
 
 open IR in
 /-- Passes `args` to the parameters of `d` from the `first`-th on. -/
-private def flowParams (d : Decl) (first : Nat) (args : Array FlowVal) : FlowM Unit := do
+def flowParams (d : Decl) (first : Nat) (args : Array FlowVal) : FlowM Unit := do
   for h : i in [:args.size] do
     if let some p := d.params[first + i]? then
       flowAdd (d.name, varKey p.x) args[i]
 
 open IR in
 /-- The result of applying what `fn` may be to `args`, in variable `res` of `f`. -/
-private partial def flowApply (s : EvalState) (f : Name) (res : Nat) (fn : FlowVal) (args : Array FlowVal) :
+partial def flowApply (s : EvalState) (f : Name) (res : Nat) (fn : FlowVal) (args : Array FlowVal) :
     FlowM Unit := do
   for a in fn do
     let (t, remaining) ← match a with
@@ -368,7 +454,7 @@ it runs closures, it can apply each of them to as many arguments as it wants or 
 can be anything that it holds, also what a call before gave back, as a fold's state is; a closure that
 wants more arguments is what it gets from that call. The repeated evaluation of what runs takes this to
 all that the calls can give. -/
-private def flowPrimitive (s : EvalState) (f : Name) (res : Nat) (d : Decl) (args : Array FlowVal) :
+def flowPrimitive (s : EvalState) (f : Name) (res : Nat) (d : Decl) (args : Array FlowVal) :
     FlowM Unit := do
   for a in args do flowAdd (f, res) (← flowFlatten a)
   if runsClosures d then
@@ -381,7 +467,7 @@ private def flowPrimitive (s : EvalState) (f : Name) (res : Nat) (d : Decl) (arg
       | c => flowApply s f res #[c] #[]
 
 open IR in
-private partial def flowBody (s : EvalState) (f : Name) (b : FnBody) : FlowM Unit := do
+partial def flowBody (s : EvalState) (f : Name) (b : FnBody) : FlowM Unit := do
   match b with
   | .vdecl x _ e b =>
     let res := varKey x
@@ -444,7 +530,7 @@ open IR in
 /-- Whether `b`, of `f`, applies a variable that `σ` does not know to hold a closure. A value that is
 applied is one, so that this is a closure that the flow did not find, or code that does not run, which
 is not for the flow to assume. -/
-private partial def appliesUnknown (σ : FlowState) (f : Name) : FnBody → Bool
+partial def appliesUnknown (σ : FlowState) (f : Name) : FnBody → Bool
   | .vdecl _ _ (.ap y _) b =>
     !(σ.vals[(f, varKey y)]?.getD #[]).any (fun | .object .. => false | _ => true) ||
       appliesUnknown σ f b
@@ -456,7 +542,7 @@ open IR in
 /-- Why closures that take a token, values of `[init]` declarations or one of `suspects`, with why it
 is one, may run in the evaluation of `root`, by the flow of closures from what it creates and reads to
 what it applies, if they may or that cannot be told, or else what may run. -/
-private def flowImpurity (s : EvalState) (root : Name) (suspects : Array (Name × String)) :
+def flowImpurity (s : EvalState) (root : Name) (suspects : Array (Name × String)) :
     Except String (Std.HashSet Name) := Id.run do
   let mut σ : FlowState := {}
   (_, σ) := (flowRun root).run σ
@@ -481,7 +567,7 @@ private def flowImpurity (s : EvalState) (root : Name) (suspects : Array (Name �
   return .ok σ.runningSet
 
 /-- What `evalImpuritiesCore` found out about a constant from its code. -/
-private inductive EvalVerdict where
+inductive EvalVerdict where
   /-- It has an effect, or one cannot be ruled out. -/
   | impure (why : String)
   /-- It has none, and gives the same outcome in every run. -/
@@ -490,7 +576,7 @@ private inductive EvalVerdict where
   | readsInit (init : Name)
 
 /-- The primitives that a constant must not reach: what they do is an effect, or depends on the process. -/
-private def impurePrimitive (fn : String) : Bool :=
+def impurePrimitive (fn : String) : Bool :=
   fn.startsWith "lean_dbg_" || fn == "lean_void_mk" || fn == "lean_sorry" || fn == "lean_eval_const" ||
     fn == "lean_eval_check_meta" || fn == "lean_mk_thunk" || fn == "lean_profileit" ||
     ["lean_task_spawn", "lean_task_map", "lean_task_bind", "lean_paperlean_native_available",
@@ -499,7 +585,7 @@ private def impurePrimitive (fn : String) : Bool :=
 
 /-- What `failsIn` knows: by index, the variables that hold an error, the join points, and those of their
 parameters that a jump gives anything else. -/
-private structure FailState where
+structure FailState where
   errors : Std.HashSet Nat
   joins : Std.HashMap Nat (Array IR.Param) := {}
   notErrors : Std.HashSet Nat
@@ -508,7 +594,7 @@ open IR in
 /-- Whether all that `b` returns is known to hold an error, with nothing else done on the way: it calls
 nothing and changes nothing. A parameter of a join point of `b` is taken to hold one unless
 `FailState.notErrors` has it. (A jump gives nothing for the object that is not reused.) -/
-private partial def failsIn : FnBody → StateM FailState Bool
+partial def failsIn : FnBody → StateM FailState Bool
   | .vdecl x _ e b => do
     match e with
     | .fap .. | .pap .. | .ap .. => return false
@@ -543,13 +629,13 @@ private partial def failsIn : FnBody → StateM FailState Bool
 open IR in
 /-- Whether the alternative `b` of a `case` on `x`, an `EST.Out` that holds an error, can only give an
 error. What is taken of the parameters of join points is checked until the jumps agree with it. -/
-private partial def onlyFails (x : VarId) (b : FnBody) (notErrors : Std.HashSet Nat := {}) : Bool :=
+partial def onlyFails (x : VarId) (b : FnBody) (notErrors : Std.HashSet Nat := {}) : Bool :=
   let (ok, σ) := (failsIn b).run { errors := ({} : Std.HashSet Nat).insert x.idx, notErrors }
   ok && (σ.notErrors.size == notErrors.size || onlyFails x b σ.notErrors)
 
 open IR in
 /-- Whether the expression reads one of the variables. -/
-private def readsAny (xs : Std.HashSet Nat) : IR.Expr → Bool
+def readsAny (xs : Std.HashSet Nat) : IR.Expr → Bool
   | .ctor _ ys | .fap _ ys | .pap _ ys => ys.any (argIn xs)
   | .reuse x _ _ ys | .ap x ys => xs.contains x.idx || ys.any (argIn xs)
   | .reset _ x | .proj _ x | .uproj _ x | .sproj _ _ x | .box _ x | .unbox x | .isShared x => xs.contains x.idx
@@ -562,7 +648,7 @@ where
 open IR in
 /-- The alternatives of a `case` on an `EST.Out`, for `ok` and for `error`, if it has just these: an
 alternative of another type is about other tags. -/
-private def outAlternatives (cs : Array Alt) : Option (FnBody × FnBody) :=
+def outAlternatives (cs : Array Alt) : Option (FnBody × FnBody) :=
   let named (n : Name) := cs.findSome? fun
     | .ctor i b => if i.name == n then some b else none
     | _ => none
@@ -579,7 +665,7 @@ open IR in
 cannot get into anything but the result of `b`, of a function that has a token if `world` is set, and of
 what is dropped. It may only be returned, for the caller to do the same, or be told apart, and an `error`
 can only give an error. Past `ok`, it is as if nothing had happened. -/
-private partial def outcomesEnd (s : EvalState) (world : Bool) (pending : Std.HashSet Nat) : FnBody → Bool
+partial def outcomesEnd (s : EvalState) (world : Bool) (pending : Std.HashSet Nat) : FnBody → Bool
   | .vdecl x _ e b =>
     !readsAny pending e &&
       match e with
@@ -612,7 +698,7 @@ open IR in
 initializer applies no closure, reads no other `[init]` declaration and calls no primitive that takes a
 world token, except `registerOption`, which gives `Unit` or an error, as earlier imports decide. That is
 all that can differ, and `outcomesEnd` shows that a value cannot depend on it. -/
-private partial def initIsPure (s : EvalState) (i : Name) : Bool := Id.run do
+partial def initIsPure (s : EvalState) (i : Name) : Bool := Id.run do
   let some fn := s.initFns[i]? | return false
   if fn.isAnonymous then return false
   let mut seen : Std.HashSet Name := {}
@@ -644,12 +730,12 @@ private partial def initIsPure (s : EvalState) (i : Name) : Bool := Id.run do
 
 /-- Valid only for one immutable declaration graph. An initializer's safety does not depend on
 the nullary declaration that reached it. -/
-private structure AnalysisCache where
+structure AnalysisCache where
   effects : Std.HashMap Name DeclEffects := {}
   initPure : Std.HashMap Name Bool := {}
   initHits : Nat := 0
 
-private def cachedInitIsPure (s : EvalState) (i : Name) (trace : Bool) : StateM AnalysisCache Bool := do
+def cachedInitIsPure (s : EvalState) (i : Name) (trace : Bool) : StateM AnalysisCache Bool := do
   if let some safe := (← get).initPure[i]? then
     if trace then modify fun c => { c with initHits := c.initHits + 1 }
     return safe
@@ -660,7 +746,7 @@ private def cachedInitIsPure (s : EvalState) (i : Name) (trace : Bool) : StateM 
 open IR in
 /-- What the code of the nullary declaration `root` allows. The state holds the effects of the
 declarations seen so far. -/
-private def evalImpurity (s : EvalState) (root : Name) (trace : Bool) :
+def evalImpurity (s : EvalState) (root : Name) (trace : Bool) :
     StateM AnalysisCache EvalVerdict := do
   -- what it runs, and whether as part of evaluating another constant that it reads, which is decided
   -- on its own as to panics: what it gives is a value; and whether it is known only to be in a closure
@@ -761,6 +847,46 @@ public def identityText (id : ByteArray) : String :=
 /-- The text for a file that does not exist, in place of its identity. -/
 public def noFile : String := "-"
 
+/-- A text for the name `n` that `nameOfKey?` reads back: its components from the root, each `s` and the
+hexadecimal digits of its UTF-8 bytes, or `n` and its decimal digits, separated by `.`. It has no tab, newline
+or other character of the name's own (a quoted identifier can have any), and names one name only;
+`name_key` in `native_libs.cpp` writes the same. -/
+public def nameKey : Name → String
+  | .anonymous => ""
+  | .str p s => (match p with | .anonymous => "" | _ => nameKey p ++ ".") ++ "s" ++ identityText s.toUTF8
+  | .num p k => (match p with | .anonymous => "" | _ => nameKey p ++ ".") ++ "n" ++ toString k
+
+/-- The bytes of lowercase hexadecimal digits, two per byte. -/
+def hexBytes? (s : String) : Option ByteArray :=
+  let digit (c : Char) : Option Nat :=
+    if c ≥ '0' && c ≤ '9' then some (c.toNat - '0'.toNat)
+    else if c ≥ 'a' && c ≤ 'f' then some (c.toNat - 'a'.toNat + 10) else none
+  let r := s.foldl (init := ((some ByteArray.empty : Option ByteArray), (none : Option Nat))) fun (acc, hi?) c =>
+    match acc, digit c with
+    | some bs, some d =>
+      match hi? with
+      | none => (some bs, some d)
+      | some h => (some (bs.push (h * 16 + d).toUInt8), none)
+    | _, _ => (none, none)
+  match r with
+  | (some bs, none) => some bs
+  | _ => none
+
+/-- The name whose `nameKey` is `key`, if `key` is such a text (exactly: nothing else is read as one). -/
+public def nameOfKey? (key : String) : Option Name := do
+  let mut n : Name := .anonymous
+  if !key.isEmpty then
+    for c in key.splitOn "." do
+      let body := (c.drop 1).toString
+      if c.startsWith "s" then
+        n := .str n (← String.fromUTF8? (← hexBytes? body))
+      else if c.startsWith "n" then
+        n := .num n (← body.toNat?)
+      else failure
+  -- (the one text that `nameKey` gives: no other digits, case or separators)
+  guard (nameKey n == key)
+  return n
+
 /-- The identities of `moduleFiles`. -/
 public def moduleIdentities (olean : System.FilePath) : BaseIO (Array String) :=
   (moduleFiles olean).mapM fun f => return ((← fileIdentity f.toString).map identityText).getD noFile
@@ -768,7 +894,7 @@ public def moduleIdentities (olean : System.FilePath) : BaseIO (Array String) :=
 open IR in
 /-- What `readModuleDataParts` gives of a module, for `evalImpuritiesCore`: its imports, IR, `[init]`
 declarations and `@[export]` names, with the identities of its files from before it was read. -/
-private structure EvalModule where
+structure EvalModule where
   file : System.FilePath
   packaged : Bool
   imports : Array Name
@@ -777,18 +903,26 @@ private structure EvalModule where
   exports : Array (Name × Name)
   identities : Array String
   arts : ImportArtifacts
+  /-- Its closed terms that native code evaluates at their first use (`lazyClosedTerm`). -/
+  lazy : Std.HashSet Name := {}
 
-private abbrev EvalReceipts := Std.HashMap String (String × String)
+/-- Whether `n` is named as a closed term that `ExtractClosed` makes, `<decl>._closed_<i>`. (A declaration
+of that name that is a constant of the module is not one.) -/
+def closedTermName : Name → Bool
+  | .str _ s => s.startsWith "_closed_" && ((s.drop 8).toString.toNat?).isSome
+  | _ => false
+
+abbrev EvalReceipts := Std.HashMap String (String × String)
 
 /-- Captures the bytes from one stable regular file descriptor with the specified identity and
 optional content hash. The destination must be a new path in the worker's private directory. -/
 @[extern "lean_paperlean_snapshot_eval_file"]
-private opaque snapshotEvalFile (input output : @& String) (identity : @& ByteArray) (hash : @& String) :
+opaque snapshotEvalFile (input output : @& String) (identity : @& ByteArray) (hash : @& String) :
     IO Unit
 
 /-- Resolve every part once. Package files use only private captures in both readers, including
 the fallback disk reader when an installed pack contains an older version. -/
-private def evalArtifacts (olean stage : System.FilePath) (packaged : Bool)
+def evalArtifacts (olean stage : System.FilePath) (packaged : Bool)
     (receipts? : Option EvalReceipts) : IO (ImportArtifacts × Array String) := do
   let files := moduleFiles olean
   let copies := moduleFiles stage
@@ -816,7 +950,7 @@ private def evalArtifacts (olean stage : System.FilePath) (packaged : Bool)
 
 open IR in
 -- Keep the mapped regions until this process ends; the declarations reference their data.
-private unsafe def readEvalModule (olean stage : System.FilePath) (packaged : Bool)
+unsafe def readEvalModule (olean stage : System.FilePath) (packaged : Bool)
     (receipts? : Option EvalReceipts) : IO EvalModule := do
   let (arts, identities) ← evalArtifacts olean stage packaged receipts?
   let data ← readModuleDataParts (arts.oleanParts true)
@@ -848,17 +982,24 @@ private unsafe def readEvalModule (olean stage : System.FilePath) (packaged : Bo
       unless seen.contains imp.module do
         seen := seen.insert imp.module
         imports := imports.push imp.module
-  return { file := olean, packaged, imports, decls, inits, exports, identities, arts }
+  -- The closed terms that `ExtractClosed` made: IR declarations only, never constants of the module
+  -- (a user's `def foo._closed_1` is one, and native initializers evaluate it at import).
+  let mut consts : Std.HashSet Name := {}
+  for (d, _) in data do
+    for c in d.constNames do consts := consts.insert c
+  let lazy := decls.foldl (init := ({} : Std.HashSet Name)) fun s d =>
+    if d.params.isEmpty && closedTermName d.name && !consts.contains d.name then s.insert d.name else s
+  return { file := olean, packaged, imports, decls, inits, exports, identities, arts, lazy }
 
 /-- The number of panics so far, whatever was done about their messages. -/
 @[extern "lean_paperlean_panic_count"]
-private opaque panicCount : BaseIO USize
+opaque panicCount : BaseIO USize
 
 /-- What `evalImpuritiesCore` tells about its progress: a line per event, for the process that runs it. -/
 public abbrev EvalLog := String → IO Unit
 
 /-- Each import name must denote ordinary path components under its search root. -/
-private def evalNameComponents : Name → Bool
+def evalNameComponents : Name → Bool
   | .anonymous => true
   | .str n s => evalNameComponents n && !s.isEmpty && s != "." && s != ".." &&
     !s.any (fun c => c == '/' || c == '\u0000' || c == '\\')
@@ -874,10 +1015,52 @@ public structure EvalVerdicts where
   /-- The modules that cannot be imported, which the others import, by name, with the reason (to
   follow the name). -/
   missing : Array (String × String) := #[]
+  /-- The closed terms found to panic when evaluated (`lazy-panic`), with their modules, as `nameKey`s: native
+  code evaluates them at their first use, once per process, the interpreter once per run. -/
+  lazyPanics : Array (System.FilePath × String) := #[]
+  /-- Per module, the declarations that can reach one of these, as `nameKey`s (`ModuleNativeData.interpretOnly`). -/
+  interpretOnly : Std.HashMap System.FilePath (Array String) := {}
+  /-- Whether `interpretOnly` was computed after the last closed term found to panic: `interp-done` with the
+  number of `interp` records since `interp-begin`. -/
+  interpDone : Bool := false
+  /-- The `interp` records since the last `interp-begin`. -/
+  interpRecords : Nat := 0
+  /-- The records about interpret-only declarations that could not be read, or a process's `interp-error`:
+  then no module is pure (`evalImpurities`), as what these would say is not known. -/
+  malformed : Array String := #[]
 
-/-- `v` with what a line of `EvalLog` says. -/
+/-- A module's file in a record: what the record gives (no tab or newline can be in it after splitting). -/
+def recordFile? (f : String) : Option System.FilePath := if f.isEmpty then none else some f
+
+/-- `v` with what a line of `EvalLog` says. The records about interpret-only declarations are read strictly:
+one that is not exactly as `evalImpuritiesAt` writes it (a name that is not a `nameKey`, another number of
+fields, a count that does not match) is `malformed`. -/
 public def EvalVerdicts.add (v : EvalVerdicts) (line : String) : EvalVerdicts :=
+  let bad := { v with malformed := v.malformed.push line, interpDone := false }
   match line.splitOn "\t" with
+  | "lazy-panic" :: rest =>
+    match rest with
+    | [f, k] =>
+      match recordFile? f, nameOfKey? k with
+      | some f, some _ => { v with lazyPanics := v.lazyPanics.push (f, k), interpDone := false }
+      | _, _ => bad
+    | _ => bad
+  | ["interp-begin"] => { v with interpRecords := 0, interpDone := false }
+  | "interp" :: rest =>
+    match rest with
+    | [f, k] =>
+      match recordFile? f, nameOfKey? k with
+      | some f, some _ =>
+        let ns := v.interpretOnly.getD f #[]
+        { v with interpRecords := v.interpRecords + 1,
+                 interpretOnly := if ns.contains k then v.interpretOnly else v.interpretOnly.insert f (ns.push k) }
+      | _, _ => bad
+    | _ => bad
+  | "interp-done" :: rest =>
+    match rest with
+    | [n] => if n.toNat? == some v.interpRecords && v.malformed.isEmpty then { v with interpDone := true } else bad
+    | _ => bad
+  | "interp-error" :: _ => bad
   | "ok" :: f :: ids => { v with certified := v.certified.insert (f : System.FilePath) ids.toArray }
   | "impure" :: f :: why => { v with impure := v.impure.push ((f : System.FilePath), "\t".intercalate why) }
   | "missing" :: m :: why =>
@@ -887,7 +1070,7 @@ public def EvalVerdicts.add (v : EvalVerdicts) (line : String) : EvalVerdicts :=
 
 /-- Tells that the module of `file`, which was read with the identities `ids`, is pure, unless the
 files are no longer those, whatever it was that happened to read them. -/
-private def certify (log : EvalLog) (file : System.FilePath) (ids : Array String) : IO Unit := do
+def certify (log : EvalLog) (file : System.FilePath) (ids : Array String) : IO Unit := do
   if (← moduleIdentities file) == ids then
     log s!"ok\t{file}\t{"\t".intercalate ids.toList}"
   else
@@ -897,8 +1080,9 @@ private def certify (log : EvalLog) (file : System.FilePath) (ids : Array String
 together, in the order of their imports, as a module's constants evaluate those that they use. Modules
 that cannot be imported together are split in halves while `failures`, the number of imports that may
 still fail, lasts; then they are impure. -/
-private unsafe def evalConstants (modules : Array (Name × System.FilePath × Array Name × Array String))
-    (log : EvalLog) (failures : IO.Ref Nat) (arts : NameMap ImportArtifacts) : IO Unit := do
+unsafe def evalConstants (modules : Array (Name × System.FilePath × Array Name × Array String))
+    (log : EvalLog) (failures : IO.Ref Nat) (arts : NameMap ImportArtifacts)
+    (lazy : Std.HashSet Name) (seeds : IO.Ref (Array Name)) : IO Unit := do
   enableInitializersExecution
   log s!"import\t{modules.size}"
   match ← (importModules (modules.map fun (m, _) => { module := m }) {} (leakEnv := true) (loadExts := true) (arts := arts)).toBaseIO with
@@ -915,37 +1099,154 @@ private unsafe def evalConstants (modules : Array (Name × System.FilePath × Ar
       return
     -- (modules that are never imported together can define the same declarations)
     let half := modules.size / 2
-    evalConstants modules[:half] log failures arts
-    evalConstants modules[half:] log failures arts
+    evalConstants modules[:half] log failures arts lazy seeds
+    evalConstants modules[half:] log failures arts lazy seeds
   | .ok env =>
     let order : Std.HashMap Name Nat := env.header.moduleNames.foldl (init := {}) fun m n => m.insert n m.size
     let sorted := modules.qsort fun a b => (order[a.1]?.getD 0) < (order[b.1]?.getD 0)
     for (_, file, constants, ids) in sorted do
       log s!"start\t{file}"
-      let before ← panicCount
+      let mut before ← panicCount
       let mut why? : Option String := none
       for c in constants do
         match env.evalConst Unit {} c (checkMeta := false) with
         | .error e => why? := some s!"evaluating `{c}` fails: {e}"
         | .ok _ =>
           if (← panicCount) != before then
-            why? := some s!"`{c}` panics"
+            if lazy.contains c then
+              -- (evaluated at its first use by native code too: what can reach it is interpreted,
+              -- `interpretOnlySet`; an eager constant that reads it panics when it is evaluated itself)
+              log s!"lazy-panic\t{file}\t{nameKey c}"
+              seeds.modify (·.push c)
+              before ← panicCount
+            else
+              why? := some s!"`{c}` panics"
         if why?.isSome then break
       if let some why := why? then
         log s!"impure\t{file}\t{why}"
       else
         certify log file ids
 
+open IR in
+/--
+The declarations of all modules read (Lean's own too) that can run the initializers of another environment while they
+run: the import's `runInitAttrs` (`lean_run_init_attrs`, which every import that loads extensions runs) or
+`runInitAttrsForModules`, reached through calls and closures (as `interpretOnlySet` follows them). Lean runs an
+initializer as an interpreter run, which reads each constant once and keeps it; one that imports may see values that the
+imported environment's initializers keep by name, under names that its code reads afterwards (`ir_interpreter.cpp`
+`load`). Native code of the module would not: its module is interpreted instead (`evalImpurities`).
+-/
+def importReachers (loaded : Array EvalModule) : Std.HashSet Name := Id.run do
+  let mut callers : Std.HashMap Name (Array Name) := {}
+  let mut seeds : Array Name := #[`Lean.runInitAttrsForModules]
+  for m in loaded do
+    for d in m.decls do
+      match d with
+      | .fdecl _ _ _ body _ =>
+        let e := ((collectEffects body).run {}).2
+        for c in e.calls ++ e.closures do
+          callers := if callers.contains c then callers.modify c (·.push d.name) else callers.insert c #[d.name]
+      | .extern _ _ _ ext =>
+        if ext.entries.any (fun | .standard _ fn => fn == "lean_run_init_attrs" | _ => false) then
+          seeds := seeds.push d.name
+  let mut set : Std.HashSet Name := {}
+  let mut todo := seeds
+  while h : todo.size > 0 do
+    let n := todo[todo.size - 1]
+    todo := todo.pop
+    if set.contains n then continue
+    set := set.insert n
+    todo := todo ++ callers.getD n #[]
+  return set
+
+open IR in
+/-- The declarations of the packages' modules of `loaded` that can reach one of `seeds` (closed terms whose
+evaluation panics, `lazyClosedTerm`, or what a library these modules are linked against interprets for
+that reason): that call one or create a closure of one (`collectEffects`), directly or through others.
+A name that several modules define is reached through any of them. -/
+def interpretOnlySet (loaded : Array EvalModule) (seeds : Array Name) : Std.HashSet Name := Id.run do
+  let mut callers : Std.HashMap Name (Array Name) := {}
+  for m in loaded do
+    unless m.packaged do continue
+    for d in m.decls do
+      if let .fdecl _ _ _ body _ := d then
+        let e := ((collectEffects body).run {}).2
+        for c in e.calls ++ e.closures do
+          callers := if callers.contains c then callers.modify c (·.push d.name) else callers.insert c #[d.name]
+  let mut set : Std.HashSet Name := {}
+  let mut todo := seeds
+  while h : todo.size > 0 do
+    let n := todo[todo.size - 1]
+    todo := todo.pop
+    if set.contains n then continue
+    set := set.insert n
+    todo := todo ++ callers.getD n #[]
+  return set
+
+/--
+The code that a value kept under the name `n` by another environment's initializer (`run_init`) changes: Lean's
+interpreter looks every constant up by name in that table first (`ir_interpreter.cpp` `load`), so once `n` is there,
+code of `env` that reads `n` when it runs, interpreted as Lean runs it, reads that value, and so do the constants of
+`env` that the interpreter evaluates afterwards and that read it. Gives, if `n` is a nullary declaration of `env` (a
+constant or a closed term, not an `[init]` declaration, whose value Lean keeps by name already; a function is not looked
+up there), `n` and the declarations of the modules marked in `native` (by module index) that can read it, through calls
+and closures, as `interpretOnlySet` follows them, each with its module index; otherwise nothing.
+-/
+@[export lean_paperlean_shadow_affected]
+public def shadowAffected (env : Environment) (n : Name) (native : Array Bool) : Array (Name × Nat) := Id.run do
+  if hasInitAttr env n then return #[]
+  let some d := IR.findEnvDecl env n | return #[]
+  unless d.params.isEmpty do return #[]
+  -- the declarations of the native modules that call a declaration or make a closure of it
+  let mut callers : Std.HashMap Name (Array (Name × Nat)) := {}
+  for idx in [0:native.size] do
+    unless native[idx]! do continue
+    for decl in IR.declMapExt.getModuleIREntries env idx ++ IR.declMapExt.getModuleEntries env idx do
+      if let .fdecl _ _ _ body _ := decl then
+        let e := ((collectEffects body).run {}).2
+        for c in e.calls ++ e.closures do
+          callers := if callers.contains c then callers.modify c (·.push (decl.name, idx))
+            else callers.insert c #[(decl.name, idx)]
+  let some nIdx := env.getModuleIdxFor? n | return #[]
+  let mut seen : Std.HashSet Name := {n}
+  let mut out : Array (Name × Nat) := #[(n, nIdx.toNat)]
+  let mut todo := callers.getD n #[]
+  while h : todo.size > 0 do
+    let (c, i) := todo[todo.size - 1]
+    todo := todo.pop
+    if seen.contains c then continue
+    seen := seen.insert c
+    out := out.push (c, i)
+    todo := todo ++ callers.getD c #[]
+  return out
+
+/-- The modules of `env` (by index) that are among `mods` or import one of them, directly or not. -/
+@[export lean_paperlean_importers_closure]
+public def importersClosure (env : Environment) (mods : Array Nat) : Array Nat := Id.run do
+  -- (the modules come after their imports)
+  let mut inSet : Array Bool := .replicate env.header.moduleData.size false
+  for i in mods do
+    if h : i < inSet.size then inSet := inSet.set i true
+  for i in [0:env.header.moduleData.size] do
+    if inSet[i]! then continue
+    let d := env.header.moduleData[i]!
+    if d.imports.any fun imp => (env.getModuleIdx? imp.module).any fun j => inSet[j.toNat]! then
+      inSet := inSet.set! i true
+  return (Array.range inSet.size).filter (inSet[·]!)
+
 /--
 Tells of the modules of the `.olean` files of packages `modules`, each with its name, whether evaluating
 a nullary constant may depend on when or how often that happens, with the reason, or else that they
 are pure, except for those of `decided`, which are only read. What they import is found in the search
 path `sp`; below `toolchain` is Lean's own code. Constants of `modules` are evaluated, which needs them
-in `searchPathRef`.
+in `searchPathRef`. Then, if a closed term of them panics (`lazy-panic`), or `seedsIn` names some (those
+of earlier processes, and the interpret-only declarations of the libraries that these packages' are
+linked against, by `Name.toString (escape := false)`), the interpret-only declarations of each of
+`modules` (`interp`, `interpretOnlySet`), and `interp-done` when they are complete.
 -/
-private unsafe def evalImpuritiesAt (modules : Array (Name × System.FilePath)) (sp : SearchPath)
+unsafe def evalImpuritiesAt (modules : Array (Name × System.FilePath)) (sp : SearchPath)
     (toolchain : System.FilePath) (decided : Std.HashSet System.FilePath) (log : EvalLog)
-    (stage : System.FilePath) (receipts? : Option EvalReceipts) : IO Unit := do
+    (stage : System.FilePath) (receipts? : Option EvalReceipts) (seedsIn : Array String := #[]) : IO Unit := do
   -- A transient search-root rename must not select a second valid receipted artifact of the
   -- same name. A path not in the inventory (or added afterwards) cannot supply a package.
   let resolve (n : Name) : IO (Option System.FilePath) := do
@@ -1104,6 +1405,7 @@ private unsafe def evalImpuritiesAt (modules : Array (Name × System.FilePath)) 
               if let some t := exported[fn]? then
                 if t != d.name && !clashes.contains d.name then forwards := forwards.insert d.name t
   let s : EvalState := { decls, inits, initFns, forwards, clashes }
+  let importers := importReachers loaded
   decls := {}
   let names : Std.HashMap System.FilePath Name := modules.foldl (fun m (n, f) => m.insert f n) {}
   let mut cache : AnalysisCache := {}
@@ -1120,6 +1422,12 @@ private unsafe def evalImpuritiesAt (modules : Array (Name × System.FilePath)) 
     if let some c := cause[name]? then
       let why := broken.getD c ""
       log s!"impure\t{m.file}\t{if c == name then s!"it {why}" else s!"it imports {c}, which {why}"}"
+      continue
+    -- (an initializer that can import: interpreted, as it is a run that may read values kept by that import)
+    if let some (d, fn) := m.inits.find? fun (d, fn) => importers.contains (if fn.isAnonymous then d else fn) then
+      log s!"impure\t{m.file}\tits initializer of `{d}` can import an environment (`{if fn.isAnonymous then d else fn}` \
+        can reach `runInitAttrs`), whose initializers may give values to names that the rest of that run reads, which \
+        native code would not see"
       continue
     let mut why? : Option String := none
     let mut closed : Array Name := #[]
@@ -1148,20 +1456,55 @@ private unsafe def evalImpuritiesAt (modules : Array (Name × System.FilePath)) 
   -- Every traversed module, including the toolchain, has explicit artifacts. An undeclared
   -- import must never consult a workspace path during evaluation or a split retry.
   let oldPath ← searchPathRef.get
+  let lazy : Std.HashSet Name := loaded.foldl (fun s m => m.lazy.fold (·.insert ·) s) {}
+  let seeds ← IO.mkRef (#[] : Array Name)
   try
     searchPathRef.set []
-    evalConstants toEvaluate log failures arts
+    evalConstants toEvaluate log failures arts lazy seeds
   finally
     searchPathRef.set oldPath
+  -- The declarations that can reach a closed term that panics, of all modules read (those decided by
+  -- earlier processes too), once every closed term of `modules` was evaluated. The seeds of earlier
+  -- processes and of the kept libraries come as `nameKey`s; one that is not is an error (no `interp-done`,
+  -- so that nothing is certified, `evalImpurities`).
+  let mut seedNames : Array Name ← seeds.get
+  for k in seedsIn do
+    match nameOfKey? k with
+    | some n => seedNames := seedNames.push n
+    | none =>
+      log "interp-error\ta seed is not a name key"
+      return
+  if seedNames.isEmpty then return
+  let set := interpretOnlySet loaded seedNames
+  log "interp-begin"
+  let mut records := 0
+  for m in loaded do
+    unless m.packaged && names.contains m.file do continue
+    -- (not the closed terms themselves, whose symbols are the module's own: nothing looks them up)
+    let members := m.decls.filterMap fun d => if set.contains d.name && !m.lazy.contains d.name then some d.name else none
+    if members.isEmpty then continue
+    -- Native initializers would run these, and the interpreter, or C code, get their native code.
+    if let some (d, _) := m.inits.find? fun (d, fn) => set.contains d || set.contains fn then
+      log s!"impure\t{m.file}\tits `[init]` declaration `{d}` can reach a closed term that panics, which native \
+        code evaluates once per process and the interpreter in each of its runs"
+    else if let some (d, _) := m.exports.find? fun (d, _) => set.contains d then
+      log s!"impure\t{m.file}\tits `@[export]` declaration `{d}` can reach a closed term that panics, which native \
+        code evaluates once per process and the interpreter in each of its runs"
+    else
+      for n in members do
+        log s!"interp\t{m.file}\t{nameKey n}"
+        records := records + 1
+  -- (how many `interp` records came since `interp-begin`, which the reader checks)
+  log s!"interp-done\t{records}"
 
-private unsafe def evalImpuritiesCore (modules : Array (Name × System.FilePath)) (sp : SearchPath)
+unsafe def evalImpuritiesCore (modules : Array (Name × System.FilePath)) (sp : SearchPath)
     (toolchain : System.FilePath) (decided : Std.HashSet System.FilePath) (log : EvalLog) : IO Unit :=
   IO.FS.withTempDir fun dir => evalImpuritiesAt modules sp toolchain decided log dir none
 
 @[implemented_by evalImpuritiesAt]
-private opaque evalPinned (modules : Array (Name × System.FilePath)) (sp : SearchPath)
+opaque evalPinned (modules : Array (Name × System.FilePath)) (sp : SearchPath)
     (toolchain : System.FilePath) (decided : Std.HashSet System.FilePath) (log : EvalLog)
-    (stage : System.FilePath) (receipts? : Option EvalReceipts) : IO Unit
+    (stage : System.FilePath) (receipts? : Option EvalReceipts) (seedsIn : Array String := #[]) : IO Unit
 
 /-- `evalImpuritiesCore`, which `log` is told the verdicts of. -/
 @[implemented_by evalImpuritiesCore]
@@ -1199,6 +1542,8 @@ public def evalImpuritiesMain (modulesFile eventsFile : System.FilePath) (second
     | ["start", f] =>
       startedAt.set (some (now, f))
       limitAddressSpace (mebibytes * 1048576).toUSize
+    -- (told while the module's constants are evaluated, which goes on within its limits)
+    | "lazy-panic" :: _ => pure ()
     | _ =>
       startedAt.set none
       limitAddressSpace 0
@@ -1225,7 +1570,11 @@ public def evalImpuritiesMain (modulesFile eventsFile : System.FilePath) (second
       unless id.length == 112 && hash.length == 32 && !receipts.contains f do
         throw <| IO.userError s!"invalid purity receipt for {f}"
       receipts := receipts.insert f (id, hash)
-    evalPinned modules (sp ++ [toolchain]) toolchain decided log (dir / "parts") (some receipts)
+    -- (the closed terms that earlier processes found to panic, and the interpret-only declarations of
+    -- the libraries that the packages' are linked against: `evalImpuritiesAt`)
+    let seeds ← if ← (dir / "seeds.txt").pathExists then
+        pure ((← IO.FS.lines (dir / "seeds.txt")).filter (!·.isEmpty)) else pure #[]
+    evalPinned modules (sp ++ [toolchain]) toolchain decided log (dir / "parts") (some receipts) seeds
   log "done"
   -- (not waiting for the task above)
   IO.Process.exit 0
@@ -1266,6 +1615,11 @@ manifest records. Returns, per module, why it found that its native code is not 
 @[extern "lean_paperlean_write_native_manifest"]
 public opaque writeNativeManifestFiles (out lib : @& String) (deps : @& Array String)
     (modules : @& Array NativeManifestModule) (extSymbols : @& Array String) : IO (Array String)
+
+/-- The interpret-only declarations (`ModuleNativeData.interpretOnly`) of all modules of the native library
+manifest `manifest`: what a package linked against that library must not reach natively either. -/
+@[extern "lean_paperlean_native_manifest_interpret_only"]
+public opaque nativeManifestInterpretOnly (manifest : @& String) : IO (Array String)
 
 /-- Recognize only portable C emitted by Lean. -/
 @[extern "lean_paperlean_portable_emitted_c"]

@@ -21,7 +21,8 @@ run lake paperlean build
 ls .lake/paperlean-setup/*/setup-*.paperlean >/dev/null || fail "unrelated facet disabled the index"
 export TEST_ALT_ARTIFACTS="$root/alt/.lake/build/lib/lean/CaseProbe"
 
-# A dependency can replace a facet used by every package in the workspace.
+# A dependency can replace a facet used by every package in the workspace. Since Lake v4.36.0 an importer takes its
+# artifacts from `metaExportInfo` (`Module.fetchExportInfo`), the only facet with `allArts`; `exportInfo` has just `arts`.
 cd "$root/provider"
 cat > lakefile.lean <<'END'
 import Lake
@@ -29,8 +30,8 @@ open Lake Lean System
 open Lake DSL
 package provider
 @[«module_facet»] def customExport : ModuleFacetDecl :=
-  Lake.DSL.mkModuleFacetDecl ModuleExportInfo `exportInfo fun mod => do
-    (← Lake.Module.exportInfoFacetConfig.run mod).mapM fun info => do
+  Lake.DSL.mkModuleFacetDecl ModuleMetaExportInfo `metaExportInfo fun mod => do
+    (← Lake.Module.metaExportInfoFacetConfig.run mod).mapM fun info => do
       if mod.name != `CaseProbe.Leaf then return info
       let some dir ← IO.getEnv "TEST_ALT_ARTIFACTS" | error "missing alternative artifacts"
       let replace (arts : ImportArtifacts) := ImportArtifacts.ofArrays <|

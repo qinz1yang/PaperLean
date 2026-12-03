@@ -101,6 +101,23 @@ allows allocating persistent objects. -/
 opaque setImportedEntriesHook {σ μ : Type} (states : σ) (mods : μ) (startingAt : Nat) (persistent : Bool)
     (core : Unit → IO σ) : IO σ
 
+/-- `core ()`, `setImportedIREntries states mods` (the `importedEntries` of the IR extensions, from v4.36.0's `.ir`
+parts), built faster if possible; `persistent` allows allocating persistent objects. -/
+@[extern "lean_paperlean_set_imported_ir_entries"]
+opaque setImportedIREntriesHook {σ μ : Type} (states : σ) (mods : μ) (persistent : Bool) (core : Unit → IO σ) : IO σ
+
+/-- Notes, for the native libraries' check of this import (`loadNativeLibs`, on this thread, during its
+finalization), the module data `ir` that the import uses for the IR of each module of `mods`
+(`ImportedModule.irData?`), which may be other files than its `.olean` parts (explicit artifacts): a module's native
+code is used only if both are of the same unchanged packed module (`src/paperlean/native_libs.cpp`). Not held: the
+caller keeps both alive until `forgetImportIR`. -/
+@[extern "lean_paperlean_note_import_ir"]
+opaque noteImportIR {μ : Type} (mods : @& μ) (ir : @& μ) : BaseIO Unit
+
+/-- Withdraws the note of `noteImportIR` for `ir`. -/
+@[extern "lean_paperlean_forget_import_ir"]
+opaque forgetImportIR {μ : Type} (ir : @& μ) : BaseIO Unit
+
 /-- Starts building the imported states of the persistent extensions from the `startingAt`-th on in
 the background where possible, from their `importedEntries` in `env`. -/
 @[extern "lean_paperlean_prefetch_imported_states"]

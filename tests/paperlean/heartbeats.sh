@@ -1,19 +1,20 @@
 # Copyright (c) 2026 PaperLean contributors.
 # Released under Apache 2.0 license as described in the file LICENSE.
 #
-# Tests that PaperLean counts no more heartbeats than official Lean 4.35.0-rc3 where its typeclass
+# Tests that PaperLean counts no more heartbeats than official Lean 4.36.0 where its typeclass
 # cache records what Lean's search reads and what it does to Lean's caches, and where it reuses
 # section variables: with limits under which official Lean succeeds (a search of a 30-step instance
-# chain under `synthInstance.maxHeartbeats 19`, the declaration under `maxHeartbeats 49`, section
-# variables that need it under `maxHeartbeats 82`, the least with which official Lean succeeds),
+# chain under `synthInstance.maxHeartbeats 20`, the declaration under `maxHeartbeats 46`, section
+# variables that need it under `maxHeartbeats 8`, the least with which official Lean succeeds),
 # PaperLean succeeds too, and the search counts
-# at most official Lean's 19190 heartbeats. Also in the compiler: compiling, in a non-module file, a
+# at most official Lean's 20225 heartbeats. Also in the compiler: compiling, in a non-module file, a
 # definition that calls `Array.contains` on strings, which reuses a specialization of the toolchain
-# (`Specialize.findSpecCache?`), counts at most official Lean's 6147 heartbeats; and in a `module`,
+# (`Specialize.findSpecCache?`), counts at most official Lean's 8897 heartbeats; and in a `module`,
 # compiling the identity on `Nat` reports its heartbeat count. Allocation counts may differ
 # without changing proof acceptance; the actual bounded-proof and bookkeeping checks remain below.
-# And that registering 100 macros counts at most official Lean's 7472. (The bounds are official
-# rc3's numbers on these files.)
+# And that registering 100 macros counts at most official Lean's 7772. (The bounds are official
+# v4.36.0's numbers on these files, measured with the official v4.36.0 toolchain; the rc3 numbers, which
+# v4.36.0's typeclass cache and compiler changed, were 19, 49 and 82 for the limits, 19190, 6147 and 7472.)
 
 export PAPERLEAN_REUSE=1
 
@@ -24,15 +25,15 @@ cd "$TMP_DIR"
   for i in $(seq 0 30); do echo "instance [C$i α] : C$i (Option α) := ⟨⟩"; done
   echo "instance : C0 Nat := ⟨⟩"
 } > Chain.lean
-{ cat Chain.lean; echo "set_option synthInstance.maxHeartbeats 19 in"
+{ cat Chain.lean; echo "set_option synthInstance.maxHeartbeats 20 in"
   echo "example : C30 (Option (Option Nat)) := inferInstance"; } > Limit.lean
-{ cat Chain.lean; echo "set_option maxHeartbeats 49 in"
+{ cat Chain.lean; echo "set_option maxHeartbeats 46 in"
   echo "example : C30 (Option (Option Nat)) := inferInstance"; } > Decl.lean
 { cat Chain.lean; echo "def P (α : Type) [C30 α] : Prop := True"
   echo "variable (h1 : P (Option (Option Nat))) (h2 : P (Option Nat)) (h3 : P Nat)"
   echo "  (h4 : P (Option (Option (Option Nat))))"
   echo "include h1 h2 h3 h4"
-  echo "set_option maxHeartbeats 82 in"
+  echo "set_option maxHeartbeats 8 in"
   echo "theorem t : True := trivial"; } > SecVars.lean
 for f in Limit Decl SecVars; do
   lean $f.lean > $f.out 2>&1 || fail "$f.lean failed where official Lean succeeds: $(cat $f.out)"
@@ -48,7 +49,7 @@ done
 } > Count.lean
 lean Count.lean > count.out 2>&1 || fail "Count.lean failed: $(cat count.out)"
 N=$(sed -n 's/^heartbeats \([0-9]*\)$/\1/p' count.out)
-[ -n "$N" ] && [ "$N" -le 19190 ] || fail "the search counts more heartbeats than official Lean's 19190: $(cat count.out)"
+[ -n "$N" ] && [ "$N" -le 20225 ] || fail "the search counts more heartbeats than official Lean's 20225: $(cat count.out)"
 cat > CompileHb.lean <<'EOF2'
 import Lean
 open Lean Elab Command Term Meta
@@ -68,8 +69,8 @@ elab "#compile_hb" : command => liftTermElabM do
 EOF2
 lean CompileHb.lean > compile.out 2>&1 || fail "CompileHb.lean failed: $(cat compile.out)"
 N=$(sed -n 's/^heartbeats \([0-9]*\)$/\1/p' compile.out)
-[ -n "$N" ] && [ "$N" -le 6147 ] ||
-  fail "compiling counts more heartbeats than official Lean's 6147: $(cat compile.out)"
+[ -n "$N" ] && [ "$N" -le 8897 ] ||
+  fail "compiling counts more heartbeats than official Lean's 8897: $(cat compile.out)"
 cat > CompileHbModule.lean <<'EOF2'
 module
 public import Lean
@@ -93,8 +94,8 @@ lean CompileHbModule.lean > compile_module.out 2>&1 ||
 N=$(sed -n 's/^heartbeats \([0-9]*\)$/\1/p' compile_module.out)
 [ -n "$N" ] && [ "$N" -gt 0 ] ||
   fail "the module compiler heartbeat probe did not report a count: $(cat compile_module.out)"
-printf 'module compiler heartbeats: %s (official reference: 2776)\n' "$N"
-# registering 100 macros counts at most official Lean's 7472 (`PAPERLEAN_EXACT=1` registers the same)
+printf 'module compiler heartbeats: %s (official v4.36.0 reference: 2205)\n' "$N"
+# registering 100 macros counts at most official Lean's 7772 (`PAPERLEAN_EXACT=1` registers the same)
 {
   echo "import Lean"
   echo "open Lean Elab Command"
@@ -114,8 +115,8 @@ EOF2
 for mode in "" "PAPERLEAN_EXACT=1"; do
   env $mode lean ProvHb.lean > provhb.out 2>&1 || fail "ProvHb.lean failed ($mode): $(cat provhb.out)"
   N=$(sed -n 's/^heartbeats \([0-9]*\)$/\1/p' provhb.out)
-  [ -n "$N" ] && [ "$N" -le 7472 ] ||
-    fail "registering macros counts more heartbeats than official Lean's 7472 ($mode): $(cat provhb.out)"
+  [ -n "$N" ] && [ "$N" -le 7772 ] ||
+    fail "registering macros counts more heartbeats than official Lean's 7772 ($mode): $(cat provhb.out)"
 done
 # PaperLean's own bookkeeping counts none (the bound of `Count.lean` above could not tell, being official
 # Lean's): the read of whether realizations are enabled for a constant, for an imported one, for one of
@@ -146,8 +147,9 @@ lean RealizationsRead.lean > read.out 2>&1 || fail "RealizationsRead.lean failed
 [ "$(grep -c "enabled=true counted=" read.out)" = 4 ] && [ "$(grep -c "enabled=false counted=" read.out)" = 2 ] ||
   fail "RealizationsRead.lean does not test what it should: $(cat read.out)"
 ! grep "counted=" read.out | grep -v "counted=0$" || fail "the bookkeeping counted heartbeats: $(cat read.out)"
-# ... and a search through Lean's `getFunInfo` of imported constants, recorded: 494 is what it counts
-# itself (official Lean's 573 less what PaperLean's recording leaves out, and no bookkeeping).
+# ... and a search through Lean's `getFunInfo` of imported constants, recorded: 588 is what it counts
+# itself (official Lean v4.36.0's 622 less what PaperLean's recording leaves out, and no bookkeeping; it was
+# 494 of official rc3's 573).
 cat > RecordedSearch.lean <<'EOF2'
 import Lean
 open Lean Meta Elab
@@ -162,7 +164,7 @@ run_meta do
 EOF2
 lean RecordedSearch.lean > recorded.out 2>&1 || fail "RecordedSearch.lean failed: $(cat recorded.out)"
 N=$(sed -n 's/^search heartbeats: \([0-9]*\)$/\1/p' recorded.out)
-[ -n "$N" ] && [ "$N" -le 494 ] || fail "a recorded search counts more than its own 494 heartbeats: $(cat recorded.out)"
+[ -n "$N" ] && [ "$N" -le 588 ] || fail "a recorded search counts more than its own 588 heartbeats: $(cat recorded.out)"
 # ... and the recording of what Lean's functions read and do to their caches: the path of a thread that
 # records counts no more than the plain one, on what each of the hooks passes through. (On a hit of a
 # cache too, where a record that held the result of the lookup would keep Lean from reusing that object

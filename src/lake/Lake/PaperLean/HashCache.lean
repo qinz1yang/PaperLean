@@ -56,62 +56,62 @@ structure Loaded where
   wantKept : IO.Promise Unit
   kept : Task Record
 
-private structure Session where
+structure Session where
   loaded : Loaded
   hits : IO.Ref (List String)
   keptHits : IO.Ref (List String)
   newEntries : IO.Ref (List (String × Entry))
   gone : IO.Ref (List String)
 
-private initialize runs : BuildSessions (Option Session) ← BuildSessions.new
-private initialize standalone : IO.Ref (Option Session) ← IO.mkRef none
+initialize runs : BuildSessions (Option Session) ← BuildSessions.new
+initialize standalone : IO.Ref (Option Session) ← IO.mkRef none
 
 /-- The record of a workspace that `prefetch` reads ahead of its build. -/
-private initialize prefetchRef : IO.Ref (Option (FilePath × Task Record)) ← IO.mkRef none
+initialize prefetchRef : IO.Ref (Option (FilePath × Task Record)) ← IO.mkRef none
 
 /-- How long before the start of the build a file must have been last changed to be recorded (s). -/
-private def margin : Int := 2
+def margin : Int := 2
 
 /-- The number of times the kept record is written before an entry that no build read since it was
 put there goes. -/
-private def maxAge : UInt32 := 32
+def maxAge : UInt32 := 32
 
 /-- The size of an identity (`Lean.PaperLean.fileIdentity`). -/
-private def identitySize : Nat := 56
+def identitySize : Nat := 56
 
-private def le (n : Nat) (x : UInt64) (out : ByteArray) : ByteArray := Id.run do
+def le (n : Nat) (x : UInt64) (out : ByteArray) : ByteArray := Id.run do
   let mut out := out
   for i in [0:n] do
     out := out.push (x >>> (8 * i).toUInt64).toUInt8
   return out
 
-private def rd (b : ByteArray) (i n : Nat) : UInt64 := Id.run do
+def rd (b : ByteArray) (i n : Nat) : UInt64 := Id.run do
   let mut x : UInt64 := 0
   for j in [0:n] do
     x := x ||| (b.get! (i + j)).toUInt64 <<< (8 * j).toUInt64
   return x
 
 /-- `s` padded with zeros to `n` bytes (cut if longer). -/
-private def padded (s : String) (n : Nat) : ByteArray :=
+def padded (s : String) (n : Nat) : ByteArray :=
   let b := s.toUTF8.extract 0 n
   b ++ ByteArray.mk (Array.replicate (n - b.size) 0)
 
 /-- The header of a record of kind `kind`, as that of PaperLean's side files
 (`src/paperlean/side_file.h`): magic, kind, the version and build of PaperLean and Lean's commit that
 wrote it, and its size, followed by the checksum of the entries. -/
-private def headerOf (kind : String) : ByteArray :=
+def headerOf (kind : String) : ByteArray :=
   padded "PAPERLEAN" 16 ++ padded kind 16 ++
     padded s!"{Lean.PaperLean.version}+{Lean.PaperLean.build}" 64 ++ padded Lean.githash 40 |>
     le 4 (16 + 16 + 64 + 40 + 4 + 4 + 8) |> le 4 0
 
 /-- The kinds of the record and the kept record. -/
-private def recordKind : String := "build-hashes"
-private def keptKind : String := "kept-hashes"
+def recordKind : String := "build-hashes"
+def keptKind : String := "kept-hashes"
 
 /-- The entries of a record of kind `kind`, if this build wrote it and it is whole: after the header,
 each a path's length (2 bytes) and bytes, its identity and its hash (8 bytes), little-endian. In the
 kept record (`gens`), the record's generation (4 bytes) comes first, and each entry ends with its own. -/
-private def decode (kind : String) (gens : Bool) (b : ByteArray) : Option Record := Id.run do
+def decode (kind : String) (gens : Bool) (b : ByteArray) : Option Record := Id.run do
   let h := headerOf kind
   if b.size < h.size + 8 || b.extract 0 h.size != h then return none
   let body := b.extract (h.size + 8) b.size
@@ -133,7 +133,7 @@ private def decode (kind : String) (gens : Bool) (b : ByteArray) : Option Record
     i := j + identitySize + 8 + tail
   return some (gen, out)
 
-private def encode (kind : String) (gens : Bool) (gen : UInt32) (entries : Std.HashMap String Entry) :
+def encode (kind : String) (gens : Bool) (gen : UInt32) (entries : Std.HashMap String Entry) :
     ByteArray :=
   let tail := if gens then 4 else 0
   let body := entries.fold (init := le tail gen.toUInt64 .empty) fun out path e =>
@@ -143,18 +143,18 @@ private def encode (kind : String) (gens : Bool) (gen : UInt32) (entries : Std.H
   le 8 body.hash (headerOf kind) ++ body
 
 /-- The record of kind `kind` in `file`; empty if there is none or it cannot be used. -/
-private def readRecord (kind : String) (gens : Bool) (file : FilePath) : BaseIO Record := do
+def readRecord (kind : String) (gens : Bool) (file : FilePath) : BaseIO Record := do
   if ← isSpecialFile file then return (0, {})
   match ← (IO.FS.readBinFile file).toBaseIO with
   | .ok b => return (decode kind gens b).getD (0, {})
   | .error _ => return (0, {})
 
 /-- Makes `bytes` the contents of `file`: written to a temporary file and renamed into place. -/
-private def install (file : FilePath) (bytes : ByteArray) : BaseIO Unit :=
+def install (file : FilePath) (bytes : ByteArray) : BaseIO Unit :=
   discard <| (publishFile file (·.write bytes)).toBaseIO
 
 /-- The modification and status change times (s) of an identity. -/
-private def changeTimes (id : ByteArray) : Int × Int :=
+def changeTimes (id : ByteArray) : Int × Int :=
   ((rd id 24 8).toInt64.toInt, (rd id 40 8).toInt64.toInt)
 
 /-- The record of the workspace in `wsDir`. -/
@@ -175,7 +175,7 @@ public def prefetch (wsDir : FilePath) : BaseIO Unit := do
 
 /-- Starts using the records of the workspace in `wsDir`, at the start of a build under a `paperlean`
 command (`accelerated`). -/
-private def newSession (wsDir : FilePath) (enabled : Bool) : BaseIO (Option Session) := do
+def newSession (wsDir : FilePath) (enabled : Bool) : BaseIO (Option Session) := do
   unless enabled && (← accelerated) do return none
   if (← IO.getEnv "PAPERLEAN_HASH_CACHE") == some "0" then return none
   let file := recordFile wsDir
@@ -209,7 +209,7 @@ public def start (wsDir : FilePath) : BaseIO Unit := do
 
 /-- The hash in the `.hash` file `hashFile`, as `Hash.load?` reads it, without reading the file if
 it is recorded with its identity. -/
-private def loadIn (session? : Option Session) (hashFile : FilePath) : BaseIO (Option Hash) := do
+def loadIn (session? : Option Session) (hashFile : FilePath) : BaseIO (Option Hash) := do
   let some s := session? | Hash.load? hashFile
   let l := s.loaded
   let path := hashFile.toString
@@ -244,7 +244,7 @@ public def load? (hashFile : FilePath) : BaseIO (Option Hash) := do
 /-- Writes the records at the end of the build, if they changed: the record of the files that the
 build read, and the kept record of those that the record had and the build did not read, with what it
 kept before, less what the build read of it, what changed and what is too old. -/
-private def finishSession (s : Session) : BaseIO Unit := do
+def finishSession (s : Session) : BaseIO Unit := do
   let l := s.loaded
   let hits ← s.hits.swap []
   let keptHits ← s.keptHits.swap []

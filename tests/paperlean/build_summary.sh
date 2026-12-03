@@ -50,13 +50,27 @@ theorem u2 : n = n := rfl
 theorem u3 : n = n := rfl
 end
 END
+# Reuse is suspended in PaperLean on Lean v4.36.0 (`Lean.PaperLean.Speculation.reuse` is `false` whatever is asked, see its
+# docstring), so the `lean` processes of a build reuse nothing, refuse nothing and give no reasons: the summary says that nothing was
+# reused and has no list of reasons. While REUSE_SUSPENDED=1 `check_summary` and `reason` check that (the summary is still
+# written once per build that compiled something, in the build's own process and in a Lake of its own, and not otherwise);
+# with REUSE_SUSPENDED=0 (reuse back on) the original checks run. The rest of this test, on the interpreter and the prepared
+# libraries, does not depend on reuse.
+REUSE_SUSPENDED=1
 check_summary() {
   check_out_contains "paperlean: compiled 1 module(s): reused"
+  if [ "$REUSE_SUSPENDED" = 1 ]; then
+    grep -Eq "paperlean: compiled 1 module\(s\): reused 0 typeclass results and the section variables of 0 commands" "$CAPTURED.out.produced" ||
+      fail "reuse is suspended, but the summary says: $(cat "$CAPTURED.out.produced")"
+    ! grep -q "paperlean: not reused, by reason" "$CAPTURED.out.produced" ||
+      fail "reuse is suspended, but the summary lists reasons: $(cat "$CAPTURED.out.produced")"
+  else
   grep -Eq "the section variables of [2-9][0-9]* commands" "$CAPTURED.out.produced" ||
     fail "the summary does not say what was reused: $(cat "$CAPTURED.out.produced")"
   check_out_contains "paperlean: not reused, by reason, with the modules that have the most:"
   grep -Eq "^  3 section variables: not recordable: the elaborator .*UserProp.*, not on the whitelist \(Root\.lean:[0-9]+:[0-9]+\)$" "$CAPTURED.out.produced" ||
     fail "the summary does not say why and where: $(cat "$CAPTURED.out.produced")"
+  fi
   ! ls .lake/paperlean-reuse-* > /dev/null 2>&1 || fail "the statistics of the build stayed"
 }
 no_summary() {
@@ -129,6 +143,7 @@ theorem b1 : (C.x : Nat) = C.x := by
 END
 capture lake paperlean build
 reason() {
+  [ "$REUSE_SUSPENDED" = 1 ] && return 0
   grep -Eq "^  $1 \(Root\.lean:[0-9]+:[0-9]+\)$" "$CAPTURED.out.produced" ||
     fail "the summary does not say: $1: $(cat "$CAPTURED.out.produced")"
 }

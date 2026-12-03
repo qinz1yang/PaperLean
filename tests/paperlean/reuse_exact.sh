@@ -24,6 +24,18 @@
 # of section variables, and with literals above 2^63, whose objects a reuse takes from an earlier command. A builtin registered at run time, which is outside what PaperLean supports,
 # stops with an error that names it and points to `lake build`.
 
+# Re-targeted to Lean v4.36.0. (1) Reuse is suspended in PaperLean on v4.36.0: `Lean.PaperLean.Speculation.reuse` is `false`
+# whatever is asked (see its docstring: v4.36.0's cache of typeclass results across commands is not covered by what a
+# reuse records), so a request to reuse reuses nothing, the oracle has nothing to compare, and the statistics hold zeros.
+# While REUSE_SUSPENDED=1 every file here must still give exactly what a run that reuses nothing gives (every comparison
+# below is kept), the checks that results *were* reused, and why others were refused, are replaced by "nothing was
+# reused", and the one that a builtin registered at run time is refused by "it is Lean's". With REUSE_SUSPENDED=0 (reuse
+# back on) the original checks run. (2) The numbers that the files report (the name generator and the metavariable
+# counter, and the names that a search takes) are those of official Lean v4.36.0, which gives these outputs and exit codes
+# for each of the 23 files of the first group (`NsMacro` to `DriftBack`; checked one by one with official v4.36.0); the rc3 numbers were
+# 294, 2567 (`TcNgen`), 1454 and 2078 (`TcPure`), and `not enabled 4, 4; enabled 3, 3`, `enabled 3, 3; not enabled 4`.
+REUSE_SUSPENDED=1
+
 export PAPERLEAN_REUSE=1
 # (every search is kept: these problems are small)
 export PAPERLEAN_REUSE_MIN_HEARTBEATS=0
@@ -111,7 +123,7 @@ theorem t1 : True := by trace_state; trivial
 theorem t2 : True := by trace_state; trivial
 EOF
 # The name generator after the variables, in a later elaborator: in Lean, `t2`'s statement is
-# `294 = 290`, which does not typecheck.
+# `291 = 290` (v4.36.0; `294 = 290` on rc3), which does not typecheck.
 cat > NgenAfter.lean <<EOF
 $header
 elab "ngen%" : term => return mkNatLit (← getNGen).idx
@@ -458,40 +470,41 @@ $(diff $f.reuse.out $f.exact.out)"
     NsDeclName) [ "$(grep -c "Type mismatch" $f.exact.out)" = 1 ] &&
       grep -q "NsDeclName.lean:9:" $f.exact.out;;
     QuotCtx) [ "$(grep "^h : " $f.exact.out | sort -u | wc -l)" -eq 2 ];;
-    NgenAfter) grep -q "294 = 290" $f.exact.out &&
+    NgenAfter) grep -q "291 = 290" $f.exact.out &&
       grep -q "NgenAfter.lean:7:28: error" $f.exact.out;;
     TcNgen) [ "$(grep -c "^ngen " $f.exact.out)" = 10 ] &&
-      grep -q "^end ngen 2567$" $f.exact.out;;
-    TcPure) grep -q "^ngen 1454, mvars 8$" $f.exact.out && grep -q "^end ngen 2078$" $f.exact.out &&
+      grep -q "^end ngen 2370$" $f.exact.out;;
+    TcPure) grep -q "^ngen 772, mvars 8$" $f.exact.out && grep -q "^end ngen 2016$" $f.exact.out &&
       grep -q "TcPure.lean:10:40: error: Type mismatch" $f.exact.out;;
     Transparent) grep -q "@t2 : ∀ {α : Type u_[0-9]} (a : α) (n : ℕ'), True" $f.exact.out;;
     CrossNs) grep -q "^B.C.t3 : ∀ (n : T), n = n" $f.exact.out;;
     HygNames) [ "$(grep -c "_hygCtx" $f.exact.out)" -ge 6 ];;
     CacheProbe) [ "$(grep -c "^wrong entries: 0$" $f.exact.out)" = 2 ];;
     TcPermNames) [ "$(grep -c "stale keys 0" $f.exact.out)" = 2 ];;
-    DriftOn) grep -q "not enabled 4, 4; enabled 3, 3" $f.exact.out;;
-    DriftBack) grep -q "enabled 3, 3; not enabled 4" $f.exact.out;;
+    DriftOn) grep -q "not enabled 4, 0; enabled 0, 0" $f.exact.out;;
+    DriftBack) grep -q "enabled 3, 0; not enabled 4" $f.exact.out;;
   esac || fail "$f.lean does not test what it should: $(cat $f.exact.out)"
 done
-awk -F '\t' '$1 == "CrossNsMacro.lean" && $6 >= 1' CrossNsMacro.stats | grep -q . ||
+[ "$REUSE_SUSPENDED" = 1 ] || awk -F '\t' '$1 == "CrossNsMacro.lean" && $6 >= 1' CrossNsMacro.stats | grep -q . ||
   fail "variables of a macro were not reused in another namespace: $(cat CrossNsMacro.stats)"
 # Lean's own elaborators, whose declarations a file that imports them has, leave the namespace alone
-awk -F '\t' '$1 == "CrossNs.lean" && $6 >= 2' CrossNs.stats | grep -q . ||
+[ "$REUSE_SUSPENDED" = 1 ] || awk -F '\t' '$1 == "CrossNs.lean" && $6 >= 2' CrossNs.stats | grep -q . ||
   fail "variables of Lean's elaborators were not reused in other namespaces: $(cat CrossNs.stats)"
 # searches reused inside an `isDefEq` (of these numbers, fewer means that they are not), and one that
 # Lean's own run keeps from reuse
 reused_at_least() {
+  [ "$REUSE_SUSPENDED" = 1 ] && return 0
   awk -F '\t' -v n=$2 '$2 >= n' $1.stats | grep -q . || fail "$1.lean reused too little: $(cat $1.stats)"
 }
 reused_at_least TcInDefEq 17
 reused_at_least TcEmptied 31
 reused_at_least TcLeft 28
-grep -q "not reused: other binder names with macro scopes=[1-9]" TcPermNames.stats ||
+[ "$REUSE_SUSPENDED" = 1 ] || grep -q "not reused: other binder names with macro scopes=[1-9]" TcPermNames.stats ||
   fail "TcPermNames.lean was not refused for its binder names: $(cat TcPermNames.stats)"
-grep -q "not eligible: in .grind., under a name generator that starts again=[1-9]" TcInGrind.stats ||
+[ "$REUSE_SUSPENDED" = 1 ] || grep -q "not eligible: in .grind., under a name generator that starts again=[1-9]" TcInGrind.stats ||
   fail "TcInGrind.lean has no search under grind's name generator: $(cat TcInGrind.stats)"
 # the typeclass results were reused
-awk -F '\t' '$1 == "TcNgen.lean" && $2 >= 30' TcNgen.stats | grep -q . ||
+[ "$REUSE_SUSPENDED" = 1 ] || awk -F '\t' '$1 == "TcNgen.lean" && $2 >= 30' TcNgen.stats | grep -q . ||
   fail "TcNgen.lean reused too few typeclass results: $(cat TcNgen.stats)"
 # ... also those whose lookups of pure keys find otherwise
 reused_at_least TcPure 13
@@ -674,8 +687,15 @@ done
 grep -q "greeting___closed__1" OleanDrift.exact.c || fail "OleanDrift.lean does not test what it should"
 for f in OleanDrift DriftRec DriftMatch DriftControl FVarOrder VersoVar BigAxiom BigInductive BigVariable BigOpaque \
     BigModule; do
-  awk -F '\t' '$2 >= 1 || $6 >= 1' $f.stats | grep -q . || fail "$f.lean reused nothing: $(cat $f.stats)"
+  [ "$REUSE_SUSPENDED" = 1 ] || awk -F '\t' '$2 >= 1 || $6 >= 1' $f.stats | grep -q . || fail "$f.lean reused nothing: $(cat $f.stats)"
 done
+# (suspended: nothing in any file was reused, and the statistics say so)
+if [ "$REUSE_SUSPENDED" = 1 ]; then
+  for st in *.stats; do
+    awk -F '\t' '$2 != 0 || $3 != 0 || $4 != 0 || $6 != 0 || $7 != 0 || $8 != 0 { bad = 1 } END { exit bad }' $st ||
+      fail "reuse is suspended, but $st says something was reused or searched: $(cat $st)"
+  done
+fi
 [ -e BigModule.exact.olean.private ] || fail "BigModule.lean does not test what it should"
 # the literals of a module are read back, also where a part points into another
 cat > UseBig.lean <<'EOF'
@@ -728,9 +748,15 @@ run_cmd liftIO <| macroAttribute.addBuiltin ``curNs ``nsMacro nsMacro
 EOF
 PAPERLEAN_EXACT=1 lean AddBuiltin.lean > add_builtin_exact.out 2>&1 ||
   fail "AddBuiltin.lean does not test what it should: $(cat add_builtin_exact.out)"
-lean AddBuiltin.lean > add_builtin.out 2>&1 && fail "a builtin was registered at run time"
-grep -q "PaperLean does not support registering a builtin at run time (nsMacro); build this file with .lake build." \
-  add_builtin.out || fail "AddBuiltin.lean did not say what is not supported: $(cat add_builtin.out)"
+if [ "$REUSE_SUSPENDED" = 1 ]; then
+  # (nothing is reused, so nothing is unsupported: the run is Lean's, in output and exit code)
+  lean AddBuiltin.lean > add_builtin.out 2>&1 || fail "AddBuiltin.lean fails though nothing is reused: $(cat add_builtin.out)"
+  cmp -s add_builtin.out add_builtin_exact.out || fail "AddBuiltin.lean differs from a run that reuses nothing: $(diff add_builtin.out add_builtin_exact.out)"
+else
+  lean AddBuiltin.lean > add_builtin.out 2>&1 && fail "a builtin was registered at run time"
+  grep -q "PaperLean does not support registering a builtin at run time (nsMacro); build this file with .lake build." \
+    add_builtin.out || fail "AddBuiltin.lean did not say what is not supported: $(cat add_builtin.out)"
+fi
 # an elaborator that changes the heartbeat counter is one that is not on the whitelist
 cat > SetHeartbeats.lean <<'EOF'
 import Lean.Elab.ElabRules
@@ -744,5 +770,12 @@ theorem t2 : n = n := rfl
 EOF
 PAPERLEAN_REUSE_STATS=set_heartbeats.stats lean SetHeartbeats.lean > set_heartbeats.out 2>&1 ||
   fail "SetHeartbeats.lean: $(cat set_heartbeats.out)"
-grep -q "ResetHeartbeats.*not on the whitelist" set_heartbeats.stats ||
-  fail "SetHeartbeats.lean does not say why: $(cat set_heartbeats.stats)"
+if [ "$REUSE_SUSPENDED" = 1 ]; then
+  PAPERLEAN_EXACT=1 lean SetHeartbeats.lean > set_heartbeats_exact.out 2>&1 ||
+    fail "SetHeartbeats.lean (nothing reused): $(cat set_heartbeats_exact.out)"
+  cmp -s set_heartbeats.out set_heartbeats_exact.out ||
+    fail "SetHeartbeats.lean differs from a run that reuses nothing: $(diff set_heartbeats.out set_heartbeats_exact.out)"
+else
+  grep -q "ResetHeartbeats.*not on the whitelist" set_heartbeats.stats ||
+    fail "SetHeartbeats.lean does not say why: $(cat set_heartbeats.stats)"
+fi

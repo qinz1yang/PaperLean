@@ -4,14 +4,15 @@
 # Tests `Meta.isProofQuick` (`Lean.Meta.InferType`), which decides on the type of a constant with
 # its universe parameters where that decides it for every instantiation: its answers for every
 # constant of `Init`, with parameters, zeros and ones as levels and applied to several numbers of
-# arguments, are official Lean's (the expected digest is official Lean 4.35.0-rc3's). And that an
+# arguments, are official Lean's (the expected digest is official Lean 4.36.0's, which the same file gives with
+# the official toolchain; official rc3's was `65972 constants, ... digest 8027908856257154066`). And that an
 # instance of a class in `Type (max u v)`, a level that is never zero, is decided so (without the entry
 # of the cache of `instantiateTypeLevelParams` for it that Lean's path adds).
 
-# Run the fixed rc3 oracle over exactly its constants. The candidate can add definitions to Init;
-# missing or changed rc3 answers must still fail the original count and digest.
-OFFICIAL=${OFFICIAL_LEAN_TOOLCHAIN:-$HOME/.elan/toolchains/leanprover--lean4---v4.35.0-rc3}
-[ -x "$OFFICIAL/bin/lean" ] || fail "official Lean 4.35.0-rc3 not found: $OFFICIAL"
+# Run the fixed official oracle over exactly its constants. The candidate can add definitions to Init;
+# missing or changed official answers must still fail the original count and digest.
+OFFICIAL=${OFFICIAL_LEAN_TOOLCHAIN:-$HOME/.elan/toolchains/leanprover--lean4---v4.36.0}
+[ -x "$OFFICIAL/bin/lean" ] || fail "official Lean v4.36.0 not found: $OFFICIAL"
 cd "$TMP_DIR"
 cat > InitNames.lean <<'EOF2'
 import Lean
@@ -58,7 +59,7 @@ run_meta do
 EOF2
 cd "$TMP_DIR"
 lean ProofQuick.lean > proof_quick.out 2>&1 || fail "ProofQuick.lean failed: $(cat proof_quick.out)"
-echo "65972 constants, false/true/undef [138612, 622771, 228197], digest 8027908856257154066" |
+echo "66150 constants, false/true/undef [146716, 634395, 211139], digest 13300241065238612776" |
   $DIFF -- - proof_quick.out || fail "isProofQuick answers otherwise than Lean"
 cat > NeverZero.lean <<'EOF2'
 import Lean

@@ -14,6 +14,7 @@ public import Lean.Meta.CtorRecognizer
 public import Lean.Meta.Match.MatcherInfo
 public import Lean.Meta.Match.MatchPatternAttr
 public import Lean.Meta.Transform
+import Init.Data.String.Csimp
 import Init.Data.Range.Polymorphic.Iterators
 import Lean.PaperLean.Base
 
@@ -874,7 +875,7 @@ private def unfoldDefault (fInfo : ConstantInfo) (us : List Level) (e : Expr) : 
   if fInfo.hasValue then
     recordUnfold fInfo.name
     deltaBetaDefinition fInfo us e.getAppRevArgs (fun _ => pure none) fun e => do
-      if !backward.whnf.reducibleClassField.get (← getOptions) then
+      if !(← getOptionFlags).reducibleClassField then
         return some e
       else if !(← getTransparency) matches .reducible then
         return some e
@@ -902,7 +903,7 @@ mutual
         else
           let unfoldDefault (_ : Unit) : MetaM (Option Expr) :=
             unfoldDefault fInfo fLvls e
-          if smartUnfolding.get (← getOptions) then
+          if (← getOptionFlags).smartUnfolding then
             match ((← getEnv).find? (skipRealize := true) (mkSmartUnfoldingNameFor fInfo.name)) with
             | some fAuxInfo@(.defnInfo _) =>
               -- We use `preserveMData := true` to make sure the smart unfolding annotation are not erased in an over-application.
@@ -967,7 +968,7 @@ mutual
       let some cinfo ← getConstInfoNoEx? declName ignoreTransparency | pure none
       -- check smart unfolding only after `getUnfoldableConstNoEx?` because smart unfoldings have a
       -- significant chance of not existing and `Environment.contains` misses are more costly
-      if smartUnfolding.get (← getOptions) && (← getEnv).contains (mkSmartUnfoldingNameFor declName) then
+      if (← getOptionFlags).smartUnfolding && (← getEnv).contains (mkSmartUnfoldingNameFor declName) then
         return none
       else
         unless cinfo.hasValue do
@@ -1196,7 +1197,7 @@ private def unfoldDefaultProj? (fInfo : ConstantInfo) (us : List Level) (e : Exp
       else some (rawField.instantiateLevelParams fInfo.levelParams us)
     | none => some (rawField.instantiateLevelParams fInfo.levelParams us)
   -- (`unfoldDefault`'s check of a class field, which leaves a constructor application as it is)
-  if backward.whnf.reducibleClassField.get (← getOptions) && (← getTransparency) matches .reducible then
+  if (← getOptionFlags).reducibleClassField && (← getTransparency) matches .reducible then
     discard <| isProjInst fInfo.name
   let revArgs := e.getAppRevArgs
   if let some field := field? then
@@ -1214,7 +1215,7 @@ private def unfoldDefaultNative (fInfo : ConstantInfo) (us : List Level) (e : Ex
     MetaM (Option Expr) := do
   recordUnfold fInfo.name
   let e := PaperLean.betaRev (← instantiateValueLevelParams fInfo us) e.getAppRevArgs
-  if !backward.whnf.reducibleClassField.get (← getOptions) then return some e
+  if !(← getOptionFlags).reducibleClassField then return some e
   if !(← getTransparency) matches .reducible then return some e
   if !(← isProjInst fInfo.name) then return some e
   let some r ← withReducibleAndInstances <| reduceProj? e.getAppFn | return some e
@@ -1227,7 +1228,7 @@ private def unfoldDefinitionProj? (e : Expr) (i : Nat) : MetaM (Option Expr ⊕ 
   let .const fn us := f.getAppFn | return .inl (← unfoldDefinition? e)
   let some fInfo ← getUnfoldableConst? fn | return .inl (← unfoldProjInstWhenInstances? e)
   if fInfo.levelParams.length != us.length then return .inl none
-  if smartUnfolding.get (← getOptions) then
+  if (← getOptionFlags).smartUnfolding then
     if let some (.defnInfo _) := (← getEnv).find? (skipRealize := true) (mkSmartUnfoldingNameFor fn) then
       return .inl (← unfoldDefinition? e)
     if (← getMatcherInfo? fn).isSome then return .inl none
@@ -1239,7 +1240,8 @@ set_option compiler.ignoreBorrowAnnotation true in
 `whnf` does not cache (with tracing, `whnf`'s trace shows the steps). -/
 @[export lean_paperlean_whnf_proj]
 private partial def whnfProjImp (e : Expr) (i : Nat) : MetaM (Expr ⊕ Expr) := do
-  if (← getOptions).hasTrace then return .inl (← whnf e)
+  -- unrestricted: tracing only (the result is `whnf e`'s either way)
+  if (← getOptionsUnrestricted).hasTrace then return .inl (← whnf e)
   match e with
   | .mdata _ b => whnfProjImp b i
   | .mvar mvarId =>

@@ -17,7 +17,7 @@ public def enabled (opts : Options) : Bool := paperlean.proofConversion.get opts
 
 -- Eager definitions passed to the ordinary declaration builder, local to this environment
 -- branch. Custom/pending constant tasks cannot enter this table and are never forced.
-private builtin_initialize defs : EnvExtension (Nat × PHashMap Name (DefinitionVal × Bool)) ←
+builtin_initialize defs : EnvExtension (Nat × PHashMap Name (DefinitionVal × Bool)) ←
   registerEnvExtension (pure (0, {})) (asyncMode := .local)
 
 public def record (env : Environment) (decl : Declaration) (opts : Options) (exported : Bool) : BaseIO Environment := do

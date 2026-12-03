@@ -4,6 +4,9 @@ Released under Apache 2.0 license as described in the file LICENSE.
 */
 #pragma once
 #include <lean/lean.h>
+#include <cstdint>
+#include <string>
+#include <vector>
 
 namespace lean {
 // Native libraries of packages (`native_libs.cpp`).
@@ -29,4 +32,27 @@ void * found_native_initializer(char const * sym);
 // of that library for a module of the import being finalized on this thread that uses its native
 // code; then `nullptr`.
 void * filter_native_initializer(char const * sym, void * addr);
+// Called before the module initializer `sym` that `filter_native_initializer` allowed runs (`lean_run_mod_init_core`);
+// if it returns `true`, `end_native_initializer` must be called after it returned. Meanwhile each value that it stores
+// for one of the module's regular `[init]` declarations of its phase is made visible by name in the interpreter's table
+// (`g_init_globals`) as soon as it is stored, as Lean's interpreter does once an initializer succeeded (`run_init`):
+// first value first, to a nested import that a later initializer of the module starts too, and exactly the values
+// stored before an initializer that fails. Lean looks a value up there by the declaration's name, whatever module
+// declares that name (in a later import, say).
+bool begin_native_initializer(char const * sym);
+void end_native_initializer();
+// Called after Lean's interpreter kept `value` as the first value of the name `decl` (`run_init`: an initializer of an
+// environment whose code it interprets). Lean's interpreter looks every constant up there by its name first (`load`),
+// so code of the environment whose native code is in use that reads a constant of that name, interpreted as Lean runs
+// it, reads `value` from then on, and constants that read it, evaluated afterwards, follow it. Such code is interpreted
+// from then on (`shadow_interpreted`): `decl` and every declaration of the native modules that can read it; a module of
+// the import being finalized whose native initializers have not started and that has such code is interpreted instead,
+// with its importers. Native code that already runs or was obtained before keeps the values it had.
+void note_init_value_kept(b_lean_obj_arg decl, lean_object * value);
+// Whether `fn` is interpreted since `note_init_value_kept` (also for an entry that an interpreter shared before).
+bool shadow_interpreted(b_lean_obj_arg fn);
+// Whether `addr` lies in one of the native libraries of packages that PaperLean loaded (whose code Lean itself would
+// interpret): the interpreter then keeps a constant read from there for the rest of its run, as it keeps a constant it
+// evaluates, and makes a closure of such a function a stub, which decides at each call whether native code is used.
+bool package_native_code(void * addr);
 }

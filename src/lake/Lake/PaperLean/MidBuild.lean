@@ -11,6 +11,7 @@ public import Lake.PaperLean.BuildSessions
 import Lake.PaperLean.Env
 import Lake.PaperLean.Native
 import Lake.PaperLean.Prepare
+import Lake.PaperLean.BuildData
 import Init.While
 import Lean.Elab.ParseImportsFast
 import Lean.Data.NameMap.Basic
@@ -52,7 +53,7 @@ open System Lean
 namespace Lake.PaperLean.MidBuild
 
 /-- A package's progress towards its first preparation. -/
-private structure PkgState where
+structure PkgState where
   /-- The modules of its default libraries. -/
   modules : Nat := 0
   /-- The number of finished compiled modules at which it is prepared; `0`: never. -/
@@ -64,7 +65,9 @@ private structure PkgState where
   deriving Inhabited
 
 /-- The session of one build. -/
-private structure Session where
+structure Session where
+  /-- The build's context: its data variables are its own (`BuildData.publishDataFor`). -/
+  ctx : BuildContext
   ws : Workspace
   scheduler : Schedule.Session
   enabled : IO.Ref Bool
@@ -77,20 +80,20 @@ private structure Session where
   /-- The preparations started, so that the end of the build waits for their writers. -/
   tasks : IO.Ref (List (Task (Except IO.Error Unit)))
 
-private initialize sessions : BuildSessions Session ← BuildSessions.new
+initialize sessions : BuildSessions Session ← BuildSessions.new
 
-private def configNat (name : String) (dflt : Nat) : BaseIO Nat := do
+def configNat (name : String) (dflt : Nat) : BaseIO Nat := do
   return ((← IO.getEnv name).bind (·.toNat?)).getD dflt
 
 /-- The key of a module in `running`: its package and name. -/
-private def moduleKey (mod : Module) : String :=
+def moduleKey (mod : Module) : String :=
   mod.pkg.baseName.toString ++ "/" ++ mod.name.toString
 
 /-- The number of modules of `pkg` that its default libraries reach: the roots that `defaultModules`
 returns, closed under their source imports within the package. Lake's default library glob is the
 root module alone (`lean_lib Mathlib` is `Mathlib`), so counting the glob result would count one
 module for Mathlib, not the 8,564 that the root imports; the fraction has to be of the closure. -/
-private partial def countClosure (pkg : Package) (todo : List Module) (seen : NameSet)
+partial def countClosure (pkg : Package) (todo : List Module) (seen : NameSet)
     (n : Nat) : IO Nat := do
   match todo with
   | [] => return n
@@ -108,7 +111,7 @@ private partial def countClosure (pkg : Package) (todo : List Module) (seen : Na
     catch _ => pure ()
     countClosure pkg todo seen (n + 1)
 
-private def moduleCount (pkg : Package) : IO Nat := do
+def moduleCount (pkg : Package) : IO Nat := do
   let roots ← defaultModules pkg
   countClosure pkg roots.toList (roots.foldl (fun s m => s.insert m.name) {}) 0
 
@@ -117,7 +120,7 @@ early part again: no pack and no native library (a clean package); a native libr
 half of its modules (an earlier partial cut); or a pack that does not serve most of the modules that
 this build has built (a stale pack). A root package has no native library, so only a missing root
 pack makes it eligible. Damaged data counts as none. -/
-private def eligible (ws : Workspace) (pkg : Package) (n : Nat) : IO Bool := do
+def eligible (ws : Workspace) (pkg : Package) (n : Nat) : IO Bool := do
   let key := pkgKey pkg
   match ← readPreparedData ws.dir with
   | some (.ok d) =>
@@ -144,7 +147,7 @@ private def eligible (ws : Workspace) (pkg : Package) (n : Nat) : IO Bool := do
 
 /-- The package's state, computing its threshold once: `max 64 (ceil (modules / 8))` for a package
 of at least 512 modules, and never for a smaller one (unless forced). -/
-private def entryFor (session : Session) (pkg : Package) : IO PkgState := do
+def entryFor (session : Session) (pkg : Package) : IO PkgState := do
   let key := pkgKey pkg
   if let some st := (← session.packages.get)[key]? then return st
   let n ← moduleCount pkg
@@ -158,7 +161,7 @@ private def entryFor (session : Session) (pkg : Package) : IO PkgState := do
   session.packages.modify (·.insert key st)
   return st
 
-private def compileStartingIn (session : Session) (mod : Module) : IO Unit := do
+def compileStartingIn (session : Session) (mod : Module) : IO Unit := do
   unless ← session.enabled.get do return
   session.running.modify fun m =>
     let k := moduleKey mod
@@ -167,7 +170,7 @@ private def compileStartingIn (session : Session) (mod : Module) : IO Unit := do
 
 /-- Counts the compile of `mod` as finished; `false` if the build did not compile it (it was read
 from the cache or is not a compiled module). -/
-private def compileFinished (session : Session) (mod : Module) : IO Bool := do
+def compileFinished (session : Session) (mod : Module) : IO Bool := do
   session.running.modifyGet fun m =>
     let k := moduleKey mod
     match m[k]? with
@@ -176,7 +179,7 @@ private def compileFinished (session : Session) (mod : Module) : IO Bool := do
     | none => (false, m)
 
 /-- The number of native modules of `pkg` in the workspace's current prepared data. -/
-private def nativeModules (ws : Workspace) (pkg : Package) : IO Nat := do
+def nativeModules (ws : Workspace) (pkg : Package) : IO Nat := do
   let key := pkgKey pkg
   match ← readPreparedData ws.dir with
   | some (.ok d) =>
@@ -186,7 +189,7 @@ private def nativeModules (ws : Workspace) (pkg : Package) : IO Nat := do
 /-- Pauses the build's scheduler and waits until no compile job holds a slot: every file that a
 compile wrote is final then. `false` if the scheduler was not idle within `timeoutMs` (the caller
 resumes it). -/
-private def pauseAndDrain (session : Session) (timeoutMs : Nat) : BaseIO Bool := do
+def pauseAndDrain (session : Session) (timeoutMs : Nat) : BaseIO Bool := do
   session.scheduler.pause
   let deadline := (← IO.monoMsNow) + timeoutMs
   let mut ready := false
@@ -209,7 +212,7 @@ private def pauseAndDrain (session : Session) (timeoutMs : Nat) : BaseIO Bool :=
 `PAPERLEAN_MIDBUILD_RELOAD_GATE`: the writer, right after it took the right to replace the build's
 environment (`claimed`); `PAPERLEAN_MIDBUILD_RESUME_GATE`: the coordinator, right before it resumes the
 scheduler (`resume-<pkg>`). Failures of the gate itself are ignored. -/
-private def testGate (var tag : String) : BaseIO Unit := do
+def testGate (var tag : String) : BaseIO Unit := do
   let some dir ← IO.getEnv var | return
   let dir : FilePath := dir
   let gate : IO Unit := do
@@ -222,7 +225,7 @@ private def testGate (var tag : String) : BaseIO Unit := do
 /-- Prepares the built part of `pkg` while the build's scheduler is paused, then gives the build's
 later `lean` processes the new data. Any failure leaves the environment as it was; the scheduler is
 always resumed. -/
-private def prepareTask (session : Session) (pkg : Package) : IO Unit := do
+def prepareTask (session : Session) (pkg : Package) : IO Unit := do
   if !(← session.enabled.get) then return
   let st ← entryFor session pkg
   unless ← eligible session.ws pkg st.modules do return
@@ -264,17 +267,35 @@ private def prepareTask (session : Session) (pkg : Package) : IO Unit := do
       -- (`0` is `prepare`'s own default, `autoJobs`: the paused build runs no compile, so the
       -- preparation may use the CPUs and memory that `paperlean prepare` would)
       let jobs ← configNat "PAPERLEAN_MIDBUILD_JOBS" 0
+      -- Overlap (a dependency package, unless `PAPERLEAN_MIDBUILD_OVERLAP=0`): the compiles resume as soon
+      -- as the preparation has listed and hashed the files it reads (`PrepareOptions.onInputsFixed`); the
+      -- rest (pack, native library, constants' evaluation, image) runs beside them, and the build's later
+      -- `lean` processes get the new data when it is published (`BuildData.publishDataFor`, all variables at
+      -- once). The modules that the build finishes meanwhile are not this preparation's: it keeps the list
+      -- it hashed (the run's own lists, `PrepareOptions.onInputsFixed`). A root package is prepared paused throughout, as packing it lists
+      -- its directory again.
+      let overlap := pkg.baseName != session.ws.root.baseName &&
+        (← IO.getEnv "PAPERLEAN_MIDBUILD_OVERLAP") != some "0"
+      let fixedCount ← IO.mkRef (none : Option Nat)
+      let resumeEarly (fixed : Array (Package × Array Module)) : IO Unit := do
+        fixedCount.set (some <| ((fixed.find? (pkgKey ·.1 == pkgKey pkg)).map (·.2.size)).getD 0)
+        testGate "PAPERLEAN_MIDBUILD_RESUME_GATE" s!"resume-{pkg.baseName}"
+        IO.println s!"paperlean: mid-build: the files of {pkg.prettyName} that the preparation reads are \
+          fixed; compiles resume beside it"
+        session.scheduler.resume
       let opts : PrepareOptions :=
         if pkg.baseName == session.ws.root.baseName then
           { root := true, packages := some #[], duringBuild := true, allowPartial := true, keepOld := true, jobs }
         else
-          { packages := some #[pkg], duringBuild := true, allowPartial := true, keepOld := true, jobs }
+          { packages := some #[pkg], duringBuild := true, allowPartial := true, keepOld := true, jobs,
+            onInputsFixed := if overlap then resumeEarly else fun _ => pure () }
       -- Run the writer in a task: the build waits for it up to `PAPERLEAN_MIDBUILD_PREP_MS` and, if
       -- it takes longer, resumes on the old environment. Whether the writer gives the build the new
       -- data or the build gave up on it is ONE transition of `phase`, taken by whichever comes first
       -- (0: undecided; 1: the writer replaces the build's environment, and the build waits until it
       -- has; 2: the build gave up, and the writer leaves the environment alone): so the environment is
-      -- never replaced while compiles start. The writer holds the session's writer ownership until it
+      -- never replaced after the build gave up on it. (With overlap, compiles start while it is replaced:
+      -- each gets all of the build's data variables as one value, `BuildData.Session.dataVars`.) The writer holds the session's writer ownership until it
       -- has really ended (`holders`), after a timeout too: no other package's writer may run beside it
       -- (both would publish the workspace's data, `duringBuild` takes no data lock). `finishFor` waits
       -- for it before the process ends.
@@ -289,11 +310,15 @@ private def prepareTask (session : Session) (pkg : Package) : IO Unit := do
               if e.level ≥ .warning then IO.eprintln s!"paperlean: mid-build: {e.message}"
             match result? with
             | some 0 =>
-              reloadWorkspaceData session.ws.dir
-              let built ← builtModules pkg
+              BuildData.publishDataFor session.ctx session.ws.dir
+              -- (the modules it prepared: after an overlap the build has finished more meanwhile)
+              let fixed ← fixedCount.get
+              let built ← if let some n := fixed then pure n else do
+                let mods ← builtModules pkg
+                pure mods.size
               let native ← nativeModules session.ws pkg
               let nativeNote := if native > 0 then s!" and a native library of {native} modules" else ""
-              IO.println s!"paperlean: mid-build prepared {pkg.prettyName}: {built.size} modules are \
+              IO.println s!"paperlean: mid-build prepared {pkg.prettyName}: {built} modules are \
                 packed{nativeNote}; later compiles of the build use it"
             | _ =>
               IO.eprintln s!"paperlean: mid-build preparation of {pkg.prettyName} did not finish; \
@@ -341,7 +366,7 @@ private def prepareTask (session : Session) (pkg : Package) : IO Unit := do
     -- (this task's share: only after the scheduler was resumed)
     releaseOne
 
-private def moduleDoneIn (session : Session) (mod : Module) : IO Unit := do
+def moduleDoneIn (session : Session) (mod : Module) : IO Unit := do
   unless ← session.enabled.get do return
   unless ← compileFinished session mod do return
   let pkg := mod.pkg
@@ -371,10 +396,12 @@ public def startFor (ctx : BuildContext) (ws : Workspace) (scheduler : Schedule.
   unless scheduler.active do return
   unless ← accelerated do return
   if (← IO.getEnv "PAPERLEAN_MIDBUILD") == some "0" then return
-  if ← explicitDataVars then return
-  unless (← IO.getEnv dataMarker).isSome do return
+  -- (the build's own data, `BuildData.buildDataVars`: prepared data of this workspace, not the user's own values,
+  -- which have no marker, and not another workspace's that this process loaded later)
+  let some data ← BuildData.dataVarsFor ctx | return
+  unless data.any (fun (n, v) => n == dataMarker && v == some (dataDir ws.dir).toString) do return
   sessions.insert ctx {
-    ws, scheduler, enabled := ← IO.mkRef true, packages := ← IO.mkRef {}, running := ← IO.mkRef {},
+    ctx, ws, scheduler, enabled := ← IO.mkRef true, packages := ← IO.mkRef {}, running := ← IO.mkRef {},
     preparing := ← IO.mkRef false, tasks := ← IO.mkRef [] }
 
 public def compileStartingFor (ctx : BuildContext) (mod : Module) : IO Unit := do

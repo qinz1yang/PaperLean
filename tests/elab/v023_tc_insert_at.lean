@@ -29,7 +29,11 @@ private unsafe def opKey (c : UInt8) (e : Expr) (salt : Nat := 0) : NonScalar :=
   else if c == 1 then unsafeCast ({
     expr := e, configKey := salt.toUInt64,
     nargs? := if salt == 0 then none else some salt } : InfoCacheKey)
-  else unsafeCast ({ type := e, localInsts := #[], synthPendingDepth := salt } : SynthInstanceCacheKey)
+  else unsafeCast ({
+    -- (Lean v4.36.0's key also holds the limit, the flags, the tracing and the visibility of the query)
+    type := e, localInsts := #[], synthPendingDepth := salt,
+    maxResultSize := 128, optionFlags := default, tracing := false, isExporting := false
+    : SynthInstanceCacheKey })
 
 private unsafe def sameOp : CacheOp → CacheOp → Bool
   | .lookup c k v, .lookup c' k' v' => c == c' && ptrEq k k' && sameObj? v v'

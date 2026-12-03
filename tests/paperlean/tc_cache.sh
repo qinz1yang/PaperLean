@@ -20,6 +20,27 @@
 # And that a search of fewer heartbeats than `minHeartbeats` is not kept, and the next one with its key
 # not recorded, unlike a longer one.
 
+# Re-targeted to Lean v4.36.0. Reuse is suspended in PaperLean on v4.36.0: `Lean.PaperLean.Speculation.reuse` is `false`
+# whatever is asked (see its docstring: v4.36.0's cache of typeclass results across commands is not covered by what a reuse
+# records), so a request to reuse reuses nothing, the oracle has nothing to compare, and `PaperLean.TCCache.stats` stays at
+# zero. While REUSE_SUSPENDED=1 every expected output below is compared with its counters "reused N, searched M" set to
+# zero (the rest of every expected output is compared as it is), the checks that results were reused, and why others were
+# not, say that nothing was, and the oracle's fault must not be found. With REUSE_SUSPENDED=0 (reuse back on) the original
+# checks run. The pinned outputs that are not counters hold for PaperLean on v4.36.0 as they did on rc3, but for `ZetaDelta`,
+# which says `without x: true` with official Lean v4.36.0 and with PaperLean (rc3: false); the fixtures here that use no
+# PaperLean API (12 of 24) give the same output and exit code with official v4.36.0 as with PaperLean (checked).
+REUSE_SUSPENDED=1
+if [ "$REUSE_SUSPENDED" = 1 ]; then
+  zero_counts() { sed -E 's/reused [0-9]+, searched [0-9]+/reused 0, searched 0/'; }
+  suspended_diff() {  # as `$DIFF -- <expected | -> <produced>`, with the counters of the expectation at zero
+    shift
+    local exp=$1 got=$2
+    if [ "$exp" = - ]; then zero_counts; else zero_counts < "$exp"; fi |
+      diff -au --strip-trailing-cr --color=always -- - "$got"
+  }
+  DIFF=suspended_diff
+fi
+
 export PAPERLEAN_REUSE=1
 # (every search is kept: these problems are small)
 export PAPERLEAN_REUSE_MIN_HEARTBEATS=0
@@ -97,6 +118,17 @@ heartbeats() { sed -n "s/.*reused $1, heartbeats \([0-9]*\).*/\1/p" "$2"; }
 lean Repeat.lean > repeat.out 2>&1 || fail "Repeat.lean failed: $(cat repeat.out)"
 PAPERLEAN_REUSE_ORACLE=1 lean Repeat.lean > repeat_oracle.out 2>&1 || fail "Repeat.lean failed: $(cat repeat_oracle.out)"
 PAPERLEAN_EXACT=1 lean Repeat.lean > repeat_exact.out 2>&1 || fail "Repeat.lean failed: $(cat repeat_exact.out)"
+if [ "$REUSE_SUSPENDED" = 1 ]; then
+  # (nothing is reused: the second search costs what the first does, in every mode, and there is no difference for the
+  # oracle to find, with a fault put in or not)
+  SEARCH=$(heartbeats 0 repeat_exact.out); SECOND=$(heartbeats 0 repeat.out)
+  [ -n "$SEARCH" ] && [ -n "$SECOND" ] || fail "no search to compare: $(cat repeat.out repeat_exact.out)"
+  [ "$SECOND" = "$SEARCH" ] || fail "the repeated search costs $SECOND heartbeats with a request to reuse, $SEARCH without"
+  grep -q "reused 0," repeat_oracle.out || fail "something was reused with the oracle: $(cat repeat_oracle.out)"
+  PAPERLEAN_REUSE_FAULT=tc-names PAPERLEAN_REUSE_ORACLE=1 lean Repeat.lean > fault.out 2>&1 ||
+    fail "a fault put in on purpose made lean fail though nothing is reused: $(cat fault.out)"
+  cmp -s fault.out repeat_oracle.out || fail "the fault changed the output though nothing is reused: $(diff fault.out repeat_oracle.out)"
+else
 REUSE=$(heartbeats 1 repeat.out); SEARCH=$(heartbeats 0 repeat_exact.out)
 [ -n "$REUSE" ] && [ -n "$SEARCH" ] || fail "no reuse to compare: $(cat repeat.out repeat_exact.out)"
 [ $REUSE -lt $((SEARCH / 2)) ] || fail "the reuse cost $REUSE heartbeats, the search $SEARCH"
@@ -105,14 +137,19 @@ PAPERLEAN_REUSE_FAULT=tc-names PAPERLEAN_REUSE_ORACLE=1 lean Repeat.lean > fault
   fail "the oracle did not compare the reuse: $(cat fault.out)"
 grep -q "the reuse oracle found a difference: typeclass cache: Lean's search takes [0-9]* names" fault.out ||
   fail "the oracle did not say what differs: $(cat fault.out)"
+fi
 PAPERLEAN_REUSE_FAULT=tc-names lean Repeat.lean > fault.out 2>&1 || fail "a fault was put in without the oracle: $(cat fault.out)"
 # results were reused
 { echo "import Lean"; cat TCCache.lean; echo 'run_cmd do let (r, n, f) ← Lean.PaperLean.TCCache.stats; Lean.logInfo m!"reused {r}, searched {n}, of them after a change {f}"'; } > Stats.lean
 lean Stats.lean > stats.out 2>&1
 R=$(sed -n 's/.*reused \([0-9]*\), searched \([0-9]*\), of them after a change \([0-9]*\).*/\1 \3/p' stats.out)
 set -- $R
+if [ "$REUSE_SUSPENDED" = 1 ]; then
+  [ "$R" = "0 0" ] || fail "reuse is suspended, but: $(tail -2 stats.out)"
+else
 [ -n "${1:-}" ] && [ "$1" -ge 3 ] || fail "too few reuses: $(tail -2 stats.out)"
 [ "${2:-0}" -ge 1 ] || fail "the change of instances was not noticed: $(tail -2 stats.out)"
+fi
 # the run after a failed check reuses nothing
 PAPERLEAN_EXACT=1 lean Stats.lean > exact.out 2>&1
 grep -q "reused 0," exact.out || fail "the exact run reused: $(tail -2 exact.out)"
@@ -136,7 +173,8 @@ run_meta do
   logInfo m!"reused {r' - r}, searched {n' - n}, then {r'' - r' + (n'' - n')}"
 EOF2
 lean KeepCache.lean > keep.out 2>&1
-grep -q 'reused 1, searched 0, then 0$' keep.out || fail "a reuse lost the caches of the command: $(cat keep.out)"
+if [ "$REUSE_SUSPENDED" = 1 ]; then keep_expect='reused 0, searched 0, then 0$'; else keep_expect='reused 1, searched 0, then 0$'; fi
+grep -q "$keep_expect" keep.out || fail "a reuse lost the caches of the command: $(cat keep.out)"
 # the visibility is part of the problem: a private instance is a candidate only where private
 # constants are visible, so a result of a public theorem's signature is not reused in a private one
 cat > VisA.lean <<'EOF2'
@@ -312,7 +350,7 @@ run_meta do logInfo m!"without x: {← runIt false}"
 run_meta do logInfo m!"with x: {← runIt true}"
 EOF2
 lean ZetaDelta.lean > zeta_delta.out 2>&1 || fail "ZetaDelta.lean failed: $(cat zeta_delta.out)"
-printf 'without x: false\nwith x: true\nwithout x: false\nwith x: true\n' | $DIFF -- - zeta_delta.out ||
+printf 'without x: true\nwith x: true\nwithout x: true\nwith x: true\n' | $DIFF -- - zeta_delta.out ||
   fail "a result was reused across let-variables to unfold"
 # a search depends on the instances of the classes of its goals only; problems whose context has
 # assigned metavariables (theorem-level instance binders) and problems with metavariables only in
@@ -367,8 +405,12 @@ lean DepsStats.lean > deps_stats.out 2>&1 || true
 R=$(sed -n 's/.*reused \([0-9]*\), searched \([0-9]*\), of them after a change \([0-9]*\).*/\1 \3/p' deps_stats.out)
 set -- $R
 # (12: without the reuses of `b2` 10, without those of `c2` 11)
+if [ "$REUSE_SUSPENDED" = 1 ]; then
+  [ "$R" = "0 0" ] || fail "reuse is suspended, but: $(tail -2 deps_stats.out)"
+else
 [ -n "${1:-}" ] && [ "$1" -ge 12 ] || fail "too few reuses: $(tail -2 deps_stats.out)"
 [ "${2:-0}" -ge 2 ] || fail "the changes of instances were not noticed: $(tail -2 deps_stats.out)"
+fi
 # erased instances are compared by their members: an instance added after many were erased copies
 # the erased set, which keeps the earlier results of other classes reusable
 {
@@ -540,7 +582,7 @@ grep -qx "declarations at the limit: key of [0-9]* objects" keys.out &&
 } > Large.lean
 PAPERLEAN_REUSE_STATS=large.stats lean Large.lean > large.out 2>&1 || fail "Large.lean failed: $(cat large.out)"
 [ ! -s large.out ] || fail "Large.lean printed: $(cat large.out)"
-grep -q "not eligible: a large context=[1-9]" large.stats || fail "no problem was left out for a large context: $(cat large.stats)"
+[ "$REUSE_SUSPENDED" = 1 ] || grep -q "not eligible: a large context=[1-9]" large.stats || fail "no problem was left out for a large context: $(cat large.stats)"
 # a search of fewer heartbeats than `minHeartbeats` is not kept, and the next one with its key runs
 # unrecorded, while one of 30 steps is kept and reused; with every search kept, the small ones are reused
 { echo "class Foo (α : Type) where"
@@ -555,8 +597,13 @@ grep -q "not eligible: a large context=[1-9]" large.stats || fail "no problem wa
 env -u PAPERLEAN_REUSE_MIN_HEARTBEATS PAPERLEAN_REUSE_STATS=threshold.stats PAPERLEAN_REUSE_ORACLE=1 \
   lean Threshold.lean > threshold.out 2>&1 || fail "Threshold.lean failed: $(cat threshold.out)"
 PAPERLEAN_REUSE_STATS=all.stats lean Threshold.lean > all.out 2>&1 || fail "Threshold.lean failed: $(cat all.out)"
+if [ "$REUSE_SUSPENDED" = 1 ]; then
+  [ "$(cut -f2 threshold.stats)" = 0 ] && [ "$(cut -f2 all.stats)" = 0 ] ||
+    fail "reuse is suspended, but: $(cat threshold.stats all.stats)"
+else
 [ "$(cut -f2 threshold.stats)" = 1 ] && grep -q "not kept: cheaper than a reuse=[1-9]" threshold.stats &&
   grep -q "not recorded: the last search was cheaper than a reuse=[1-9]" threshold.stats ||
   fail "the small searches were kept or the long one not reused: $(cat threshold.stats)"
 [ "$(cut -f2 all.stats)" -ge 3 ] && ! grep -q "cheaper than a reuse" all.stats ||
   fail "with every search kept, the small ones were not reused: $(cat all.stats)"
+fi

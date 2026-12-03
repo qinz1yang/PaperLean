@@ -28,7 +28,7 @@ public structure Hooks where
   compileAborted : BuildContext → Module → IO Unit
   finish : BuildContext → BaseIO Unit
 
-private initialize hooks : IO.Ref (Option Hooks) ← IO.mkRef none
+initialize hooks : IO.Ref (Option Hooks) ← IO.mkRef none
 
 /-- Installs the entry points (the `paperlean` front end, once, before it builds). -/
 public def install (h : Hooks) : BaseIO Unit :=

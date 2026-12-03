@@ -7,7 +7,7 @@
 # own lie in the range where the cache reserves packs). A reserved range in which the writer has
 # something mapped cannot be written ("address range at ... is not available"), and `paperlean prepare`
 # failed in the same way every time; for a pack of the whole of Mathlib, about one cache layout in eight.
-# On Linux, with a C compiler: a library preloaded into every process maps the range that the cache
+# On Linux (a C compiler is required, `preload_cc`): a library preloaded into every process maps the range that the cache
 # reserves first; `paperlean prepare` must still write its pack elsewhere, and Lean must use it.
 [ "$(uname -s)" = Linux ] || exit 0
 unset PAPERLEAN_IMPORT PAPERLEAN_IMPORT_TIMING LEAN_OLEAN_PACK LEAN_IMPORT_IMAGE PAPERLEAN_NATIVE_LIBS
@@ -34,10 +34,7 @@ __attribute__((constructor)) static void map_first_slot(void) {
     }
 }
 END
-if ! ${CC:-cc} -shared -fPIC -O1 -o mapat.so mapat.c > cc.log 2>&1; then
-  echo "skipping: no C compiler for the LD_PRELOAD library ($(head -1 cc.log))"
-  exit 0
-fi
+preload_cc "$ROOT/mapat.so" "$ROOT/mapat.c"
 
 mkdir -p ws/dep/Dep
 cd ws

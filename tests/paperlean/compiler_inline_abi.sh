@@ -12,9 +12,9 @@ mkdir -p "$WS"
 cp "$TEST_DIR/paperlean/inline_abi.lean" "$WS/"
 cd "$WS"
 capture lean inline_abi.lean
-if grep -qE '^Lean\.PaperLean\.(markOriginalHeads|ProofConversion\.optimize):' \
+if grep -qE '^Lean\.PaperLean\.ProofConversion\.optimize:' \
     "$CAPTURED.out.produced"; then
-  grep -E '^Lean\.PaperLean\.(markOriginalHeads|ProofConversion\.optimize):' \
+  grep -E '^Lean\.PaperLean\.ProofConversion\.optimize:' \
     "$CAPTURED.out.produced" >&2
   fail "an upstream body reaches PaperLean-only code"
 fi

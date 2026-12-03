@@ -19,14 +19,14 @@ namespace Lake.PaperLean.BuildEnv
 /-- Packs published to children of a single build. -/
 public abbrev PackList := IO.Ref (Array String)
 
-private initialize standalone : IO.Ref PackList ← IO.mkRef (← IO.mkRef #[])
+initialize standalone : IO.Ref PackList ← IO.mkRef (← IO.mkRef #[])
 
 public def standalonePacks : BaseIO PackList := standalone.get
 
 /-- New standalone jobs cannot inherit a retiring session's pack list. -/
 public def renewStandalone : BaseIO Unit := do
   standalone.set (← IO.mkRef #[])
-private initialize live : IO.Ref (List (PackList × Bool)) ← IO.mkRef []
+initialize live : IO.Ref (List (PackList × Bool)) ← IO.mkRef []
 
 /-- Register an empty pack list before this run starts any compiler children. -/
 public def enter (enabled : Bool) : BaseIO PackList := do
@@ -38,7 +38,7 @@ public def leave (packs : PackList) : BaseIO Unit :=
   live.modify fun xs => xs.eraseP fun (p, _) => unsafe ptrEq packs p
 
 /-- Context-free callers use the sole enabled build, or a standalone list outside builds. -/
-private def selected? : BaseIO (Option PackList) := do
+def selected? : BaseIO (Option PackList) := do
   match ← live.get with
   | [] => return some (← standalonePacks)
   | [(packs, true)] => return some packs

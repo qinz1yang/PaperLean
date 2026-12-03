@@ -24,60 +24,60 @@ open System Lean
 regular file.
 The bytes have the same representation as OLeanPack.readVerifiedOwnedBytes expects.
 Unsupported systems and final symlinks produce no identity. -/
-@[noinline] private def readableIdentity (path : @& String) : BaseIO (Option ByteArray) :=
+@[noinline] def readableIdentity (path : @& String) : BaseIO (Option ByteArray) :=
   Lean.PaperLean.readableSourceIdentity path
 
-private def maxRows := 32768
-private def maxNames := 262144
-private def maxImports := 65536
-private def maxBody := 32 * 1024 * 1024
-private def maxSource := 4 * 1024 * 1024
+def maxRows := 32768
+def maxNames := 262144
+def maxImports := 65536
+def maxBody := 32 * 1024 * 1024
+def maxSource := 4 * 1024 * 1024
 
-private structure Entry where
+structure Entry where
   identity : ByteArray
   header : ModuleHeader
   hash : Hash
   deriving Inhabited
 
-private abbrev Table := Std.HashMap String Entry
+abbrev Table := Std.HashMap String Entry
 
-private def word (bytes : ByteArray) (start n : Nat) : UInt64 := Id.run do
+def word (bytes : ByteArray) (start n : Nat) : UInt64 := Id.run do
   let mut out : UInt64 := 0
   for j in [0:n] do out := out ||| ((bytes[start+j]!).toUInt64 <<< (8*j).toUInt64)
   return out
 
-private def put (bytes : ByteArray) (n : Nat) (x : UInt64) : ByteArray := Id.run do
+def put (bytes : ByteArray) (n : Nat) (x : UInt64) : ByteArray := Id.run do
   let mut bytes := bytes
   for j in [0:n] do bytes := bytes.push (x >>> (8*j).toUInt64).toUInt8
   return bytes
 
-private def putStr (bytes : ByteArray) (s : String) : ByteArray :=
+def putStr (bytes : ByteArray) (s : String) : ByteArray :=
   put bytes 4 s.utf8ByteSize.toUInt64 ++ s.toUTF8
 
-private abbrev ReadM := StateT Nat Option
+abbrev ReadM := StateT Nat Option
 
-private def take (b : ByteArray) (count : Nat) : ReadM ByteArray := do
+def take (b : ByteArray) (count : Nat) : ReadM ByteArray := do
   let i ← get
   guard <| i + count ≤ b.size
   set (i + count)
   return b.extract i (i + count)
 
-private def readWord (b : ByteArray) (n : Nat) : ReadM UInt64 := do
+def readWord (b : ByteArray) (n : Nat) : ReadM UInt64 := do
   let i ← get
   guard <| i + n ≤ b.size
   set (i+n)
   return word b i n
 
-private def readNat (b : ByteArray) : ReadM Nat := return (← readWord b 4).toNat
+def readNat (b : ByteArray) : ReadM Nat := return (← readWord b 4).toNat
 
-private def readStr (b : ByteArray) : ReadM String := do
+def readStr (b : ByteArray) : ReadM String := do
   let some s := String.fromUTF8? (← take b (← readNat b)) | failure
   return s
 
-private def recordPrefix (workspace : String) : ByteArray :=
+def recordPrefix (workspace : String) : ByteArray :=
   putStr s!"PAPERLEAN-source-inputs-1 {Cache.buildName} {Lean.githash}\n".toUTF8 workspace
 
-private def decodeBody (b : ByteArray) : ReadM Table := do
+def decodeBody (b : ByteArray) : ReadM Table := do
   let n ← readNat b
   guard <| n ≤ maxNames && n ≤ b.size / 8
   let mut names := #[Name.anonymous]
@@ -115,7 +115,7 @@ private def decodeBody (b : ByteArray) : ReadM Table := do
   guard <| (← get) == b.size
   return entries
 
-private def decode (workspace : String) (bytes : ByteArray) : Option Table := do
+def decode (workspace : String) (bytes : ByteArray) : Option Table := do
   let head := recordPrefix workspace
   guard <| head.size + 8 ≤ bytes.size && bytes.size ≤ head.size + 8 + maxBody &&
     bytes.extract 0 head.size == head
@@ -123,12 +123,12 @@ private def decode (workspace : String) (bytes : ByteArray) : Option Table := do
   guard <| body.hash == word bytes head.size 8
   return (← (decodeBody body).run 0).1
 
-private structure NameTable where
+structure NameTable where
   ids : Std.HashMap Name Nat := {}
   data : ByteArray := .empty
   deriving Inhabited
 
-private def intern : Name → NameTable → Nat → Option (Nat × NameTable)
+def intern : Name → NameTable → Nat → Option (Nat × NameTable)
   | .anonymous, t, _ => some (0,t)
   | .num .., _, _ => none
   | n@(.str parent component), t, depth => do
@@ -139,7 +139,7 @@ private def intern : Name → NameTable → Nat → Option (Nat × NameTable)
     guard <| id ≤ maxNames && component.utf8ByteSize ≤ maxBody
     return (id, {ids := t.ids.insert n id, data := putStr (put t.data 4 p.toUInt64) component})
 
-private def encode (workspace : String) (entries : Array (String × Entry)) : Option ByteArray := do
+def encode (workspace : String) (entries : Array (String × Entry)) : Option ByteArray := do
   let mut names := ({} : NameTable)
   let mut rows := ByteArray.empty
   for (path, e) in entries do
@@ -156,18 +156,18 @@ private def encode (workspace : String) (entries : Array (String × Entry)) : Op
   guard <| body.size ≤ maxBody
   return put (recordPrefix workspace) 8 body.hash ++ body
 
-private def eligibleIdentity (clock : ByteArray) (before : Int) (id : ByteArray) : Bool :=
+def eligibleIdentity (clock : ByteArray) (before : Int) (id : ByteArray) : Bool :=
   id.size == 56 && word id 0 8 == word clock 0 8 && (word id 16 8).toNat ≤ maxSource &&
     (word id 24 8).toInt64.toInt < before && (word id 40 8).toInt64.toInt < before
 
-private def Entry.bytes (e : Entry) : Nat := (word e.identity 16 8).toNat
-private def Entry.mtime (e : Entry) : MTime := ⟨(word e.identity 24 8).toInt64.toInt, (word e.identity 32 8).toUInt32⟩
+def Entry.bytes (e : Entry) : Nat := (word e.identity 16 8).toNat
+def Entry.mtime (e : Entry) : MTime := ⟨(word e.identity 24 8).toInt64.toInt, (word e.identity 32 8).toUInt32⟩
 
-private structure Changes where
+structure Changes where
   entries : Table := {}
   size : Nat := 8
 
-private structure Session where
+structure Session where
   workspace : String
   cacheDir : FilePath
   entryName : String
@@ -178,9 +178,9 @@ private structure Session where
   changes : IO.Ref Changes
   hits? : Option (IO.Ref Nat)
 
-private initialize sessions : BuildSessions Session ← BuildSessions.new
+initialize sessions : BuildSessions Session ← BuildSessions.new
 
-private def beginCore (dir : FilePath) (touchRead := true) : IO Session := do
+def beginCore (dir : FilePath) (touchRead := true) : IO Session := do
   let some cacheRoot ← Cache.root? | throw <| IO.userError "no user cache"
   let workspace := (← IO.FS.realPath dir).toString
   let cacheDir := Cache.buildDir cacheRoot
@@ -206,10 +206,10 @@ private def beginCore (dir : FilePath) (touchRead := true) : IO Session := do
   let hits? ← if (← IO.getEnv "PAPERLEAN_SOURCE_INPUT_STATS") == some "1" then some <$> IO.mkRef 0 else pure none
   return {workspace, cacheDir, entryName, file, clock, before, entries, changes := ← IO.mkRef {}, hits?}
 
-private def usablePath (path : FilePath) : Bool :=
+def usablePath (path : FilePath) : Bool :=
   path.isAbsolute && !path.toString.contains (Char.ofNat 0)
 
-private def Session.hit? (s : Session) (path : FilePath) (recent? : Option Entry := none) : BaseIO (Option Entry) := do
+def Session.hit? (s : Session) (path : FilePath) (recent? : Option Entry := none) : BaseIO (Option Entry) := do
   unless usablePath path do return none
   let some e := recent? <|> s.entries[path.toString]? | return none
   unless eligibleIdentity s.clock s.before e.identity do return none
@@ -219,11 +219,11 @@ private def Session.hit? (s : Session) (path : FilePath) (recent? : Option Entry
   if let some hits := s.hits? then hits.modify (·+1)
   return some e
 
-private structure Captured where
+structure Captured where
   identity : ByteArray
   contents : String
 
-private def Session.capture? (s : Session) (path : FilePath) : BaseIO (Option Captured) := do
+def Session.capture? (s : Session) (path : FilePath) : BaseIO (Option Captured) := do
   unless usablePath path do return none
   let some identity ← Lean.PaperLean.OLeanPack.ownedFileIdentity path.toString | return none
   unless eligibleIdentity s.clock s.before identity do return none
@@ -233,7 +233,7 @@ private def Session.capture? (s : Session) (path : FilePath) : BaseIO (Option Ca
 
 -- Reserve conservative space for complete records; the encoder interns shared
 -- name prefixes and can only produce a smaller representation.
-private def nameSize (name : Name) : Option Nat := go name 0 0
+def nameSize (name : Name) : Option Nat := go name 0 0
 where
   go : Name → Nat → Nat → Option Nat
     | .anonymous, _, size => some size
@@ -242,7 +242,7 @@ where
       if depth ≥ 256 || c.utf8ByteSize > 65535 || c.contains (Char.ofNat 0) then none
       else go p (depth+1) (size+8+c.utf8ByteSize)
 
-private def entrySize (path : String) (e : Entry) : Option Nat := do
+def entrySize (path : String) (e : Entry) : Option Nat := do
   guard <| e.header.imports.size ≤ maxImports && e.identity.size == 56
   let mut n := 73 + path.utf8ByteSize
   for imp in e.header.imports do
@@ -250,7 +250,7 @@ private def entrySize (path : String) (e : Entry) : Option Nat := do
     n := n + 5 + (← nameSize imp.module)
   return n
 
-private def Session.remember (s : Session) (path : FilePath) (capture : Captured) (hash : Hash)
+def Session.remember (s : Session) (path : FilePath) (capture : Captured) (hash : Hash)
     (header : ModuleHeader) (mtime : MTime) : BaseIO Unit := do
   let e := {identity := capture.identity, header, hash : Entry}
   unless e.bytes == capture.contents.utf8ByteSize && e.mtime == mtime &&
@@ -261,7 +261,7 @@ private def Session.remember (s : Session) (path : FilePath) (capture : Captured
     if c.entries.size ≥ maxRows || c.entries.contains path.toString || c.size+size > maxBody then c
     else {entries := c.entries.insert path.toString e, size := c.size+size}
 
-private def finish (s : Session) : BaseIO Unit := do
+def finish (s : Session) : BaseIO Unit := do
   let changes := (← s.changes.get).entries
   if let some hits := s.hits? then
     discard <| (IO.eprintln s!"PaperLean source inputs: hits={← hits.get} new={changes.size}").toBaseIO
@@ -284,7 +284,7 @@ private def finish (s : Session) : BaseIO Unit := do
     publishFile s.file (·.write bytes)
     Cache.touch s.cacheDir #[s.entryName]).toBaseIO
 
-private def current? (ctx : BuildContext) : BaseIO (Option Session) := do
+def current? (ctx : BuildContext) : BaseIO (Option Session) := do
   if let some s ← sessions.find? ctx then return some s
   SourceInputScope.attach ctx do
     let .ok s ← (beginCore ctx.workspace.dir).toBaseIO | return pure ()
@@ -300,7 +300,7 @@ public structure Result where
   trace : BuildTrace
   bytes : Nat
 
-private def readContents (cache? : Option Session) (path : FilePath) : IO (Option Captured × String) := do
+def readContents (cache? : Option Session) (path : FilePath) : IO (Option Captured × String) := do
   let capture? ← match cache? with
     | some cache => cache.capture? path
     | none => pure none
@@ -309,7 +309,7 @@ private def readContents (cache? : Option Session) (path : FilePath) : IO (Optio
     | none => IO.FS.readFile path
   return (capture?, contents)
 
-private def original (path : FilePath) : JobM Result := do
+def original (path : FilePath) : JobM Result := do
   let cache? ← current? (← getBuildContext)
   let (capture?, contents) ← readContents cache? path
   let trace : BuildTrace := {caption := path.toString, mtime := ← getMTime path, hash := .ofText contents}
@@ -340,7 +340,7 @@ public structure HeaderReader where
   read : FilePath → IO (Option ModuleHeader)
   save : BaseIO Unit
 
-private def prepareHeader (cache? : Option Session) (path : FilePath) : IO (Option ModuleHeader) := do
+def prepareHeader (cache? : Option Session) (path : FilePath) : IO (Option ModuleHeader) := do
   unless ← path.pathExists do return none
   if let some cache := cache? then
     let recent := (← cache.changes.get).entries[path.toString]?

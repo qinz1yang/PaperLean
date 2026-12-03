@@ -57,17 +57,17 @@ structure State where
   /-- The number of modules per pack, if fixed (`PAPERLEAN_BUILD_PACK_BATCH`, for tests). -/
   batch? : Option Nat := none
 
-private inductive Packing where
+inductive Packing where
   | waiting (early : Array (String × Array (Array String)))
   | disabled
   | active (data : State)
 
-private structure Activity where
+structure Activity where
   count : Nat := 0
   closing? : Option (IO.Promise Unit) := none
   deriving Inhabited
 
-private structure Session where
+structure Session where
   generation : Nat
   enabled : Bool
   workspace? : Option FilePath
@@ -77,12 +77,22 @@ private structure Session where
   activity : IO.Ref Activity
   lock : IO.Ref (Option IO.FS.Handle)
   packs : BuildEnv.PackList
+  /-- The prepared data's variables (`dataVars` and `dataMarker`, all of them) that this build gives every
+  `lean` it starts, explicitly (`buildDataVars`): those of the prepared data of the workspace that the build is
+  of, whatever workspace this process loaded last (loading one sets its own in the process, `useWorkspaceData`),
+  or the user's own if the user set any (`explicitDataVars`), taken when the build starts, before any compile;
+  replaced as one value when the build's mid-build preparation publishes new data (`publishDataFor`). The process
+  environment is never changed during the build, so no compile inherits a mix of old and new variables, and the
+  value ends with the build's session. Only a build's mid-build preparation publishes, which does not run where
+  the user set the variables (`MidBuild.startFor`). `none` for a Lake that does not run for a `paperlean` command
+  (plain `lake build`): its compiles inherit the environment, as Lake's do. -/
+  dataVars : IO.Ref (Option (Array (String × Option String)))
 
-private initialize runs : BuildSessions Session ← BuildSessions.new
-private initialize standalone : BuildMutex (Option Session) ← BuildMutex.new none
+initialize runs : BuildSessions Session ← BuildSessions.new
+initialize standalone : BuildMutex (Option Session) ← BuildMutex.new none
 
-private def newSession (packs : BuildEnv.PackList) (enabled : Bool) (ws? : Option FilePath) :
-    BaseIO Session := do
+def newSession (packs : BuildEnv.PackList) (enabled : Bool) (ws? : Option FilePath)
+    (dataVars : Option (Array (String × Option String)) := none) : BaseIO Session := do
   return {
     generation := ← freshGeneration
     enabled, workspace? := ws?
@@ -92,9 +102,10 @@ private def newSession (packs : BuildEnv.PackList) (enabled : Bool) (ws? : Optio
     activity := ← IO.mkRef {}
     lock := ← IO.mkRef none
     packs
+    dataVars := ← IO.mkRef dataVars
   }
 
-private def standaloneOrRun? : BaseIO (Option Session) := do
+def standaloneOrRun? : BaseIO (Option Session) := do
   let session ← standalone.atomically do
     if let some s ← get then return s
     let s ← newSession (← BuildEnv.standalonePacks) true none
@@ -102,61 +113,99 @@ private def standaloneOrRun? : BaseIO (Option Session) := do
     return s
   runs.singleOr? (some session)
 
-public def startFor (ctx : BuildContext) (wsDir : FilePath) (enabled : Bool) : BaseIO Unit := do
-  let enabled := enabled && (← accelerated)
-  runs.insert ctx (← newSession (← BuildEnv.enter enabled) enabled (some wsDir))
+/-- The prepared data's variables as this process has them now (`none` for an unset one). -/
+def currentDataVars : BaseIO (Array (String × Option String)) :=
+  (dataVars.push dataMarker).mapM fun n => return (n, ← IO.getEnv n)
 
-/-- Compiler environment for the build that owns `ctx` and its workspace. -/
+/-- The prepared data's variables of a build of the workspace in `wsDir` (`Session.dataVars`): the user's own as this
+process has them if the user set any of `dataVars` (`explicitDataVars`: then prepared data is not used), else those
+of the workspace's own prepared data (`workspaceDataVars`, all unset if it has none that fits this build), not
+those that this process has from loading another workspace. -/
+public def buildDataVars (wsDir : FilePath) : BaseIO (Array (String × Option String)) := do
+  if ← explicitDataVars then currentDataVars else workspaceDataVars wsDir
+
+public def startFor (ctx : BuildContext) (wsDir : FilePath) (enabled : Bool) : BaseIO Unit := do
+  let accel ← accelerated
+  let enabled := enabled && accel
+  -- (the snapshot before any compile of the build starts, also of a build that does not compile; see
+  -- `Session.dataVars`)
+  let data ← if accel then some <$> buildDataVars wsDir else pure none
+  runs.insert ctx (← newSession (← BuildEnv.enter enabled) enabled (some wsDir) data)
+
+/-- Compiler environment for the build that owns `ctx` and its workspace: the build's data variables, all of
+them, read once (`Session.dataVars`), then the build's own packs if its pack writer is on. -/
 public def leanEnvFor (ctx : BuildContext) : BaseIO (Array (String × Option String)) := do
   let s? ← runs.find? ctx
-  BuildEnv.makeEnv (s?.bind fun s => if s.enabled then some s.packs else none)
+  let data ← match s? with
+    | some s => s.dataVars.get
+    | none => pure none
+  let packs ← BuildEnv.makeEnv (s?.bind fun s => if s.enabled then some s.packs else none)
+  -- (one entry per variable: the build's own packs, if it writes any, replace the data's pack list)
+  return (data.getD #[]).filter (fun (n, _) => !packs.any (·.1 == n)) ++ packs
+
+/-- The data variables that the build owning `ctx` gives its `lean` processes now (`Session.dataVars`), `none` if it
+gives none explicitly or there is no such build. -/
+public def dataVarsFor (ctx : BuildContext) : BaseIO (Option (Array (String × Option String))) := do
+  let some s ← runs.find? ctx | return none
+  s.dataVars.get
+
+/-- Gives the later `lean` processes of the build that owns `ctx` the variables `vars` (all of `dataVars` and
+`dataMarker`) as one value; nothing else changes. For a build without the snapshot, nothing. -/
+public def publishDataVarsFor (ctx : BuildContext) (vars : Array (String × Option String)) : BaseIO Unit := do
+  if let some s ← runs.find? ctx then
+    s.dataVars.modify fun old => old.map fun _ => vars
+
+/-- `publishDataVarsFor` with the current prepared data of the workspace in `wsDir` (`workspaceDataVars`), as a
+build's mid-build preparation publishes it (`Lake.PaperLean.MidBuild`). -/
+public def publishDataFor (ctx : BuildContext) (wsDir : FilePath) : BaseIO Unit := do
+  publishDataVarsFor ctx (← workspaceDataVars wsDir)
 
 -- Retirement excludes new work and waits for operations and writers already admitted.
-private def enter (s : Session) : BaseIO Bool := do
+def enter (s : Session) : BaseIO Bool := do
   unless s.enabled do return false
   s.activity.modifyGet fun state =>
     if state.closing?.isSome then (false, state)
     else (true, {state with count := state.count + 1})
 
-private def leave (s : Session) : BaseIO Unit := do
+def leave (s : Session) : BaseIO Unit := do
   let ready ← s.activity.modifyGet fun state =>
     let remaining := state.count - 1
     (if remaining == 0 then state.closing? else none, {state with count := remaining})
   if let some promise := ready then promise.resolve ()
 
-private def inSession (s : Session) (f : IO Unit) : IO Unit := do
+def inSession (s : Session) (f : IO Unit) : IO Unit := do
   unless ← enter s do return
   try f finally leave s
 
-private def background (s : Session) (f : IO Unit) : BaseIO Unit := do
+def background (s : Session) (f : IO Unit) : BaseIO Unit := do
   unless ← enter s do return
   discard <| BaseIO.asTask (prio := .dedicated) do
     try discard f.toBaseIO finally leave s
 
 /-- A build packs once it has compiled this many modules: a smaller build would not profit. -/
-private def minModules : Nat := 32
+def minModules : Nat := 32
 
 /-- The address of the `i`-th pack of a build: 64 GiB apart, above those of prepared data. -/
-private def baseAddr (i : Nat) : USize :=
+def baseAddr (i : Nat) : USize :=
   0x300000000000 + (i * 0x1000000000).toUSize
 
 /-- The address of the pack of the toolchain's library. -/
-private def toolchainBaseAddr : USize := 0x2c0000000000
+def toolchainBaseAddr : USize := 0x2c0000000000
 
 /-- The minimum number of finished modules in a pack: packs grow with the number of modules packed,
 so that a build of many modules writes a few dozen packs. -/
-private def minBatch (s : State) : Nat :=
+def minBatch (s : State) : Nat :=
   s.batch?.getD (max 64 (s.packed / 4))
 
 /-- How long a finished module waits for its batch (ms): longer the more packs the build wrote, as
 every later `lean` of the build maps all of them. -/
-private def maxWait (s : State) : Nat := 20000 * (1 + s.started / 8)
+def maxWait (s : State) : Nat := 20000 * (1 + s.started / 8)
 
 /-- The number of packs that a build writes at most (a process serves modules from 255 packs). -/
-private def maxPacks : Nat := 128
+def maxPacks : Nat := 128
 
 /-- The files below `dir` as packs chain them: each module's `.olean` parts, and its IR files. -/
-private def chainsBelow (dir : FilePath) : IO (Array (Array String)) := do
+def chainsBelow (dir : FilePath) : IO (Array (Array String)) := do
   let mut chains := #[]
   for p in ← dir.walkDir do
     let f := p.toString
@@ -173,7 +222,7 @@ private def chainsBelow (dir : FilePath) : IO (Array (Array String)) := do
   return chains
 
 /-- The files of `mod` as packs chain them. -/
-private def chainsOf (mod : Module) : IO (Array (Array String)) := do
+def chainsOf (mod : Module) : IO (Array (Array String)) := do
   let some olean ← existing mod.oleanFile | return #[]
   let mut chain := #[olean]
   if let some server ← existing mod.oleanServerFile then
@@ -189,12 +238,12 @@ where
     return if ← f.pathExists then some f.toString else none
 
 /-- `dir` without trailing separators, as packs record their roots. -/
-private def rootString (dir : FilePath) : String :=
+def rootString (dir : FilePath) : String :=
   (dir.toString.dropEndWhile (· == '/')).toString
 
 /-- A stamp of the files of `chains`: their names, sizes and modification times; and their total
 size. -/
-private def stamp (chains : Array (Array String)) : IO (UInt64 × Nat) := do
+def stamp (chains : Array (Array String)) : IO (UInt64 × Nat) := do
   let mut h : UInt64 := 11
   let mut size := 0
   for chain in chains do
@@ -208,7 +257,7 @@ private def stamp (chains : Array (Array String)) : IO (UInt64 × Nat) := do
   return (h, size)
 
 /-- The number of packs of other toolchains (or of earlier states of a toolchain) kept. -/
-private def keptToolchainPacks : Nat := 2
+def keptToolchainPacks : Nat := 2
 
 /-- Removes a pack's directory entry and its identity file, leaving directories untouched. -/
 public def removePack (pack : FilePath) : IO Unit := do
@@ -217,10 +266,21 @@ public def removePack (pack : FilePath) : IO Unit := do
       | .noFileOrDirectory .. => pure ()
       | err => throw err
 
+
+/-- `h.tryLock (exclusive := true)` on a pack file, which is read-only: `false` where the filesystem cannot lock a
+read-only descriptor exclusively (NFS emulates `flock` with byte-range locks, and an exclusive one needs a writable
+descriptor: EBADF, on an NFS-mounted file system, 2026-12-01). The pack is then treated as in use: kept, never
+removed or replaced (a superseded toolchain pack costs space only). -/
+def tryLockPackExclusive (h : IO.FS.Handle) : IO Bool := do
+  try h.tryLock (exclusive := true)
+  catch
+    | .invalidArgument _ 9 _ => pure false
+    | e => throw e
+
 /-- Removes from `dir` the temporary files of writers that ended before renaming theirs (`.tmp.<pid>-<generation>`, `.tmp.<pid>`,
 also after an earlier `.tmp-<pid>`), and the packs other than `current` beyond the
 `keptToolchainPacks` newest if no build uses them. -/
-private def cleanToolchainPacks (dir current : FilePath) : IO Unit := do
+def cleanToolchainPacks (dir current : FilePath) : IO Unit := do
   let mut others := #[]
   for d in ← dir.readDir do
     let f := d.fileName
@@ -237,7 +297,7 @@ private def cleanToolchainPacks (dir current : FilePath) : IO Unit := do
       let some h ← Lean.PaperLean.OLeanPack.openRegularForLock pack.toString | do
         removePack pack
         continue
-      if ← h.tryLock (exclusive := true) then
+      if ← tryLockPackExclusive h then
         removePack pack
         h.unlock
     catch _ => pure ()
@@ -254,7 +314,7 @@ then this one does too, as every packed file is checked before it is served. It 
 the disk space for it (and a tenth more). With `keep`, the shared lock stays held until the build
 ends (`finish`), so that no other build removes the pack meanwhile.
 -/
-private def toolchainPackCore (cache leanLibDir : FilePath) (lock? : Option (IO.Ref (Option IO.FS.Handle))) : IO (Option String) := do
+def toolchainPackCore (cache leanLibDir : FilePath) (lock? : Option (IO.Ref (Option IO.FS.Handle))) : IO (Option String) := do
   let root := rootString leanLibDir
   let chains := (← chainsBelow leanLibDir).qsort fun a b => a[0]! < b[0]!
   if chains.isEmpty then return none
@@ -283,7 +343,7 @@ private def toolchainPackCore (cache leanLibDir : FilePath) (lock? : Option (IO.
     -- unless another build removed it before this one held the lock
     if ← pack.pathExists then
       if ← usable pack then return ← use h
-      unless ← h.tryLock (exclusive := true) do
+      unless ← tryLockPackExclusive h do
         -- (a failed conversion of the lock may have released it, and another build may have removed
         -- the pack meanwhile)
         h.lock (exclusive := false)
@@ -302,9 +362,9 @@ where
 
 -- The native writer uses the PID in its temporary filename. An explicit prepare
 -- can request the same toolchain pack as a build in this process.
-private initialize toolchainMutex : BuildMutex Unit ← BuildMutex.new ()
+initialize toolchainMutex : BuildMutex Unit ← BuildMutex.new ()
 
-private def writeToolchain (cache leanLibDir : FilePath) (lock? : Option (IO.Ref (Option IO.FS.Handle))) :
+def writeToolchain (cache leanLibDir : FilePath) (lock? : Option (IO.Ref (Option IO.FS.Handle))) :
     IO (Option String) := toolchainMutex.atomically do
   toolchainPackCore cache leanLibDir lock?
 
@@ -315,7 +375,7 @@ public def toolchainPack (cache leanLibDir : FilePath) (keep : Bool) : IO (Optio
   try writeToolchain cache leanLibDir (some s.lock) finally leave s
 
 /-- Writes the pack `i` of `batch` in the background, then records it. -/
-private def writePack (session : Session) (dir : FilePath) (i : Nat) (batch : Array (String × Array (Array String))) :
+def writePack (session : Session) (dir : FilePath) (i : Nat) (batch : Array (String × Array (Array String))) :
     BaseIO Unit := do
   background session do
     let out := dir / s!"pack-{i}.paperlean"
@@ -330,7 +390,7 @@ private def writePack (session : Session) (dir : FilePath) (i : Nat) (batch : Ar
       | st => st
 
 /-- Starts writing a pack of the pending modules if they are enough or have waited long enough. -/
-private def maybeWrite (session : Session) : BaseIO Unit := do
+def maybeWrite (session : Session) : BaseIO Unit := do
   let now ← IO.monoMsNow
   let job? ← session.state.modifyGet fun
     | .active s =>
@@ -358,10 +418,14 @@ public def removeEnded (wsDir : FilePath) : BaseIO Unit := do
 
 /-- Decides whether this build packs, and if so, starts using the toolchain's pack (in the
 background) and packs the modules compiled so far. -/
-private def start (session : Session) (wsDir leanLibDir : FilePath) : IO Unit := session.initializing.atomically do
+def start (session : Session) (wsDir leanLibDir : FilePath) : IO Unit := session.initializing.atomically do
   unless (← session.state.get) matches .waiting _ do return
-  let disabled := !(← accelerated) || (← IO.getEnv "PAPERLEAN_BUILD_PACKS") == some "0" ||
-    (← IO.getEnv dataMarker).isSome || (← explicitDataVars)
+  -- (off where the build uses prepared data, its own (`Session.dataVars`), or the user's own variables)
+  let prepared := match ← session.dataVars.get with
+    | some data => data.any fun (n, v) => n == dataMarker && v.isSome
+    | none => false
+  let disabled := !(← accelerated) || (← IO.getEnv "PAPERLEAN_BUILD_PACKS") == some "0" || prepared ||
+    (← explicitDataVars)
   let state? ← if disabled then pure none else do
     removeEnded wsDir
     let name := s!"{← IO.Process.getPID}-{session.generation}"
@@ -384,7 +448,7 @@ private def start (session : Session) (wsDir leanLibDir : FilePath) : IO Unit :=
 
 /-- Called before the build compiles the module `mod` of the workspace in `wsDir`, whose toolchain's
 library is `leanLibDir`: starts packing once the build has compiled enough modules. -/
-private def compileStartingIn (session : Session) (mod : Module) (wsDir leanLibDir : FilePath) : IO Unit := do
+def compileStartingIn (session : Session) (mod : Module) (wsDir leanLibDir : FilePath) : IO Unit := do
   if session.workspace?.any (· != wsDir) then return
   let n ← session.compiled.modifyGet fun s => let s := s.insert mod.name; (s.size, s)
   match ← session.state.get with
@@ -396,7 +460,7 @@ private def compileStartingIn (session : Session) (mod : Module) (wsDir leanLibD
 
 /-- Called when the build is done with `mod` (its files are final): packs it with the next batch if
 the build compiled it. -/
-private def moduleDoneIn (session : Session) (mod : Module) : IO Unit := do
+def moduleDoneIn (session : Session) (mod : Module) : IO Unit := do
   unless session.enabled do return
   unless (← session.compiled.get).contains mod.name do return
   inSession session do
@@ -427,7 +491,7 @@ public def moduleDone (mod : Module) : IO Unit := do
   if let some s ← standaloneOrRun? then moduleDoneIn s mod
 
 /-- Retire this run's writers before releasing the lock and deleting its pack directory. -/
-private def finishSession (s : Session) : BaseIO Unit := do
+def finishSession (s : Session) : BaseIO Unit := do
   let promise ← IO.Promise.new
   let (wait, closing) ← s.activity.modifyGet fun state =>
     let closing := state.closing?.getD promise

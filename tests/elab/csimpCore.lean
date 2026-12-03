@@ -9,7 +9,8 @@ version. The following list shows where this is not yet the case.
 -/
 
 /--
-info: (Acc.rec, Acc.recC)
+info: (instHashableInt, Hashable.intWordImpl)
+(Acc.rec, Acc.recC)
 (Array.instDecidableEmpEq, Array.instDecidableEmpEqImpl)
 (Array.instDecidableEq, Array.instDecidableEqImpl)
 (Array.instDecidableEqEmp, Array.instDecidableEqEmpImpl)

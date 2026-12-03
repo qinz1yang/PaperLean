@@ -8,7 +8,7 @@
 #   specialized into their callers (`withTraceNode`, `Meta.realizeValue`), of an instance PaperLean
 #   adds (`toJson` of import artifact maps), and of functions of which the toolchain has
 #   specializations (`Array.contains` on strings: official Lean's, and one of a PaperLean module, which
-#   no caller gets) must declare only external `l_` symbols that official Lean 4.35.0-rc3 exports
+#   no caller gets) must declare only external `l_` symbols that official Lean v4.36.0 exports
 #   (which of several official specializations is selected is not part of the ABI);
 # - `inline_abi.lean` finds no body of Lean's that an importer may inline under any
 #   `compiler.small`, or specializes, and that reaches PaperLean's code, and prints the calling
@@ -989,9 +989,9 @@ externals() {
 # exists in official Lean's libraries; which of several valid specializations the compiler reuses is
 # an implementation choice (the exact choice is checked by `inline_abi.lean` below for the functions
 # whose bodies PaperLean changes).
-OFFICIAL=${OFFICIAL_LEAN_TOOLCHAIN:-$HOME/.elan/toolchains/leanprover--lean4---v4.35.0-rc3}
+OFFICIAL=${OFFICIAL_LEAN_TOOLCHAIN:-$HOME/.elan/toolchains/leanprover--lean4---v4.36.0}
 [ -x "$OFFICIAL/bin/lean" ] ||
-  fail "official Lean 4.35.0-rc3 is not at $OFFICIAL (set OFFICIAL_LEAN_TOOLCHAIN to where it is)"
+  fail "official Lean v4.36.0 is not at $OFFICIAL (set OFFICIAL_LEAN_TOOLCHAIN to where it is)"
 syms() {
   for l in "$1"/lib/lean/lib*.so "$1"/lib/lean/lib*.dylib; do
     [ -f "$l" ] || continue

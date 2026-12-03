@@ -25,20 +25,38 @@ static int thread_count() {
     return count;
 #else
     // Lean's own threads only: on Linux, libuv's default loop (created by the runtime's initialization,
-    // as in official Lean) may use io_uring with a kernel submission-queue polling thread, which is listed
-    // here as `iou-sqp-<pid>`; it is the kernel's, not a libuv worker of the runtime.
+    // as in official Lean) may use io_uring with a kernel submission-queue polling thread (`iou-sqp-<pid>`)
+    // and io workers (`iou-wrk-<pid>`); they are the kernel's, not libuv workers of the runtime. They are
+    // told by the kernel's PF_IO_WORKER flag (0x10, `/proc/<pid>/task/<tid>/stat` field 9), which they
+    // have from their creation: their names come only when they first run, until then they have the
+    // process's own name (a race that made this test fail about once in 70 runs under load).
     DIR * dir = opendir("/proc/self/task");
     if (!dir) return -1;
     int count = 0;
     while (auto * e = readdir(dir)) {
         if (e->d_name[0] == '.') continue;
-        char path[64], comm[32] = {0};
-        std::snprintf(path, sizeof(path), "/proc/self/task/%s/comm", e->d_name);
-        if (FILE * f = std::fopen(path, "r")) {
-            if (!std::fgets(comm, sizeof(comm), f)) comm[0] = 0;
-            std::fclose(f);
+        char path[64], stat[1024] = {0};
+        std::snprintf(path, sizeof(path), "/proc/self/task/%s/stat", e->d_name);
+        FILE * f = std::fopen(path, "r");
+        if (!f) continue; // a thread that has just exited
+        size_t n = std::fread(stat, 1, sizeof(stat) - 1, f);
+        std::fclose(f);
+        stat[n] = 0;
+        // the fields after the name, which ends with the last ')': state ppid pgrp session tty_nr tpgid flags
+        // (by hand: with glibc 2.38's headers `sscanf` and `strtoul` become `__isoc23_*`, which the older
+        // glibc that `leanc` links against lacks)
+        char const * p = std::strrchr(stat, ')');
+        if (!p) return -1;
+        ++p;
+        for (int field = 0; field < 6; field++) {
+            while (*p == ' ') p++;
+            while (*p && *p != ' ') p++;
         }
-        if (std::strncmp(comm, "iou-sqp-", 8) == 0) continue;
+        while (*p == ' ') p++;
+        if (*p < '0' || *p > '9') return -1;
+        unsigned long flags = 0;
+        for (; *p >= '0' && *p <= '9'; p++) flags = flags * 10 + static_cast<unsigned long>(*p - '0');
+        if (flags & 0x10) continue;
         ++count;
     }
     closedir(dir);
@@ -62,7 +80,8 @@ int main() {
         if (lean_uv_event_loop_alive()) ++alive;
     });
     for (auto & t : threads) t.join();
-    if (alive.load() != n) return 2;
+    // `Loop.alive` (Lean v4.36.0) reports pending work only, which an idle loop does not have
+    if (alive.load() != 0) return 2;
     for (int i = 0; i < 100 && thread_count() != initial + 1; ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     if (thread_count() != initial + 1) {

@@ -12,6 +12,12 @@ import subprocess
 import sys
 import tempfile
 
+# Reuse is suspended in PaperLean on Lean v4.36.0 (`Lean.PaperLean.Speculation.reuse` is `false` whatever is asked, see
+# its docstring). While REUSE_SUSPENDED, the "reuse" cells of the matrix must reuse nothing, and still give the very
+# diagnostics of the "exact" cells in every combination (that comparison is what tests the matrix); set it to False
+# when reuse is back on, which restores the check that the matrix exercises reuse.
+REUSE_SUSPENDED = True
+
 lean = Path(sys.argv[1]).resolve(strict=True)
 source = Path(sys.argv[2]).resolve(strict=True) if len(sys.argv) > 2 else Path(__file__).with_name("v023_reuse_matrix.lean")
 baseline = None
@@ -45,8 +51,10 @@ with tempfile.TemporaryDirectory(prefix="lean-reuse-matrix-") as tmp:
                     raise AssertionError((args, "missing/unexpected reuse statistics", records))
                 hits, searched, rejected = map(int, records[0][1:4])
                 section_hits = int(records[0][5])
-                if mode == "reuse" and hits == 0:
+                if mode == "reuse" and not REUSE_SUSPENDED and hits == 0:
                     raise AssertionError((args, "zero typeclass reuse hits; matrix did not exercise reuse", records))
+                if mode == "reuse" and REUSE_SUSPENDED and (hits != 0 or section_hits != 0):
+                    raise AssertionError((args, "reuse is suspended but the reuse cell reused", records))
                 if mode == "exact" and (hits != 0 or section_hits != 0):
                     raise AssertionError((args, "exact mode unexpectedly reused", records))
                 print(f"PASS inServer={in_server} -j{threads} {mode} "

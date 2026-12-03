@@ -35,12 +35,14 @@ exec "$REAL_LEAN" "$@"
 SH
 cat > "$fake/bin/leanir" <<'SH'
 #!/bin/sh
+# Lake v4.36.0 runs the postponed code generation as a job of its own (`irArts`), after elaboration, with the module's
+# conventional `ir/Use.irsetup.json`, not with the launch file of the `lean` run (as rc3 did). Record what each
+# launch for Use is handed: its setup path and a copy of the file as it was then.
 case "$2" in
   *Use.ir)
-    if [ -n "${GATE_BEFORE_SETUP:-}" ]; then
-      [ "$1" = "$(cat "$GATE_BEFORE_SETUP.path")" ] || exit 97
-      cmp -s "$1" "$GATE_BEFORE_SETUP.initial" || exit 98
-      : > "$GATE_BEFORE_SETUP.leanir"
+    if [ -n "${GATE_LEANIR_DIR:-}" ]; then
+      printf '%s\n' "$1" > "$GATE_LEANIR_DIR/$$.path"
+      cp "$1" "$GATE_LEANIR_DIR/$$.setup" || exit 97
     fi ;;
 esac
 exec "$REAL_LEANIR" "$@"
@@ -62,7 +64,7 @@ script buildUse (args) do
     Lake.Module.exportInfoFacetConfig.run mod
   let ws := if args == ["fallback"] then ws.addModuleFacetConfig alias.config else ws
   let some m := ws.findModule? `Use | error "missing Use"
-  discard <| ws.runBuild m.leanArts.fetch
+  discard <| ws.runBuild m.irArts.fetch
   return 0
 LEAN
 printf 'module\n@[expose] public def leaf := 7\n' > Leaf.lean
@@ -75,6 +77,8 @@ gate="$TMP_DIR/gate"
 for mode in plain indexed fallback; do
   if [ "$mode" = plain ]; then acc=0; else acc=1; fi
   gate="$TMP_DIR/gate-$mode"
+  export GATE_LEANIR_DIR="$TMP_DIR/leanir-$mode"
+  mkdir -p "$GATE_LEANIR_DIR"
   if [ -d .lake/build ]; then
     # Clear only Use, preserving the prebuilt dependency and keeping both compilers' source identical.
     find .lake/build -name 'Use.*' -type f -delete
@@ -91,8 +95,27 @@ for mode in plain indexed fallback; do
   run env PAPERLEAN_ACCELERATE="$acc" lake run buildUse indexed
   : > "$gate.go"
   wait "$first" || { cat "$TMP_DIR/first-$mode.log"; fail "first run read a retired second setup"; }
-  [ -e "$gate.leanir" ] || fail "postponed leanir subprocess did not read the launch setup"
+  # The first run's `lean` read the launch setup it was handed (above). The postponed code generation is a separate
+  # job: it finds `Use.ir` already complete if the second run was faster, so it ran at least once overall. Each launch
+  # got the module's own conventional setup file, a complete one (never a reference into the index), and the same one
+  # in every mode: what plain Lake gives is what the accelerated builds give.
+  ran=0
+  for p in "$GATE_LEANIR_DIR"/*.path; do
+    [ -e "$p" ] || break
+    ran=$((ran + 1))
+    case "$(cat "$p")" in
+      */.lake/build/ir/Use.irsetup.json) ;;
+      *) fail "$mode: postponed leanir was not given the module's setup file: $(cat "$p")" ;;
+    esac
+    seen="${p%.path}.setup"
+    ! grep -q '\.lake/paperlean-setup/' "$seen" || fail "$mode: postponed leanir was given an index reference"
+    grep -q '"importArts"' "$seen" || fail "$mode: postponed leanir was given an incomplete setup"
+    if [ "$mode" = plain ]; then cp "$seen" "$TMP_DIR/leanir-plain.setup"
+    else cmp -s "$seen" "$TMP_DIR/leanir-plain.setup" || fail "$mode: postponed leanir's setup differs from plain Lake's"; fi
+  done
+  [ "$ran" -ge 1 ] || fail "$mode: postponed leanir did not run for Use"
 done
+unset GATE_LEANIR_DIR
 [ -z "$(find .lake/paperlean-setup -name 'launch-*.paperlean' -print 2>/dev/null)" ] ||
   fail "a compiler launch file remained after its children finished"
 [ -z "$(find .lake/paperlean-setup -mindepth 1 -maxdepth 1 -type d -print 2>/dev/null)" ] ||

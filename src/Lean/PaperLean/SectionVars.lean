@@ -274,7 +274,8 @@ private structure Renames where
   /-- The names of metavariables (`MetavarContext.userNames`) that are some. -/
   userNames : Array Name := #[]
   /-- The keys of entries of Lean's caches of `inferType` (`0`), `funInfo` (`1`), `whnf` (`3`) and
-  `synthInstance` (`2`) that have some. -/
+  `synthInstance` (`2`: no longer collected, a recording that left typeclass cache entries is not
+  reused) that have some. -/
   cacheKeys : Array (UInt8 × NonScalar) := #[]
 
 private def Renames.isEmpty (r : Renames) : Bool :=
@@ -436,15 +437,11 @@ private unsafe def renames? (isCtx : Name → Bool) (lctx : LocalContext) (ms : 
       let s ← scan k.expr
       if s == 2 then return .error blocked
       if s == 1 then r := { r with cacheKeys := r.cacheKeys.push (1, unsafeCast k) }
-    for (k, v) in ms.cache.synthInstance do
-      let mut s ← scan k.type
-      for li in k.localInsts do s := max s (← scan li.fvar)
-      if let some v := v then
-        s := max s (← scan v.expr)
-        for m in v.mvars do s := max s (← scan m)
-        if v.paramNames.any isCtx then s := 2
-      if s == 2 then return .error blocked
-      if s == 1 then r := { r with cacheKeys := r.cacheKeys.push (2, unsafeCast k) }
+    -- (Lean v4.36.0's typeclass cache keeps one entry per set of recorded dependencies, which this
+    -- reuse does not handle: an elaboration that left entries there is not reused. Reuse is off in
+    -- PaperLean on v4.36.0 anyway, `Speculation.reuse`.)
+    unless ms.cache.synthInstance.isEmpty do
+      return .error "entries of the typeclass cache, whose recorded dependencies a reuse does not handle"
     for (_, v) in coreCache.instLevelType do
       if (← scan v.2) != 0 then return .error blocked
     for (_, v) in coreCache.instLevelValue do
@@ -506,19 +503,7 @@ private unsafe def renamed (fault : String) (e : Entry) (quotCtx : Name) :
         let some v := cache.funInfo.find? k | continue
         let expr ← renameExpr f k.expr
         cache := { cache with funInfo := (cache.funInfo.erase k).insert { k with expr } v }
-      else
-        let k : SynthInstanceCacheKey := unsafeCast k
-        let some v := cache.synthInstance.find? k | continue
-        let type ← renameExpr f k.type
-        let localInsts ← k.localInsts.mapM fun li => do
-          let fvar ← renameExpr f li.fvar
-          return { li with fvar }
-        let v ← v.mapM fun v => do
-          let expr ← renameExpr f v.expr
-          let mvars ← v.mvars.mapM (renameExpr f)
-          return { v with expr, mvars }
-        cache := { cache with
-          synthInstance := (cache.synthInstance.erase k).insert { k with type, localInsts } v }
+      -- (no keys of the typeclass cache: a recording that left entries there is not reused)
     return (lctx, { e.metaState with mctx, cache })
   return go.run' {}
 
@@ -665,25 +650,8 @@ private unsafe def rmCache (c : Meta.Cache) : RemapM Meta.Cache := do
       return (acc.erase k).insert { k with expr := ← rmExpr k.expr } v
     else
       return acc
-  let synthInstance ← rmCacheMap c.synthInstance fun k v => do
-    let keyHasId := hasId k.type || k.localInsts.any (hasId ·.fvar)
-    let valueHasId := v.any fun r => hasId r.expr || r.mvars.any hasId
-    unless keyHasId || valueHasId do return none
-    let k' ← if keyHasId then
-        pure { k with type := ← rmExpr k.type, localInsts := ← rmLocalInsts k.localInsts }
-      else pure k
-    let v' ← if valueHasId then
-        v.mapM fun r => return { r with expr := ← rmExpr r.expr, mvars := ← r.mvars.mapM rmExpr }
-      else pure v
-    let sameKey := k'.type.equal k.type && k'.localInsts.size == k.localInsts.size &&
-      (k'.localInsts.zip k.localInsts).all fun (a, b) => a.fvar.equal b.fvar
-    let sameValue := match v', v with
-      | some a, some b => a.expr.equal b.expr && a.mvars.size == b.mvars.size &&
-        (a.mvars.zip b.mvars).all fun (x, y) => x.equal y
-      | none, none => true
-      | _, _ => false
-    if sameKey && sameValue then return none
-    return some (k', v')
+  -- (the typeclass cache is empty here: a recording that left entries there is not reused)
+  let synthInstance := c.synthInstance
   return { c with inferType, whnf, funInfo, synthInstance }
 
 private unsafe def rmDefEqContext (c : DefEqContext) : RemapM DefEqContext :=
@@ -908,12 +876,6 @@ private unsafe def difference? (ren : Name → Name) (ours lean : Ended) : Optio
     | .sort u => !liveLevel u
     | .const _ us => us.any (!liveLevel ·)
     | _ => false).isNone
-  let sameAbst (a b : Option AbstractMVarsResult) : Bool := match a, b with
-    | some a, some b =>
-      ex a.expr b.expr && a.paramNames == b.paramNames && a.numMVars == b.numMVars &&
-        a.mvars.size == b.mvars.size && (a.mvars.zip b.mvars).all fun (x, y) => ex x y
-    | none, none => true
-    | _, _ => false
   let sameFunInfo (w v : FunInfo) : Bool :=
     w.resultDeps == v.resultDeps && w.paramInfo.size == v.paramInfo.size &&
       (w.paramInfo.zip v.paramInfo).all fun (x, y) => x.binderInfo == y.binderInfo &&
@@ -931,11 +893,9 @@ private unsafe def difference? (ren : Name → Name) (ours lean : Ended) : Optio
     | some w => unless ex v w do return some "an entry of the cache of `whnf`"
     | none => if live k.expr then
         return some "an entry of the cache of `whnf` that Lean's elaboration does not make"
-  for (k, v) in c.synthInstance do
-    match d.synthInstance.find? k with
-    | some w => unless sameAbst v w do return some "an entry of the cache of `synthInstance`"
-    | none => if live k.type && k.localInsts.all (live ·.fvar) then
-        return some "an entry of the cache of `synthInstance` that Lean's elaboration does not make"
+  -- (a reuse makes no entries in the typeclass cache: a recording that left some is not reused)
+  unless c.synthInstance.isEmpty do
+    return some "an entry of the cache of `synthInstance` that a reuse does not make"
   for (k, v) in c.funInfo do
     -- (the cache takes keys with other binder names as the same; Lean's other caches do not)
     match d.funInfo.findEntry? k with

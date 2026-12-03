@@ -3,6 +3,6 @@
 
 extern "C" int v023_uv_configuration_result(int option);
 /* Replace only these two host option calls, after including libuv's declarations.
-   The error construction, mutex, result ownership and legacy adapter are production code. */
+   The error construction, the loop's lock and the result's ownership are production code. */
 #define uv_loop_configure(loop, option, ...) v023_uv_configuration_result(static_cast<int>(option))
 #include "runtime/uv/event_loop.cpp"

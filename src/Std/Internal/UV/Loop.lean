@@ -31,18 +31,13 @@ structure Options where
   blockSigProfSignal : Bool := False
 
 /--
-Applies the requested loop options on a best-effort basis. Use `configureChecked` to
-receive an error when the platform cannot apply an option.
+Configures the event loop with the specified options.
 -/
 @[extern "lean_uv_event_loop_configure"]
-opaque configure (options : Options) : BaseIO Unit
-
-/-- Applies the requested event loop options and reports configuration errors. -/
-@[extern "lean_uv_event_loop_configure_checked"]
-opaque configureChecked (options : @& Options) : IO Unit
+opaque configure (options : @& Options) : IO Unit
 
 /--
-Checks if the event loop is still active and processing events.
+Checks if the event loop has pending work, i.e. an active handle or an in-flight request.
 -/
 @[extern "lean_uv_event_loop_alive"]
 opaque alive : BaseIO Bool

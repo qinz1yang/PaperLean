@@ -9,9 +9,16 @@
 # elaborated as Lean does, and the statistics say why. The hash of the code does not depend on what else
 # is imported. It needs official Lean, at `$OFFICIAL_LEAN_TOOLCHAIN` or elan's, and fails without it.
 
-OFFICIAL=${OFFICIAL_LEAN_TOOLCHAIN:-$HOME/.elan/toolchains/leanprover--lean4---v4.35.0-rc3}
+# Reuse is suspended in PaperLean on Lean v4.36.0 (`Lean.PaperLean.Speculation.reuse` is `false` whatever is asked, see its
+# docstring): no variables are reused, whatever the code, and the statistics have no reasons. While REUSE_SUSPENDED=1 the
+# checks that variables were reused, or that the statistics say why they were not, are replaced by "nothing reused" (the
+# byte-identical outputs and the oracle's comparison stay); with REUSE_SUSPENDED=0 (reuse back on) the original checks run.
+# The last check, that the hash of the code of `Type*` is on the list, is independent of reuse and stays (the list holds
+# the hash of the code that Lean v4.36.0's code generator gives for it).
+REUSE_SUSPENDED=1
+OFFICIAL=${OFFICIAL_LEAN_TOOLCHAIN:-$HOME/.elan/toolchains/leanprover--lean4---v4.36.0}
 [ -x "$OFFICIAL/bin/lean" ] ||
-  fail "official Lean 4.35.0-rc3 is not at $OFFICIAL (set OFFICIAL_LEAN_TOOLCHAIN to where it is)"
+  fail "official Lean v4.36.0 is not at $OFFICIAL (set OFFICIAL_LEAN_TOOLCHAIN to where it is)"
 cd "$TMP_DIR"
 mkdir -p vetted/Mathlib/Tactic official/Mathlib/Tactic changed/Mathlib/Tactic
 # (Mathlib's file but for its import)
@@ -72,7 +79,11 @@ reuse() {
 }
 for d in vetted official; do
   reuse $d
-  awk -F '\t' '$6 == 2' $d.stats | grep -q . || fail "the variables of Type*, compiled in $d, were not reused: $(cat $d.stats)"
+  if [ "$REUSE_SUSPENDED" = 1 ]; then
+    awk -F '\t' '$6 == 0' $d.stats | grep -q . || fail "the variables of Type*, compiled in $d, were reused though reuse is suspended: $(cat $d.stats)"
+  else
+    awk -F '\t' '$6 == 2' $d.stats | grep -q . || fail "the variables of Type*, compiled in $d, were not reused: $(cat $d.stats)"
+  fi
   LEAN_PATH=$d PAPERLEAN_REUSE=1 PAPERLEAN_REUSE_ORACLE=1 lean Main.lean > $d.oracle.out 2>&1 ||
     fail "Main.lean with $d: $(cat $d.oracle.out)"
   $DIFF -- $d.exact.out $d.oracle.out || fail "Main.lean with $d: the output with the oracle differs"
@@ -82,7 +93,7 @@ grep -q "A.t3 : ∀ (α : Type u_[0-9]" vetted.exact.out || fail "Main.lean does
 # another version under the same name
 reuse changed
 awk -F '\t' '$6 == 0' changed.stats | grep -q . || fail "a changed Type* was reused: $(cat changed.stats)"
-grep -q "whose code is not the code vetted=" changed.stats || fail "the statistics do not say why: $(cat changed.stats)"
+[ "$REUSE_SUSPENDED" = 1 ] || grep -q "whose code is not the code vetted=" changed.stats || fail "the statistics do not say why: $(cat changed.stats)"
 
 # the same name in the file itself
 mkdir -p local/Mathlib/Tactic
@@ -95,7 +106,7 @@ EOF
 (cd local && PAPERLEAN_REUSE=1 PAPERLEAN_REUSE_STATS=../local.stats lean --root=. Mathlib/Tactic/TypeStar.lean) \
   > local.out 2>&1 || fail "the file with Type*: $(cat local.out)"
 awk -F '\t' '$6 == 0' local.stats | grep -q . || fail "an elaborator of the file was reused: $(cat local.stats)"
-grep -q "whose code is not the code vetted=" local.stats || fail "the statistics do not say why: $(cat local.stats)"
+[ "$REUSE_SUSPENDED" = 1 ] || grep -q "whose code is not the code vetted=" local.stats || fail "the statistics do not say why: $(cat local.stats)"
 
 # the hash of the code does not depend on what else is imported
 cat > Hash.lean <<'EOF'

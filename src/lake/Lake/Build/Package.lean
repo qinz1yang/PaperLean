@@ -86,25 +86,25 @@ public def Package.optBuildCacheFacetConfig : PackageFacetConfig optBuildCacheFa
 
 /- Best-effort cleanup: a failed removal of optional cache state must not abort
 the build. -/
-private def bestEffort (act : IO Unit) : IO Unit :=
+def bestEffort (act : IO Unit) : IO Unit :=
   try act catch _ => pure ()
 
 /- Marker written before a build archive is unpacked and removed only after the
 unpack completes.  It is outside the build directory so `lake pack` cannot
 capture it. -/
-private def Package.cacheUnpackPendingFile (self : Package) : FilePath :=
+def Package.cacheUnpackPendingFile (self : Package) : FilePath :=
   FilePath.join self.lakeDir (FilePath.mk "build-cache-unpack.pending")
 
 /- Staging directory used while unpacking, next to (not inside) the build
 directory so a partial extraction is never mistaken for a build. -/
-private def Package.cacheUnpackStagingDir (self : Package) : FilePath :=
+def Package.cacheUnpackStagingDir (self : Package) : FilePath :=
   self.buildDir.withFileName <|
     (self.buildDir.fileName.getD "build") ++ ".unpack"
 
 /- Moves `dir` aside to the first unused `<dir>.partial-<n>` next to it; `false` if that fails. A
 directory whose contents cannot be removed (e.g. a subdirectory without write permission) can still be
 renamed within its parent. -/
-private def quarantineDir (dir : FilePath) : IO Bool := do
+def quarantineDir (dir : FilePath) : IO Bool := do
   let base := dir.fileName.getD "build"
   for n in [1:101] do
     let dest := dir.withFileName s!"{base}.partial-{n}"
@@ -121,7 +121,7 @@ from source: its build and staging directories are removed or, if that fails, mo
 neither directory is left is the pending marker deleted. Otherwise the marker stays, so that no later
 build takes the partial tree for a complete one, and the error says what to remove; the build must not
 go on to read it. `none` if all went well. -/
-private def Package.discardPartialUnpack (self : Package) : IO (Option String) := do
+def Package.discardPartialUnpack (self : Package) : IO (Option String) := do
   let mut left : Array String := #[]
   for dir in #[self.buildDir, self.cacheUnpackStagingDir] do
     try

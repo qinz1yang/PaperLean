@@ -46,22 +46,22 @@ structure Entry where
   imports : Array (Import × Bool)
   deriving Inhabited, BEq
 
-private structure Base where
+structure Base where
   file : FilePath
   hash : UInt64
   rows : Array Entry
   byName : Std.HashMap Name Nat
 
-private inductive BaseStatus where
+inductive BaseStatus where
   | unplanned
   | unavailable
   | ready (base : Base)
 
-private structure Writer where
+structure Writer where
   base : IO.Ref BaseStatus
   refs : IO.Ref (Std.HashMap Name RecordRef)
 
-private initialize headerParser : IO.Ref (Option (String → Option (ModuleHeader × Nat))) ← IO.mkRef none
+initialize headerParser : IO.Ref (Option (String → Option (ModuleHeader × Nat))) ← IO.mkRef none
 
 public def registerHeaderParser (parse : String → Option (ModuleHeader × Nat)) : BaseIO Unit :=
   headerParser.set (some parse)
@@ -90,17 +90,17 @@ structure State where
   moved : NameSet := {}
   deriving Inhabited
 
-private initialize standalone : IO.Ref State ← IO.mkRef {}
-private initialize sessions : BuildSessions (IO.Ref State) ← BuildSessions.new
+initialize standalone : IO.Ref State ← IO.mkRef {}
+initialize sessions : BuildSessions (IO.Ref State) ← BuildSessions.new
 
 
 -- Legacy manual writers own the standalone session. Without one, legacy readers
 -- can inspect a sole workspace run but cannot contribute facts to that run.
-private def unscoped? : BaseIO (Option (IO.Ref State)) := do
+def unscoped? : BaseIO (Option (IO.Ref State)) := do
   unless (← standalone.get).runs.isEmpty do return some standalone
   sessions.singleOr? (some standalone)
 
-private def scoped? (ctx : BuildContext) : BaseIO (Option (IO.Ref State)) := do
+def scoped? (ctx : BuildContext) : BaseIO (Option (IO.Ref State)) := do
   if let some ref ← sessions.find? ctx then return some ref
   if let some ref ← sessions.findRun? ctx then ref.modify fun s => { s with enabled := false }
   return none
@@ -109,7 +109,7 @@ private def scoped? (ctx : BuildContext) : BaseIO (Option (IO.Ref State)) := do
 def indexesDir (wsDir : FilePath) : FilePath :=
   wsDir / ".lake" / "paperlean-setup"
 
-private def enter (ref : IO.Ref State) (wsDir : FilePath) (eligible : Bool)
+def enter (ref : IO.Ref State) (wsDir : FilePath) (eligible : Bool)
     (owner? : Option Workspace := none) : BaseIO Unit := do
   let writer? ← if eligible then
     pure <| some { base := ← IO.mkRef .unplanned, refs := ← IO.mkRef {} : Writer }
@@ -123,7 +123,7 @@ private def enter (ref : IO.Ref State) (wsDir : FilePath) (eligible : Bool)
     else
       { s with enabled := false, runs := wsDir :: s.runs }
 
-private def cleanInterrupted (wsDir : FilePath) : BaseIO Unit := do
+def cleanInterrupted (wsDir : FilePath) : BaseIO Unit := do
   let .ok entries ← (indexesDir wsDir).readDir.toBaseIO | return
   for d in entries do
     if let some pid := writerPid? d.fileName then
@@ -131,7 +131,7 @@ private def cleanInterrupted (wsDir : FilePath) : BaseIO Unit := do
         if let .ok md ← d.path.symlinkMetadata.toBaseIO then
           if md.type == .dir then discard <| (removePath d.path).toBaseIO
 
-private def usesBuiltins (ws : Workspace) (builtins : FacetConfigMap) : Bool := Id.run do
+def usesBuiltins (ws : Workspace) (builtins : FacetConfigMap) : Bool := Id.run do
   for facet in SetupProviders.facets do
     let some active := ws.facetConfigs.get? facet | return false
     let some builtin := builtins.get? facet | return false
@@ -150,13 +150,13 @@ public def startForWorkspace (ws : Workspace) (builtins : FacetConfigMap) : Base
   enter standalone ws.dir (active && usesBuiltins ws builtins) (some ws)
   if active then cleanInterrupted ws.dir
 
-private def isWorkspaceModule (ws : Workspace) (mod : Module) : Bool := Id.run do
+def isWorkspaceModule (ws : Workspace) (mod : Module) : Bool := Id.run do
   let some pkg := ws.packages[mod.pkg.wsIdx]? | return false
   unless unsafe ptrEq pkg mod.pkg do return false
   let some canonical := pkg.findModule? mod.name | return false
   return canonical.lib.name == mod.lib.name && (unsafe ptrAddrUnsafe canonical.lib.config == ptrAddrUnsafe mod.lib.config)
 
-private def State.observeWorkspace (s : State) (ws : Workspace) : State :=
+def State.observeWorkspace (s : State) (ws : Workspace) : State :=
   if !s.enabled then s else
   match s.owner? with
   | some owner => if unsafe ptrEq owner ws then s else { s with enabled := false }
@@ -164,7 +164,7 @@ private def State.observeWorkspace (s : State) (ws : Workspace) : State :=
 
 /-- Defers the header of `mod` until an index needs it, including its owner, library directory and
 imports. The header is kept if imports of its name get it (`Workspace.findModule?`). -/
-@[noinline, nospecialize] private def noteCore {α : Type} (ref : IO.Ref State)
+@[noinline, nospecialize] def noteCore {α : Type} (ref : IO.Ref State)
     (ws : Workspace) (mod : Module) (isModule : Bool)
     (imports : Array α) (toImport : α → Import × Bool) : BaseIO Unit := do
   let entry : Unit → Option Entry := fun _ =>
@@ -182,7 +182,7 @@ public def note {α : Type} (ws : Workspace) (mod : Module) (isModule : Bool)
 
 /-- Notes the files of `mod` that `Module.computeExportInfo` gives its importers, its `.olean`
 parts and its IR files, if they are not where the index has them, by `note` with `isModule`. -/
-private def noteArtifactsCore (ref : IO.Ref State) (mod : Module) (isModule : Bool) (files : Array FilePath) :
+def noteArtifactsCore (ref : IO.Ref State) (mod : Module) (isModule : Bool) (files : Array FilePath) :
     BaseIO Unit := do
   let generation? ← (fun s => if s.enabled then some s.generation else none) <$> ref.get
   let some generation := generation? | return
@@ -217,7 +217,7 @@ public def beginRun (ctx : BuildContext) (ws : Workspace) (enabled : Bool) : Bas
 /-- Whether this run tracks provider results for compiling a shared setup. -/
 public def observesProviders (ctx : BuildContext) : BaseIO Bool := SetupProviders.observing ctx
 
-private def readMoves (ref : IO.Ref State) : BaseIO NameSet := do
+def readMoves (ref : IO.Ref State) : BaseIO NameSet := do
   if let some ctx := (← ref.get).buildContext? then SetupProviders.observeExports ctx
   return (← ref.get).moved
 
@@ -236,7 +236,7 @@ public def indexedMoves (ctx : BuildContext) : BaseIO NameSet := do
 
 /-- Adds the pending headers in the order noted, keeping the first of each name. The shared state
 buffers them so a build that compiles nothing does not copy the index's arrays for every header. -/
-private def State.drain (s : State) : State := Id.run do
+def State.drain (s : State) : State := Id.run do
   if s.pending.isEmpty then return s
   let pending := s.pending.reverse
   let mut entries := s.entries
@@ -252,7 +252,7 @@ private def State.drain (s : State) : State := Id.run do
 
 -- Write the complete contents under a temporary sibling before linking its final
 -- name. An existing content-addressed file must contain precisely the same bytes.
-private def publishBytes (file : FilePath) (bytes : ByteArray) : IO Unit := do
+def publishBytes (file : FilePath) (bytes : ByteArray) : IO Unit := do
   let tmp := file.addExtension s!"tmp-{← freshGeneration}"
   let h ← IO.FS.Handle.mk tmp .writeNew
   let publish : IO Unit := do
@@ -273,7 +273,7 @@ private def publishBytes (file : FilePath) (bytes : ByteArray) : IO Unit := do
 
 -- Both index formats serialize string components and lengths as little-endian
 -- UInt32s. Never turn an unsupported module name into a different artifact path.
-private def nameBytes? (name : Name) : Option Nat := do
+def nameBytes? (name : Name) : Option Nat := do
   if name.isAnonymous then return ← none
   go name 0 4
 where
@@ -286,7 +286,7 @@ where
           part.utf8ByteSize ≥ UInt32.size || count + 1 ≥ UInt32.size then none
       else go pre (count + 1) (total + 4 + part.utf8ByteSize)
 
-private def rowBytes? (row : Entry) : Option Nat := do
+def rowBytes? (row : Entry) : Option Nat := do
   let name ← nameBytes? row.name
   guard <| !row.root.isEmpty && !row.root.contains (Char.ofNat 0) &&
     row.root.utf8ByteSize < UInt32.size && row.imports.size < UInt32.size
@@ -295,7 +295,7 @@ private def rowBytes? (row : Entry) : Option Nat := do
 
 /-- Encode the fast v1 layout once. A row is never trusted just because it is in
 this file; `resolve` separately proves that its selected closure agrees. -/
-private def publishBase (dir : FilePath) (rows : Array Entry) (byName : Std.HashMap Name Nat) :
+def publishBase (dir : FilePath) (rows : Array Entry) (byName : Std.HashMap Name Nat) :
     IO Base := do
   let mut roots : Std.HashMap String Nat := {}
   let mut records := #[]
@@ -315,11 +315,11 @@ private def publishBase (dir : FilePath) (rows : Array Entry) (byName : Std.Hash
 
 -- Planning is optional. These limits bound extra work even if incomplete or
 -- changing source files temporarily describe a much larger graph.
-private def maxProbes := 65536
-private def totalPrefixBudget := 128 * 1024 * 1024
-private def maxPrefix := 1024 * 1024
+def maxProbes := 65536
+def totalPrefixBudget := 128 * 1024 * 1024
+def maxPrefix := 1024 * 1024
 
-private def provisional (ws : Workspace) (mod : Module) (parse : String → Option (ModuleHeader × Nat))
+def provisional (ws : Workspace) (mod : Module) (parse : String → Option (ModuleHeader × Nat))
     (budget : Nat) : IO (Option Entry × Nat) := do
   let mut used := 0
   let mut request := 4096
@@ -345,7 +345,7 @@ private def provisional (ws : Workspace) (mod : Module) (parse : String → Opti
     request := min (2 * request) maxPrefix
   return (none, used)
 
-private def computeBase (dir : FilePath) (ws : Workspace) (selected : Array Entry)
+def computeBase (dir : FilePath) (ws : Workspace) (selected : Array Entry)
     (seeds : Array Name) : IO Base := do
   let mut rows := #[]
   let mut byName : Std.HashMap Name Nat := {}
@@ -387,7 +387,7 @@ private def computeBase (dir : FilePath) (ws : Workspace) (selected : Array Entr
         if localImp then todo := todo.push imp.module
   return ← publishBase dir rows byName
 
-private def commitRow (writer : Writer) (dir : FilePath) (base : Base) (row : Entry) :
+def commitRow (writer : Writer) (dir : FilePath) (base : Base) (row : Entry) :
     IO RecordRef := do
   unless (rowBytes? row).isSome do throw <| IO.userError "unsupported setup index record"
   let refs ← writer.refs.get
@@ -414,7 +414,7 @@ private def commitRow (writer : Writer) (dir : FilePath) (base : Base) (row : En
 unique in a run. Its resulting reference is shared by all parents. An ordinary
 matching row stays in the mapped base. Each other row is published exactly once
 with direct edges to previously certified records. -/
-private def resolve (writer : Writer) (dir : FilePath) (base : Base) (rows : Array Entry)
+def resolve (writer : Writer) (dir : FilePath) (base : Base) (rows : Array Entry)
     (byName : Std.HashMap Name Nat) (root : Nat) : IO (Option RecordRef) := do
   let mut stack := #[(root, 0)]
   let mut active : Std.HashSet Nat := {}
@@ -440,7 +440,7 @@ private def resolve (writer : Writer) (dir : FilePath) (base : Base) (rows : Arr
         stack := stack.push (j, 0)
   return (← writer.refs.get)[rows[root]!.name]?
 
-private def indexForCore (ref : IO.Ref State) (wsDir : FilePath) (mod : Module)
+def indexForCore (ref : IO.Ref State) (wsDir : FilePath) (mod : Module)
     (getSeeds : BaseIO (Array Name)) : IO (Option (FilePath × Nat)) := do
   let done : IO.Promise Unit ← IO.Promise.new
   let ready ← ref.modifyGet fun s =>
@@ -495,7 +495,7 @@ public def launchDirFor (ctx : BuildContext) : BaseIO (Option FilePath) := do
     if s.runs.isEmpty then (none, s) else (some s.outputDir, { s with launched := true })
 
 
-private def finishCore (ref : IO.Ref State) (wsDir : FilePath) : BaseIO Unit := do
+def finishCore (ref : IO.Ref State) (wsDir : FilePath) : BaseIO Unit := do
   let old ← ref.modifyGet fun s =>
     if !s.runs.contains wsDir then (none, s) else
     let runs := s.runs.erase wsDir

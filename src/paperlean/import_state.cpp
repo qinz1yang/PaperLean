@@ -31,6 +31,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #include "runtime/thread.h"
 #include "util/name.h"
 #include "paperlean/fast_import.h"
+#include "paperlean/name_string.h"
 #include "paperlean/side_file.h"
 #include "paperlean/side_file_output.h"
 #include "paperlean/olean_pack.h"
@@ -59,7 +60,9 @@ namespace lean {
 extern "C" uint8 lean_paperlean_discr_tree_key_lt(obj_arg a, obj_arg b);
 extern "C" uint64 lean_paperlean_discr_tree_key_hash(obj_arg k);
 extern "C" uint8 lean_paperlean_discr_tree_key_beq(obj_arg a, obj_arg b);
-extern "C" obj_res lean_paperlean_discr_tree_create_nodes_probe(obj_arg k, obj_arg v);
+extern "C" obj_res lean_paperlean_discr_tree_create_nodes_probe(obj_arg v);
+extern "C" obj_res lean_paperlean_discr_tree_split_probes(obj_arg unit);
+extern "C" obj_res lean_paperlean_discr_tree_value_probe(obj_arg v);
 extern "C" obj_res lean_paperlean_simp_theorem_keys(obj_arg t);
 extern "C" uint8 lean_paperlean_simp_theorem_post(obj_arg t);
 extern "C" obj_res lean_paperlean_simp_theorem_proof(obj_arg t);
@@ -366,28 +369,79 @@ bool is_empty_map(object * m) {
 // =======================================
 // `DiscrTree`
 
-// The empty arrays `createNodes` starts nodes with, persistent arrays shared by all nodes: the
-// values of an inner node and the children of a leaf (two distinct `#[]` constants).
-object * g_trie_no_values = nullptr;
+// Since Lean v4.36.0 a trie is `.chain key child` (constructor 0) or `.node vs cs` (constructor 1).
+// `createNodes` makes chains down to a leaf `.node #[v] #[]`; an inner node stays a chain until it gets
+// a second child (it splits: `.node #[] (#[(k, c)].binInsert ..)`, with `insertAux`'s `#[]`) or a value
+// (`.node #[v] #[(k, c)]`). The empty arrays are persistent, shared by all nodes: the children of a
+// leaf (`createNodes`'s) and the values of a node a chain split into, which is a static constant of each
+// specialization of `insertAux`: one per tree the replay builds (`g_trie_split`: the simp sets' `pre`
+// and `post`, the instances'), taken from the folds' own code. (rc3's tries had `.node` only, as
+// constructor 0; reading v4.36.0's chains as such crashed `PAPERLEAN_IMPORT=check` and the image writer.)
+constexpr unsigned g_trie_chain_tag = 0;
+constexpr unsigned g_trie_node_tag = 1;
 object * g_trie_no_children = nullptr;
+enum trie_slot : unsigned { slot_simp_pre = 0, slot_simp_post = 1, slot_instances = 2 };
+object * g_trie_split[3] = { nullptr, nullptr, nullptr };
 std::once_flag g_trie_empty_once;
+size_t pushed_capacity(size_t start, size_t size);
 
+static bool is_ctor_of(object * o, unsigned tag, unsigned num_objs) {
+    return o != nullptr && !lean_is_scalar(o) && lean_ptr_tag(o) == tag && lean_ctor_num_objs(o) == num_objs;
+}
+static bool is_array_of(object * o, size_t size, size_t cap) {
+    return o != nullptr && !lean_is_scalar(o) && lean_ptr_tag(o) == LeanArray && lean_array_size(o) == size &&
+        lean_array_capacity(o) == cap;
+}
+static bool is_shared_empty(object * a) { return is_array_of(a, 0, 0) && lean_is_persistent(a); }
+// whether `t` is a leaf `.node #[v] #[]` as `createNodes` makes it, whose `#[]` is `no_children` (or
+// sets `no_children` if it is null)
+static bool is_new_leaf(object * t, object * & no_children) {
+    if (!is_ctor_of(t, g_trie_node_tag, 2) || !is_array_of(lean_ctor_get(t, 0), 1, 1)) return false;
+    object * cs = lean_ctor_get(t, 1);
+    if (!is_shared_empty(cs) || (no_children && cs != no_children)) return false;
+    no_children = cs;
+    return true;
+}
+// whether `cs` holds `n` pairs `(k, leaf)`, in an array of capacity `cap`
+static bool are_new_leaf_children(object * cs, size_t n, size_t cap, object * & no_children) {
+    if (!is_array_of(cs, n, cap)) return false;
+    for (size_t i = 0; i < n; i++) {
+        object * p = lean_array_get_core(cs, i);
+        if (!is_ctor_of(p, 0, 2) || !is_new_leaf(lean_ctor_get(p, 1), no_children)) return false;
+    }
+    return true;
+}
+
+// Checks the trie shapes the replay builds (`trie_builder`) with the probes of `ImportState.lean`; false
+// (the replay is declined) if anything differs.
 bool init_trie_empty() {
     std::call_once(g_trie_empty_once, [] {
-        // `createNodes #[k, k] v 1 = .node #[] #[(k, .node #[v] #[])]` (`Key.star` and `0` are scalars)
-        object * probe = lean_paperlean_discr_tree_create_nodes_probe(lean_box(0), lean_box(0));
-        object * vs = lean_ctor_get(probe, 0);
-        object * cs = lean_ctor_get(probe, 1);
-        object * leaf = lean_ctor_get(lean_array_get_core(cs, 0), 1);
-        object * leaf_cs = lean_ctor_get(leaf, 1);
-        auto empty = [](object * a) { return lean_is_persistent(a) && lean_array_size(a) == 0 && lean_array_capacity(a) == 0; };
-        if (empty(vs) && empty(leaf_cs) && lean_array_capacity(cs) == 1 && lean_array_capacity(lean_ctor_get(leaf, 0)) == 1) {
-            g_trie_no_values = vs;
-            g_trie_no_children = leaf_cs;
+        object * no_children = nullptr;
+        // `.chain .star (.node #[v] #[])`
+        object * p1 = lean_paperlean_discr_tree_create_nodes_probe(lean_box(0));
+        bool ok = is_ctor_of(p1, g_trie_chain_tag, 2) && is_new_leaf(lean_ctor_get(p1, 1), no_children);
+        // per tree, as its fold builds it: `.node #[] #[(.other, leaf), (.arrow, leaf)]`, children from
+        // `#[(k, c)]` by one push
+        object * p2 = lean_paperlean_discr_tree_split_probes(lean_box(0));
+        ok = ok && is_array_of(p2, 3, lean_is_scalar(p2) ? 0 : lean_array_capacity(p2));
+        for (size_t s = 0; ok && s < 3; s++) {
+            object * t = lean_array_get_core(p2, s);
+            ok = is_ctor_of(t, g_trie_node_tag, 2) && is_shared_empty(lean_ctor_get(t, 0)) &&
+                are_new_leaf_children(lean_ctor_get(t, 1), 2, pushed_capacity(1, 2), no_children);
         }
-        lean_dec(probe);
+        // `.node #[v] #[(.other, leaf)]`: both arrays fresh literals of capacity 1
+        object * p3 = lean_paperlean_discr_tree_value_probe(lean_box(0));
+        ok = ok && is_ctor_of(p3, g_trie_node_tag, 2) && is_array_of(lean_ctor_get(p3, 0), 1, 1) &&
+            are_new_leaf_children(lean_ctor_get(p3, 1), 1, 1, no_children);
+        if (ok) {
+            for (size_t s = 0; s < 3; s++) g_trie_split[s] = lean_ctor_get(lean_array_get_core(p2, s), 0);
+            g_trie_no_children = no_children;
+        }
+        lean_dec(p1);
+        lean_dec(p2);
+        lean_dec(p3);
     });
-    return g_trie_no_values != nullptr;
+    return g_trie_no_children != nullptr;
 }
 
 // =======================================
@@ -808,12 +862,19 @@ size_t pushed_capacity(size_t start, size_t size) {
 class trie_builder {
     // A node of the universe in the fold's trie; all zero if the fold did not create it.
     struct tstate {
-        object * key;          // the key of the last entry inserted through the node
+        // the key of the edge into the node: the entry's that created it, then of every entry inserted
+        // through it while its parent is a `.node` (a `.node` merge and the root map take the entry's
+        // key; a chain keeps its own: `.chain k (insertAux ..)`)
+        object * key;
         uint32 vals;           // 1 + the index of its first value in `m_vals`, 0 = none
-        uint32 nvals : 31;     // the number of values
-        // whether `createNodes` made it a leaf, with `#[v]` and `#[]` children, rather than an inner
-        // node with `#[]` and one child
+        uint32 nvals : 29;     // the number of values
+        // whether `createNodes` made it a leaf `.node #[v] #[]`, rather than a chain
         uint32 leaf : 1;
+        // whether it is a `.node`: a leaf, or a chain that got a second child or a value
+        uint32 isnode : 1;
+        // whether it was a chain when it got its first value (`.node #[v] #[(k, c)]`: values from a
+        // fresh `#[v]`), rather than a node a chain split into (values pushed onto the shared `#[]`)
+        uint32 vfirst : 1;
     };
     static_assert(sizeof(tstate) == 16, "tstate is small");
     // the values of a node in their order, as a list
@@ -823,10 +884,13 @@ class trie_builder {
     std::vector<vrec> m_vals;
     std::vector<uint32> m_children;     // scratch for `materialize_node`
     hmap m_root;
+    object * m_split_no_values;         // the `#[]` of this tree's fold's `insertAux` (`g_trie_split`)
 
     bool created(uint32 n) const { return m_states[n].key != nullptr; }
     // `insertVal` of `v` of class `cls`: an equal value is replaced in place, a new one pushed
     void insert_val(tstate & t, object * v, uint32 cls) {
+        // a chain that gets a value becomes `.node #[v] #[(k, c)]`
+        if (!t.isnode) { t.isnode = 1; t.vfirst = 1; }
         uint32 last = 0;
         for (uint32 l = t.vals; l; l = m_vals[l - 1].next) {
             if (m_vals[l - 1].cls == cls) { m_vals[l - 1].value = v; return; }
@@ -838,28 +902,34 @@ class trie_builder {
         else t.vals = l;
         t.nvals++;
     }
-    // `createNodes keys v i`, for the node `steps[i].node` of the prefix of length `i + 1`.
+    // `createNodes keys v i`, for the node `steps[i].node` of the prefix of length `i + 1`: chains
+    // (`isnode` 0) down to a leaf
     void create(entry_desc const & d, size_t i) {
         for (;; i++) {
             tstate & t = m_states[d.steps[i].node];
             t.key = d.steps[i].key;
             if (i + 1 == d.num_steps) {
                 t.leaf = 1;
+                t.isnode = 1;
                 insert_val(t, d.value, d.vclass);
                 return;
             }
         }
     }
-    // `insertAux keys v i`; the merge with an existing child takes the entry's key
+    // `insertAux keys v i`
     void insert_aux(entry_desc const & d, size_t i) {
         for (;; i++) {
             tstate & t = m_states[d.steps[i].node];
-            t.key = d.steps[i].key;
+            // the root map's `alter` and a `.node`'s merge with an existing child take the entry's key; a
+            // chain keeps its own
+            if (i == 0 || m_states[d.steps[i - 1].node].isnode) t.key = d.steps[i].key;
             if (i + 1 == d.num_steps) {
                 insert_val(t, d.value, d.vclass);
                 return;
             }
             if (!created(d.steps[i + 1].node)) {
+                // a new child: a chain splits into `.node #[] (#[(k, c)].binInsert ..)`
+                t.isnode = 1;
                 create(d, i + 1);
                 return;
             }
@@ -868,11 +938,29 @@ class trie_builder {
 
     object * materialize_node(uint32 n) {
         tstate const & t = m_states[n];
+        size_t base = m_children.size();
+        for (uint32 c : m_universe.children(n))
+            if (created(c)) m_children.push_back(c);
+        size_t num = m_children.size() - base;
+        if (!t.isnode) {
+            // a chain: an inner node with no value and its one child (by construction: a second child
+            // or a value makes it a `.node`)
+            lean_assert(num == 1 && t.nvals == 0 && !t.leaf);
+            uint32 c = m_children[base];
+            m_children.resize(base);
+            object * r = lean_alloc_ctor(g_trie_chain_tag, 2, 0);
+            lean_inc(m_states[c].key);
+            lean_ctor_set(r, 0, m_states[c].key);
+            lean_ctor_set(r, 1, materialize_node(c));
+            return r;
+        }
         object * vs;
         if (t.nvals == 0) {
-            vs = g_trie_no_values;
+            // (only a node a chain split into: a leaf has a value)
+            vs = m_split_no_values;
         } else {
-            vs = alloc_array(t.nvals, pushed_capacity(t.leaf ? 1 : 0, t.nvals));
+            // a leaf's `#[v]` and a chain's `.node #[v] ..` are fresh; a split node's `#[]` is shared
+            vs = alloc_array(t.nvals, pushed_capacity(t.leaf || t.vfirst ? 1 : 0, t.nvals));
             size_t k = 0;
             for (uint32 l = t.vals; l; l = m_vals[l - 1].next) {
                 object * v = m_vals[l - 1].value;
@@ -880,10 +968,6 @@ class trie_builder {
                 lean_array_set_core(vs, k++, v);
             }
         }
-        size_t base = m_children.size();
-        for (uint32 c : m_universe.children(n))
-            if (created(c)) m_children.push_back(c);
-        size_t num = m_children.size() - base;
         object * cs;
         if (num == 0) {
             cs = g_trie_no_children;
@@ -899,14 +983,15 @@ class trie_builder {
             }
         }
         m_children.resize(base);
-        object * r = lean_alloc_ctor(0, 2, 0);
+        object * r = lean_alloc_ctor(g_trie_node_tag, 2, 0);
         lean_ctor_set(r, 0, vs);
         lean_ctor_set(r, 1, cs);
         return r;
     }
 
 public:
-    trie_builder(trie_universe & universe, object * initial_root) : m_universe(universe), m_root(initial_root) {}
+    trie_builder(trie_universe & universe, object * initial_root, trie_slot slot) :
+        m_universe(universe), m_root(initial_root), m_split_no_values(g_trie_split[slot]) {}
     // `insertKeyValue d keys v`
     void insert(entry_desc const & d) {
         // the entry's nodes are in the universe already
@@ -1026,7 +1111,7 @@ struct simp_replay {
     trie_builder pre, post;
     hmap lemma_names, to_unfold, erased, to_unfold_thms;
     simp_replay(interning & i, object * init) :
-        in(i), pre(i.trees[0], lean_ctor_get(init, 0)), post(i.trees[1], lean_ctor_get(init, 1)),
+        in(i), pre(i.trees[0], lean_ctor_get(init, 0), slot_simp_pre), post(i.trees[1], lean_ctor_get(init, 1), slot_simp_post),
         lemma_names(lean_ctor_get(init, 2)), to_unfold(lean_ctor_get(init, 3)),
         erased(lean_ctor_get(init, 4)), to_unfold_thms(lean_ctor_get(init, 5)) {}
 
@@ -1093,7 +1178,7 @@ struct instances_replay {
     hmap instance_names;
     object * erased;
     instances_replay(interning & i, object * init) :
-        in(i), tree(i.trees[0], lean_ctor_get(init, 0)), instance_names(lean_ctor_get(init, 1)),
+        in(i), tree(i.trees[0], lean_ctor_get(init, 0), slot_instances), instance_names(lean_ctor_get(init, 1)),
         erased(lean_ctor_get(init, 2)) {}
     void add(entry_desc const & d) {
         tree.insert(d);
@@ -1548,12 +1633,12 @@ bool write_image_ext(image_writer & w, object * ext_name, state_kind kind, image
         arrays.push_back({ reinterpret_cast<uint64>(a), { static_cast<uint32>(first), static_cast<uint32>(entries.size() - first) } });
     });
     auto skip = [&](char const * reason) {
-        fprintf(stderr, "warning: writeImportImage: leaving out %s: %s\n", name(ext_name).to_string().c_str(), reason);
+        fprintf(stderr, "warning: writeImportImage: leaving out %s: %s\n", paperlean_name_string(name(ext_name)).c_str(), reason);
         return false;
     };
     if (left_out > 0)
         fprintf(stderr, "warning: writeImportImage: %s: leaving out %zu entries arrays that it cannot describe\n",
-                name(ext_name).to_string().c_str(), left_out);
+                paperlean_name_string(name(ext_name)).c_str(), left_out);
     if (arrays.empty()) return false;
     std::string key;
     extension_name_key(ext_name, key);
@@ -1767,20 +1852,22 @@ static unsigned import_worker_limit() {
 
 static std::atomic<unsigned> g_import_workers {0};
 
-static bool try_import_worker(b_obj_arg ext_name) {
+// `reserve`: the workers to leave free (`lean_paperlean_start_import_fold_reserving`).
+static bool try_import_worker(b_obj_arg ext_name, unsigned reserve = 0) {
     unsigned cap = import_worker_limit();
+    cap = reserve < cap ? cap - reserve : 0;
     unsigned n = g_import_workers.load(std::memory_order_relaxed);
     while (n < cap) {
         if (g_import_workers.compare_exchange_weak(n, n + 1, std::memory_order_relaxed)) {
             if (import_timing_enabled())
                 fprintf(stderr, "paperlean-counter importWorker.admitted ext=%s active=%u limit=%u\n",
-                        name(ext_name).to_string().c_str(), n + 1, cap);
+                        paperlean_name_string(name(ext_name)).c_str(), n + 1, cap);
             return true;
         }
     }
     if (import_timing_enabled())
         fprintf(stderr, "paperlean-counter importWorker.budget ext=%s limit=%u\n",
-                name(ext_name).to_string().c_str(), cap);
+                paperlean_name_string(name(ext_name)).c_str(), cap);
     return false;
 }
 
@@ -1868,8 +1955,8 @@ extern "C" obj_res lean_paperlean_try_dedicated_fold(obj_arg act);
 
 /* A started pure fold returns its slot in its Lean finalizer. On any miss, leave the
    normal synchronous fold responsible and consume the action exactly once. */
-extern "C" LEAN_EXPORT obj_res lean_paperlean_start_import_fold(b_obj_arg ext_name, obj_arg act) {
-    if (!try_import_worker(ext_name)) {
+static obj_res start_import_fold(b_obj_arg ext_name, obj_arg act, unsigned reserve) {
+    if (!try_import_worker(ext_name, reserve)) {
         lean_dec(act);
         return lean_box(0);
     }
@@ -1878,9 +1965,34 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_start_import_fold(b_obj_arg ext_na
         release_import_worker();
         if (import_timing_enabled())
             fprintf(stderr, "paperlean-counter importWorker.unavailable ext=%s\n",
-                    name(ext_name).to_string().c_str());
+                    paperlean_name_string(name(ext_name)).c_str());
     }
     return task;
+}
+/* startImportFold (extName : @& Name) (act : BaseIO (Except IO.Error EnvExtensionState)) :
+     BaseIO (Option (Task (Except IO.Error EnvExtensionState))) */
+extern "C" LEAN_EXPORT obj_res lean_paperlean_start_import_fold(b_obj_arg ext_name, obj_arg act) {
+    return start_import_fold(ext_name, act, 0);
+}
+/* startImportFoldReserving (extName : @& Name) (act : ...) (reserve : UInt32) : ...
+   The same, leaving `reserve` workers free for the image replays that start after the folds. */
+extern "C" LEAN_EXPORT obj_res lean_paperlean_start_import_fold_reserving(b_obj_arg ext_name, obj_arg act, uint32 reserve) {
+    return start_import_fold(ext_name, act, reserve);
+}
+/* importReplayReserve : BaseIO UInt32
+   The workers that the pure folds leave to the image replays started after them (`prefetchImportedStates`): the
+   replays of the instances and of the default simp set, the two states that an import of a Mathlib module replays
+   (the others have fewer than `g_prefetch_min_entries` entries); fewer if the import image has fewer extensions with
+   that many entries (in all of its modules), at most half of the workers; none without an image or with replays off. */
+constexpr unsigned g_replay_reserve = 2;
+extern "C" LEAN_EXPORT uint32 lean_paperlean_import_replay_reserve() {
+    if (!g_replay_enabled || import_legacy_mode()) return 0;
+    std::call_once(g_image_once, load_image);
+    if (!g_image) return 0;
+    unsigned n = 0;
+    for (uint32 i = 0; i < g_image->hdr.num_exts; i++)
+        if (g_image->exts[i].entries.num >= g_prefetch_min_entries) n++;
+    return std::min({n, g_replay_reserve, import_worker_limit() / 2});
 }
 extern "C" LEAN_EXPORT obj_res lean_paperlean_release_import_worker() {
     release_import_worker();
@@ -1907,7 +2019,7 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_prefetch_imported_state(b_obj_arg 
     // with import timing, why a state with image tables is not prefetched
     auto skip = [&](char const * why) {
         if (import_timing_enabled())
-            fprintf(stderr, "paperlean-counter prefetch.%s ext=%s\n", why, name(ext_name).to_string().c_str());
+            fprintf(stderr, "paperlean-counter prefetch.%s ext=%s\n", why, paperlean_name_string(name(ext_name)).c_str());
         return lean_box(0);
     };
     if (!arrays_table_ok(g_image->exts[xi])) return skip("badTable");
@@ -1930,6 +2042,12 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_prefetch_imported_state(b_obj_arg 
             if (!lean_is_persistent(a)) return skip("notPersistent");
             others += lean_array_size(a);
         }
+    }
+    if (import_timing_enabled()) {
+        size_t in_image = 0;
+        for (object * a : arrays) { bool b = false; if (image_array_of(g_image->exts[xi], a, b)) in_image++; }
+        fprintf(stderr, "paperlean-counter prefetch.arrays ext=%s arrays=%zu inImage=%zu entriesInImage=%zu entriesOther=%zu\n",
+                paperlean_name_string(name(ext_name)).c_str(), arrays.size(), in_image, n, others);
     }
     if (n < g_prefetch_min_entries) return arrays.empty() ? lean_box(0) : skip("small");
     if (others > n) return skip("mostlyNotInImage");
@@ -1972,7 +2090,7 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_prefetch_imported_state(b_obj_arg 
         return skip("threadUnavailable");
     }
     if (import_timing_enabled())
-        fprintf(stderr, "paperlean-counter prefetch.started ext=%s entries=%zu\n", name(ext_name).to_string().c_str(), n);
+        fprintf(stderr, "paperlean-counter prefetch.started ext=%s entries=%zu\n", paperlean_name_string(name(ext_name)).c_str(), n);
     std::lock_guard<std::mutex> lock(g_prefetch_mutex);
     g_prefetches->push_back(std::move(p));
     return lean_box(0);
@@ -2009,7 +2127,7 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_imported_state(b_obj_arg ext_name,
     auto decline = [&](char const * why) {
         if (import_check_mode())
             fprintf(stderr, "PAPERLEAN_IMPORT=check: the imported state of %s is not replayed: %s\n",
-                    name(ext_name).to_string().c_str(), why);
+                    paperlean_name_string(name(ext_name)).c_str(), why);
         return lean_box(0);
     };
     if (!init_trie_empty()) return decline("unexpected `createNodes`");

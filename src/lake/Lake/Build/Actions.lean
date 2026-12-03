@@ -28,9 +28,24 @@ open Lean hiding SearchPath
 
 namespace Lake
 
-/-- Each accelerated compiler invocation owns its input through both Lean and leanir.
-Concurrent invocations may replace the display file for the same module. -/
-private def withChildSetup (launchDir : BaseIO (Option FilePath)) (file : FilePath)
+public def compileLeanIR
+  (setupFile irFile cFile : FilePath)
+  (leanPath : SearchPath := [])
+  (leanir : FilePath := "leanir")
+: LogIO Unit := do
+  createParentDirs irFile
+  createParentDirs cFile
+  proc {
+    cmd := leanir.toString
+    args := #[setupFile.toString, irFile.toString, cFile.toString]
+    env := #[("LEAN_PATH", leanPath.toString)]
+  }
+
+/-- Each accelerated compiler invocation owns its input for the whole run of Lean.
+Concurrent invocations may replace the display file for the same module. (Upstream runs `leanir`,
+for postponed code generation, in a job of its own with a conventional setup file:
+`compileLeanIR`, `Module.recBuildIRArts`.) -/
+def withChildSetup (launchDir : BaseIO (Option FilePath)) (file : FilePath)
     (setup : ModuleSetup) (run : FilePath → FilePath → LogIO Unit) : LogIO Unit := do
   unless ← PaperLean.accelerated do
     IO.FS.writeFile file (toJson setup).pretty
@@ -65,7 +80,6 @@ private def withChildSetup (launchDir : BaseIO (Option FilePath)) (file : FilePa
   (leanArgs : Array String := #[])
   (leanPath : SearchPath := [])
   (lean : FilePath := "lean")
-  (leanir : FilePath := "leanir")
 : LogIO Unit := do
   let mut args := leanArgs.push leanFile.toString
   if let some oleanFile := arts.olean? then
@@ -86,7 +100,7 @@ private def withChildSetup (launchDir : BaseIO (Option FilePath)) (file : FilePa
   createParentDirs setupFile
   args := args ++ #["--setup", setupFile.toString]
   args := args.push "--json"
-  withChildSetup launchDir setupFile setup fun setupPath displayPath => do
+  withChildSetup launchDir setupFile setup fun setupPath _displayPath => do
   withLogErrorPos do
   let spawnArgs : IO.Process.SpawnArgs := {
     args
@@ -129,28 +143,6 @@ private def withChildSetup (launchDir : BaseIO (Option FilePath)) (file : FilePa
     failure
   else if out.exitCode ≠ 0 || hasErrors then
     error s!"Lean exited with code {out.exitCode}"
-  if postponeCompile then
-    if let (some irFile, some cFile) := (arts.ir?, arts.c?) then
-      createParentDirs irFile
-      createParentDirs cFile
-      try
-        let irArgs : IO.Process.SpawnArgs := {
-          cmd := leanir.toString
-          args := #[displayPath.toString, irFile.toString, cFile.toString]
-          env := #[("LEAN_PATH", leanPath.toString)]
-        }
-        if setupPath == displayPath then
-          proc irArgs
-        else
-          logVerbose (mkCmdLog irArgs)
-          let out ← rawProc (quiet := true) { irArgs with args := irArgs.args.set! 0 setupPath.toString }
-          logOutput out logInfo
-          if out.exitCode != 0 then
-            error s!"external command '{irArgs.cmd}' exited with code {out.exitCode}"
-      catch e =>
-        if let some oleanFile := arts.olean? then
-          removeFileIfExists oleanFile
-        throw e
 
 @[noinline] public def compileLeanModule
   (leanFile relLeanFile : FilePath)
@@ -159,10 +151,9 @@ private def withChildSetup (launchDir : BaseIO (Option FilePath)) (file : FilePa
   (leanArgs : Array String := #[])
   (leanPath : SearchPath := [])
   (lean : FilePath := "lean")
-  (leanir : FilePath := "leanir")
 : LogIO Unit :=
   compileLeanModuleForBuild PaperLean.BuildEnv.leanEnv (pure none) leanFile relLeanFile setup setupFile arts
-    leanArgs leanPath lean leanir
+    leanArgs leanPath lean
 
 public def compileO
   (oFile srcFile : FilePath)

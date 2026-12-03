@@ -47,30 +47,19 @@ structure Entry where
   /-- `codeHash` of the code vetted. -/
   hash : UInt64
 
-/-- The list, the elaborators that block the most reuses first. -/
+/-- The list, the elaborators that block the most reuses first.
+
+Vetted again for Lean v4.36.0 and Mathlib v4.36.0, whose code generator gives other code for the same
+source: `Type*` and `Sort*` (their source is the one vetted on v4.35.0-rc3). The earlier list also held
+`Category*`, Qq's `Q(t)`, `TangentSpace%`, `elabSubsetStx'` and `↧X`, vetted on v4.35.0-rc3 only: they
+are left out until they are vetted again (reuse is off on v4.36.0 for now, `Speculation.reuse`). -/
 def entries : Array Entry := #[
   -- `Type*`: a fresh universe name, from the universe names alone.
   { decl := `Lean.Elab.Term.«_aux_Mathlib_Tactic_TypeStar___elabRules_Lean_Elab_Term_termType*_1»
-    hash := 0x5a12507c9236a390 },
-  -- `Category* C`: the same, after elaborating `C` with Lean's `elabTermEnsuringType`.
-  { decl := `Mathlib.Tactic.CategoryStar.«_aux_Mathlib_Tactic_CategoryTheory_CategoryStar___elabRules_Mathlib_Tactic_CategoryStar_termCategory*___1»
-    hash := 0x80d44555be325089 },
+    hash := 0x5988219ce809a93e },
   -- `Sort*`: as `Type*`.
   { decl := `Lean.Elab.Term.«_aux_Mathlib_Tactic_TypeStar___elabRules_Lean_Elab_Term_termSort*_1»
-    hash := 0xbeef68e6631a5875 },
-  -- Qq's `Q(t)`: the local context and universe names, and Lean's `elabTerm`, `isDefEq` and searches.
-  { decl := `Qq.«_aux_Qq_Macro___elabRules_Qq_termQ(__)_1_1»
-    hash := 0x39d323f75ffcc91f },
-  -- `TangentSpace% E`: finds a model in the local context and local instances, with Lean's `whnf`,
-  -- `isDefEq`, `inferType`, `elabTerm` and searches.
-  { decl := `Manifold.«_aux_Mathlib_Geometry_Manifold_Notation___elabRules_Manifold_termTangentSpace%___1»
-    hash := 0x673842f93b993851 },
-  -- `x ⊆ y`: Lean's `elabApp`, and a search for `UsesSetNotationForOrder`.
-  { decl := `Mathlib.Meta.SetNotationForOrder.elabSubsetStx'
-    hash := 0x6019124927ee1eb9 },
-  -- `↧X`: `Environment.find?` of the head constant's `of`, and Lean's `elabTerm`.
-  { decl := `CategoryTheory.«_aux_Mathlib_CategoryTheory_ConcreteCategory_Notation___elabRules_CategoryTheory_term↧__1»
-    hash := 0x2191ba5ab1e6f369 }]
+    hash := 0xf96a280c94d80b39 }]
 
 /-- Whether the declaration `n` is of a module of Lean, whose code records what it reads. -/
 private def isLeans (env : Environment) (n : Name) : Bool :=

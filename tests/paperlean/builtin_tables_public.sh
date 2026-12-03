@@ -6,11 +6,11 @@
 # builtin registrations while its library initializes and folds them into these tables before any
 # other code runs (`Lean.PaperLean.flushBuiltinRegistrations`); afterwards every registration updates
 # them as upstream does. Both direct reads (every key with its entries in order, every token) and
-# direct writes interleaved with registrations at run time must give official Lean 4.35.0-rc3's
+# direct writes interleaved with registrations at run time must give official Lean v4.36.0's
 # output. It needs official Lean, at `$OFFICIAL_LEAN_TOOLCHAIN` or elan's, and fails without it.
-OFFICIAL=${OFFICIAL_LEAN_TOOLCHAIN:-$HOME/.elan/toolchains/leanprover--lean4---v4.35.0-rc3}
+OFFICIAL=${OFFICIAL_LEAN_TOOLCHAIN:-$HOME/.elan/toolchains/leanprover--lean4---v4.36.0}
 [ -x "$OFFICIAL/bin/lean" ] ||
-  fail "official Lean 4.35.0-rc3 is not at $OFFICIAL (set OFFICIAL_LEAN_TOOLCHAIN to where it is)"
+  fail "official Lean v4.36.0 is not at $OFFICIAL (set OFFICIAL_LEAN_TOOLCHAIN to where it is)"
 
 cd "$TMP_DIR"
 cat > Tables.lean <<'EOF'

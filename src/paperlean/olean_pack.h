@@ -64,6 +64,13 @@ uint32_t module_file_kind_of(std::string_view path);
 // that an import may read. A module file must have both IR files packed: an import reads them from
 // disk otherwise.
 bool packed_module_files(b_obj_arg n, b_obj_arg data, std::vector<std::pair<uint32_t, content_hash>> & files);
+// For native libraries (`native_libs.cpp`, the modules of toolchain libraries): if `data` is the root of a part
+// of the packed module named `n`, as `packed_module_files` requires it, the parts of the module's `.olean` chain
+// as the pack holds them: each part's kind and root `ModuleData` (persistent, in the pack), the directory that
+// the module's files were packed from (its root, as the pack resolves it), and whether it is a `module`
+// (`ModuleData.isModule`). None of the chain's files changed since packing.
+bool packed_module_olean_parts(b_obj_arg n, b_obj_arg data, std::vector<std::pair<uint32_t, object *>> & parts,
+                               std::string & root, bool & is_module);
 
 // For import images (`import_state.cpp`), which describe the packs of a process: the entries arrays
 // of extension `ext_name` of all parts of the packs, the packs' checksums and address ranges, and a

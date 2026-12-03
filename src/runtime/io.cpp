@@ -259,10 +259,9 @@ static int lean_crt_to_uv_err(int err) {
 static obj_res decode_uv_error_impl(int errnum, int posix_errnum, b_lean_obj_arg fname) {
     object * details = mk_string(uv_strerror(errnum));
     switch (errnum) {
+    /* `interrupted` and `noFileOrDirectory` require a file name; callers without one get "". */
     case UV_EINTR:
         if (fname == nullptr) {
-            /* `interrupted` requires a file name; callers such as `Handle.lock` and the
-               stdio primitives have none. */
             return lean_mk_io_error_interrupted(mk_string(""), posix_errnum, details);
         }
         inc_ref(fname);
@@ -557,12 +556,6 @@ extern "C" LEAN_EXPORT uint8_t lean_io_prim_handle_is_tty(b_obj_arg h) {
     // We ignore errors for consistency with Windows.
     return isatty(fileno(fp));
 #endif
-}
-
-/* Handle.isEof : (@& Handle) → BaseIO Bool */
-extern "C" LEAN_EXPORT uint8_t lean_io_prim_handle_is_eof(b_obj_arg h) {
-    FILE * fp = io_get_handle(h);
-    return std::feof(fp) != 0;
 }
 
 /* Handle.flush : (@& Handle) → IO Unit */
@@ -1276,7 +1269,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_create_tempfile(lean_object * /* w */) {
     if (ret < 0) {
         return io_result_mk_error(decode_uv_error(ret, nullptr));
     } else if (base_len == 0) {
-        return lean_io_result_mk_error(decode_uv_error(UV_ENOENT, mk_string("")));
+        return lean_io_result_mk_error(decode_uv_error(UV_ENOENT, nullptr));
     }
 
 #if defined(LEAN_WINDOWS)
@@ -1322,7 +1315,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_create_tempdir(lean_object * /* w */) {
     if (ret < 0) {
         return io_result_mk_error(decode_uv_error(ret, nullptr));
     } else if (base_len == 0) {
-        return lean_io_result_mk_error(decode_uv_error(UV_ENOENT, mk_string("")));
+        return lean_io_result_mk_error(decode_uv_error(UV_ENOENT, nullptr));
     }
 
 #if defined(LEAN_WINDOWS)

@@ -35,7 +35,18 @@ tc_reused() { awk -F '\t' '{ n += $2 } END { print n + 0 }' "$1"; }
 tc_seen() { awk -F '\t' '{ n += $2 + $3 + $4 } END { print n + 0 }' "$1"; }
 sv_reused() { awk -F '\t' '{ n += $6 } END { print n + 0 }' "$1"; }
 sv_seen() { awk -F '\t' '{ n += $6 + $7 + $8 } END { print n + 0 }' "$1"; }
+# Reuse is suspended in PaperLean on Lean v4.36.0: `Lean.PaperLean.Speculation.reuse` is `false` whatever is asked
+# (v4.36.0's typeclass resolution keeps a cache across commands that a reuse would have to record into; see
+# its docstring), so a request to reuse reuses nothing and Lean's own elaboration runs. While REUSE_SUSPENDED=1, a
+# request (`PAPERLEAN_REUSE=1`, `paperlean build`) must reuse nothing and still write its statistics line for the file
+# and give the same files as a plain build; with REUSE_SUSPENDED=0 (reuse back on) the original checks run again.
+REUSE_SUSPENDED=1
 reuses() {
+  if [ "$REUSE_SUSPENDED" = 1 ]; then
+    [ -s "$1" ] && grep -q "^[^	]*Root.lean	" "$1" && [ "$(tc_seen "$1")" = 0 ] && [ "$(sv_seen "$1")" = 0 ] ||
+      fail "$2: reuse is suspended, but the statistics are not one file with nothing reused: $(cat "$1")"
+    return
+  fi
   [ "$(tc_reused "$1")" -ge 1 ] && [ "$(sv_reused "$1")" -ge 2 ] ||
     fail "$2 reused too little: $(cat "$1")"
 }

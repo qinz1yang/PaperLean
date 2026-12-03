@@ -11,12 +11,12 @@ namespace Lake.PaperLean.SourceInputScope
 
 -- Run.lean needs only the lifetime of the optional cache. The stock module
 -- parser, private cached state and actual reading are confined to SourceInputs.
-private inductive Life where
+inductive Life where
   | initial
   | open (finish : BaseIO Unit)
   | closed
 
-private initialize scopes : BuildSessions (BuildMutex Life) ← BuildSessions.new
+initialize scopes : BuildSessions (BuildMutex Life) ← BuildSessions.new
 
 public def withRun (ctx : BuildContext) (enabled : Bool) (act : BaseIO α) : BaseIO α := do
   unless enabled && (← accelerated) && (← IO.getEnv "PAPERLEAN_SOURCE_INPUT_CACHE") != some "0" do return ← act

@@ -105,14 +105,14 @@ public def sourceInputEntry (workspace : String) : String :=
 public def entryName (pkg key : String) : String := s!"{fileNamePart pkg}-{key}"
 
 /-- Inspect the entry itself. A missing entry is distinct from an unreadable one. -/
-private def kind? (path : FilePath) : IO (Option IO.FS.FileType) := do
+def kind? (path : FilePath) : IO (Option IO.FS.FileType) := do
   try return some (← path.symlinkMetadata).type catch
     | .noFileOrDirectory .. => return none
     | e => throw e
 
 /-- Structural directories below the configured root must be real directories.
 Creating one component at a time also checks the winner of a concurrent mkdir. -/
-private def directory (path : FilePath) (create := false) : IO Bool := do
+def directory (path : FilePath) (create := false) : IO Bool := do
   if let some kind ← kind? path then return kind == .dir
   unless create do return false
   try IO.FS.createDir path catch
@@ -120,7 +120,7 @@ private def directory (path : FilePath) (create := false) : IO Bool := do
     | e => throw e
   return (← kind? path) == some .dir
 
-private def buildDirectory (dir : FilePath) (create := false) : IO Bool := do
+def buildDirectory (dir : FilePath) (create := false) : IO Bool := do
   if let some parent := dir.parent then
     if parent.fileName == some "prepared" then
       -- The parent of "prepared" is the configured cache root. It may be a symlink.
@@ -130,17 +130,17 @@ private def buildDirectory (dir : FilePath) (create := false) : IO Bool := do
     else if create then IO.FS.createDirAll parent
   directory dir create
 
-private def ensureDirectory (dir : FilePath) : IO Unit := do
+def ensureDirectory (dir : FilePath) : IO Unit := do
   unless ← buildDirectory dir true do throw <| IO.userError s!"not a real cache directory: {dir}"
 
-private def ensureChild (dir : FilePath) (name : String) : IO Unit := do
+def ensureChild (dir : FilePath) (name : String) : IO Unit := do
   ensureDirectory dir
   unless ← directory (dir / name) true do
     throw <| IO.userError s!"not a real cache directory: {dir / name}"
 
 /-- Cache metadata must be a complete regular file; a link or FIFO is never opened.
 Platforms without the descriptor reader use the same file-type check. -/
-private def readText? (file : FilePath) : IO (Option String) := do
+def readText? (file : FilePath) : IO (Option String) := do
   let some kind ← kind? file | return none
   unless kind == .file do throw <| IO.userError s!"not a regular cache file: {file}"
   if let some (n, bytes) ← Lean.PaperLean.SetupIndex.readRegularPrefix file.toString (USize.size - 1).toUSize then
@@ -149,17 +149,22 @@ private def readText? (file : FilePath) : IO (Option String) := do
     return some text
   return some (← IO.FS.readFile file)
 
-private def openLock (lock : FilePath) : IO IO.FS.Handle := do
+def openLock (lock : FilePath) : IO IO.FS.Handle := do
   if let some parent := lock.parent then
     if parent.fileName == some "locks" then
       if let some dir := parent.parent then ensureChild dir "locks"
     else ensureDirectory parent
   if (← kind? lock).isNone then
-    try return ← IO.FS.Handle.mk lock .writeNew catch
+    -- (created and closed here; the lock is always taken through the read-write handle below: the write-only
+    -- `.writeNew` handle this returned on a first use failed every shared lock on NFS)
+    try discard <| IO.FS.Handle.mk lock .writeNew catch
       | .alreadyExists .. => pure ()
       | e => throw e
   unless (← kind? lock) == some .file do throw <| IO.userError s!"not a regular lock file: {lock}"
-  IO.FS.Handle.mk lock .append
+  -- read and write (`r+`: never truncates): on NFS, where `flock` is emulated by byte-range locks, a shared
+  -- lock needs a readable descriptor and an exclusive one a writable descriptor (EBADF otherwise; the write-only
+  -- `.append` handle failed `withCacheUse`'s shared lock on an NFS-mounted file system, 2026-12-01)
+  IO.FS.Handle.mk lock .readWrite
 
 /-- Runs `act` holding the lock of the file `lock` (created if missing), waiting for it. -/
 public def withFileLock [Monad m] [MonadFinally m] [MonadLiftT IO m] (lock : FilePath) (exclusive : Bool)
@@ -180,13 +185,13 @@ public def withCacheUse [Monad m] [MonadFinally m] [MonadLiftT IO m] (dir : File
           unless k == .dir do throw <| IO.userError s!"not a real cache directory: {dir / sub}"
     act
 
-private def markerName? (entry : String) : Option String := do
+def markerName? (entry : String) : Option String := do
   let name := entry.replace "/" "-"
   guard <| !name.isEmpty && name != "." && name != ".." && !name.contains '\\' &&
     !name.contains (Char.ofNat 0) && !(FilePath.mk name).isAbsolute && (FilePath.mk name).fileName == some name
   return name
 
-private def keyLockFile (dir : FilePath) (name : String) : IO FilePath := do
+def keyLockFile (dir : FilePath) (name : String) : IO FilePath := do
   let some part := markerName? name | throw <| IO.userError s!"invalid cache lock name: {name}"
   return dir / "locks" / s!"{part}.lock"
 

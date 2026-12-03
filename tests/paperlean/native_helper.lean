@@ -14,6 +14,7 @@ modules are found in `LEAN_PATH`):
 - `manifest-events <events> <out> <library> <directory> <module>...` reads the evaluation events
   from a separate `evalImpuritiesMain` process.
 - `check <module>...` prints those of the modules that are not known to be pure, with the reason.
+- `interp <module>...` prints their interpret-only declarations and the closed terms found to panic.
 - `unread` does that for a module that cannot be read.
 -/
 
@@ -54,10 +55,17 @@ def writeManifest (out lib : String) (modules : Array (Name × String))
     | some f => do
       let lines ← IO.FS.lines f
       pure <| lines.foldl EvalVerdicts.add ({} : EvalVerdicts)
-  -- as they are now, which is what the manifest records
+  -- as they are now, which is what the manifest records; as `evalImpurities`, a module is not pure if
+  -- the declarations that can reach a closed term that panics were not told after it was found
   let ids ← (oleans.mapM moduleIdentities : BaseIO _)
+  let complete := verdicts.malformed.isEmpty && (verdicts.lazyPanics.isEmpty || verdicts.interpDone)
+  -- (`NATIVE_HELPER_NO_INTERP=1`: a manifest without them, to show what they change)
+  let noInterp := (← IO.getEnv "NATIVE_HELPER_NO_INTERP") == some "1"
   let mods := (mods.zip oleans).zip ids |>.map fun ((m, f), i) =>
-    { m with data.differs := m.data.differs || verdicts.certified[f]? != some i }
+    { m with
+      data.differs := m.data.differs || !complete || verdicts.certified[f]? != some i ||
+        verdicts.impure.any (·.1 == f),
+      data.interpretOnly := if noInterp then #[] else verdicts.interpretOnly.getD f #[] }
   discard <| writeNativeManifestFiles out lib #[] mods #[]
   if (← (oleans.mapM moduleIdentities : BaseIO _)) != ids then
     IO.FS.removeFile out
@@ -76,5 +84,17 @@ def main (args : List String) : IO Unit := do
     writeManifest out lib (mods.map fun m => (m.toName, s!"{dir}/{m}.c")).toArray (some ⟨events⟩)
   | "check" :: mods =>
     report (← impurities (← mods.toArray.mapM fun n => return (n.toName, ← findOLean n.toName)))
+  | "interp" :: mods =>
+    -- the interpret-only declarations of each module, and the closed terms found to panic
+    let ms ← mods.toArray.mapM fun n => return (n.toName, ← findOLean n.toName)
+    let v ← evalVerdicts ms
+    -- (names as `Name.toString`, which escapes what a quoted identifier has; the records carry `nameKey`s)
+    let showKey (k : String) : String := match nameOfKey? k with
+      | some n => toString n
+      | none => s!"<not a name key: {k}>"
+    for (n, f) in ms do
+      for d in ((v.interpretOnly.getD f #[]).map showKey).qsort (· < ·) do IO.println s!"interp {n}: {d}"
+    for (f, c) in v.lazyPanics do IO.println s!"lazy-panic {f.fileName.get!}: {showKey c}"
+    IO.println s!"interp-done={v.interpDone} malformed={v.malformed.size}"
   | ["unread"] => report (← impurities #[(`Nope, "nope.olean")])
   | _ => throw <| IO.userError "unknown command"

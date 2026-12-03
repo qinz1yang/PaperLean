@@ -2,7 +2,7 @@
 # Released under Apache 2.0 license as described in the file LICENSE.
 #
 # Tests that PaperLean's modules add nothing to the environment of a file but themselves:
-# - for every module of official Lean 4.35.0-rc3, what importing it brings, by each way of importing,
+# - for every module of official Lean v4.36.0, what importing it brings, by each way of importing,
 #   and the order of it, is official Lean's but for PaperLean's own modules (`env_additions.lean`);
 # - they declare no instances (no global ones, and no `SizeOf` instances), which Lean's searches would
 #   try (instances with metavariables in their problems take every instance of a class), taking other
@@ -11,9 +11,9 @@
 #   from the imports without passing through PaperLean's, and no instance of the instance index is
 #   declared in PaperLean's modules.
 # It needs official Lean, at `$OFFICIAL_LEAN_TOOLCHAIN` or elan's, and fails without it.
-OFFICIAL=${OFFICIAL_LEAN_TOOLCHAIN:-$HOME/.elan/toolchains/leanprover--lean4---v4.35.0-rc3}
+OFFICIAL=${OFFICIAL_LEAN_TOOLCHAIN:-$HOME/.elan/toolchains/leanprover--lean4---v4.36.0}
 [ -d "$OFFICIAL/lib/lean/Lean" ] ||
-  fail "official Lean 4.35.0-rc3 is not at $OFFICIAL (set OFFICIAL_LEAN_TOOLCHAIN to where it is)"
+  fail "official Lean v4.36.0 is not at $OFFICIAL (set OFFICIAL_LEAN_TOOLCHAIN to where it is)"
 
 lean --run env_additions.lean "$OFFICIAL/lib/lean" "$BUILD_DIR/lib/lean" > "$TMP_DIR/closures.out" 2>&1 ||
   fail "env_additions.lean failed: $(head -20 "$TMP_DIR/closures.out")"

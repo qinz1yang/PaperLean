@@ -22,6 +22,9 @@
 #     contender because a dependency's preparation also packs the other built dependencies, which makes
 #     them ineligible, but leaves the root's packs alone.)
 # Run as an ordinary user. (`MIDBUILD_WRITER_CASES`, for evaluating builds: which cases run; all by default.)
+# (these cases test the preparation with the build paused throughout: the overlap, the default for a dependency
+# package, has its own test, `midbuild_overlap.sh`)
+export PAPERLEAN_MIDBUILD_OVERLAP=0
 
 ROOT="$(cd "$TMP_DIR" && pwd -P)"
 WS="$ROOT/ws"

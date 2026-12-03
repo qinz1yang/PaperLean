@@ -125,9 +125,9 @@ run_meta do
 @[csimp] theorem plainProject : plainSource = Packet.value := rfl
 @[macro_inline] def plainExpose (p : Packet) := plainSource p
 @[noinline] def plainUse (p : Packet) := plainExpose p
+-- Official Lean v4.36.0 does not call `observed` here either: only `5` is printed. (The rc3 code generator,
+-- official's and PaperLean 0.2.4's, printed `late replacement` first.)
 /--
-info: late replacement
----
 info: 5
 -/
 #guard_msgs in
@@ -186,5 +186,8 @@ def main : IO Unit := do
     LateProjection.direct ⟨5⟩, LateProjection.exposed ⟨5⟩, LateProjection.original ⟨5⟩,
     LateProjection.full ⟨5⟩, LateProjection.partialUse ⟨5⟩, LateProjection.afterFinalMacro 5,
     LateProjection.bareUse ⟨fun f => f 1⟩, LateProjection.notedUse ⟨fun f => f 1⟩]
-  unless results == [103, 102, 103, 5, 5, 5, 99, 99, 101, 100, 15, 17, 15, 15, 25, 17, 17, 17, 13, 13] do
+  IO.println results
+  -- The choices of official Lean v4.36.0 (v023_csimp_native.sh also builds this file with official Lean and compares).
+  -- Those of official rc3 and PaperLean 0.2.4 were [103, 102, 103, 5, 5, 5, 99, 99, 101, 100, 15, 17, 15, 15, 25, 17, 17, 17, 13, 13].
+  unless results == [104, 104, 104, 99, 99, 99, 99, 99, 104, 104, 5, 7, 5, 5, 25, 5, 5, 5, 5, 5] do
     throw <| IO.userError s!"unexpected CSimp implementations: {results}"

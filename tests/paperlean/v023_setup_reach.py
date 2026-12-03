@@ -10,14 +10,14 @@ def section(start, end):
     a = source.index(start)
     return source[a:source.index(end, a)]
 
-types = section('structure Entry where', 'private initialize headerParser')
-state = section('structure State where', 'private initialize standalone')
-drain = section('private def State.drain', '-- Write the complete contents')
-helpers = section('private def publishBytes', '/-- Encode the fast v1 layout')
-algorithm = section('private def commitRow', 'private def indexForCore')
+types = section('structure Entry where', 'initialize headerParser')
+state = section('structure State where', 'initialize standalone')
+drain = section('def State.drain', '-- Write the complete contents')
+helpers = section('def publishBytes', '/-- Encode the fast v1 layout')
+algorithm = section('def commitRow', 'def indexForCore')
 edge = '      let (imp, localImp) := row.imports[next]!'
 assert algorithm.count(edge) == 1, 'update resolver edge instrumentation'
-algorithm = algorithm.replace('private def resolve (writer', 'private def resolve (visits : IO.Ref Nat) (writer')
+algorithm = algorithm.replace('def resolve (writer', 'def resolve (visits : IO.Ref Nat) (writer')
 algorithm = algorithm.replace(edge, '      visits.modify (· + 1)\n' + edge)
 
 tests = r'''

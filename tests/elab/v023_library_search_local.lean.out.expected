@@ -1,0 +1,7 @@
+query 0: v023LocalStar 1 times; the earlier entries in the same order: none
+query 1: v023LocalStar 2 times; the earlier entries in the same order: some (true)
+query 2: v023LocalStar 3 times; the earlier entries in the same order: some (true)
+query 3: v023LocalStar 4 times; the earlier entries in the same order: some (true)
+new local theorem present: true
+after backtracking, the theorem is listed: true
+concurrent queries finished

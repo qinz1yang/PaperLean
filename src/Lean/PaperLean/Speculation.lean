@@ -40,9 +40,16 @@ namespace Lean.PaperLean.Speculation
 
 /-- Whether this `lean` reuses results: a `paperlean` command asked for it (`PAPERLEAN_REUSE=1`, which
 `Lake.PaperLean.BuildEnv.leanEnv` sets for the `lean` processes of its builds), and not
-`PAPERLEAN_EXACT`. -/
+`PAPERLEAN_EXACT`.
+
+Off in PaperLean on Lean v4.36.0, whatever is asked: v4.36.0's typeclass resolution keeps a cache of
+results across commands in the environment (`Lean.Environment.synthCache`), checked against the
+dependencies it records while a search runs (`Lean.Core.State.recordedDeps`). A reuse leaves out the
+search, so it would also leave out what the search records there and in the cache, which the
+recordings of `Lean.PaperLean.EnvDeps` do not cover; until they do, Lean's own elaboration runs. -/
 builtin_initialize reuse : Bool ← do
-  return (← IO.getEnv "PAPERLEAN_REUSE") == some "1" && (← IO.getEnv "PAPERLEAN_EXACT").isNone
+  let _asked := (← IO.getEnv "PAPERLEAN_REUSE") == some "1" && (← IO.getEnv "PAPERLEAN_EXACT").isNone
+  return false
 
 /-- Whether each reuse is also compared with Lean's own elaboration (`PAPERLEAN_REUSE_ORACLE`, for
 testing). -/

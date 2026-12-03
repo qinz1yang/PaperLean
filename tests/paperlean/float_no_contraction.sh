@@ -7,9 +7,9 @@
 # (`-ffp-contract=off`). With
 # a = 1 + 2^-27 and c = -(1 + 2^-26), a * a + c is 0 when rounded twice and 2^-54 when fused. Interpreted
 # (`#eval`), through compiled library functions, and in an executable compiled by `leanc`, the output must
-# equal official Lean 4.35.0-rc3's.
-OFFICIAL=${OFFICIAL_LEAN_TOOLCHAIN:-$HOME/.elan/toolchains/leanprover--lean4---v4.35.0-rc3}
-[ -x "$OFFICIAL/bin/lean" ] || fail "official Lean 4.35.0-rc3 is not at $OFFICIAL (set OFFICIAL_LEAN_TOOLCHAIN to where it is)"
+# equal official Lean v4.36.0's.
+OFFICIAL=${OFFICIAL_LEAN_TOOLCHAIN:-$HOME/.elan/toolchains/leanprover--lean4---v4.36.0}
+[ -x "$OFFICIAL/bin/lean" ] || fail "official Lean v4.36.0 is not at $OFFICIAL (set OFFICIAL_LEAN_TOOLCHAIN to where it is)"
 cd "$TMP_DIR"
 cat > F.lean <<'END'
 @[noinline] def mulAdd (x y z : Float) : Float := x * y + z

@@ -3,15 +3,15 @@
 #
 # Tests that files that see the specializations of imported modules, non-module files and `module`s
 # with `import all`, do not import a PaperLean-only specialization and that the C they generate
-# refers only to symbols official Lean 4.35.0-rc3 has:
+# refers only to symbols official Lean v4.36.0 has:
 # - the compiler's cache of specializations (`official_code.lean`) has no PaperLean-only upstream
 #   specialization name (the O13 regression list below is the current boundary);
 # - the C code of such files, with specializations that the cache has, declares only external `l_`
 #   symbols official Lean exports; the messages are identical.
 # It needs official Lean, at `$OFFICIAL_LEAN_TOOLCHAIN` or elan's, and fails without it.
-OFFICIAL=${OFFICIAL_LEAN_TOOLCHAIN:-$HOME/.elan/toolchains/leanprover--lean4---v4.35.0-rc3}
+OFFICIAL=${OFFICIAL_LEAN_TOOLCHAIN:-$HOME/.elan/toolchains/leanprover--lean4---v4.36.0}
 [ -x "$OFFICIAL/bin/lean" ] ||
-  fail "official Lean 4.35.0-rc3 is not at $OFFICIAL (set OFFICIAL_LEAN_TOOLCHAIN to where it is)"
+  fail "official Lean v4.36.0 is not at $OFFICIAL (set OFFICIAL_LEAN_TOOLCHAIN to where it is)"
 # (the ABI contract: no PaperLean-only specialization name may enter the imported cache, and every
 # external symbol the C code declares must exist in official Lean's libraries; which official-only
 # specialization PaperLean chooses not to reuse is an implementation choice)

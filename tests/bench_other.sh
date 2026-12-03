@@ -9,7 +9,7 @@ set -euo pipefail
 # The radar environment variables must be provided.
 # See also the https://github.com/leanprover/radar readme.
 
-LLVM_RELEASE=23.1.0
+LLVM_RELEASE=23.1.1
 LLVM_TARBALL="$RADAR_CACHE/llvm/$LLVM_RELEASE.tar.zst"
 
 if [ ! -f "$LLVM_TARBALL" ] || [ ! -s "$LLVM_TARBALL" ]; then

@@ -399,10 +399,10 @@ private inductive ArrowPropResult where
     and `inferType` must be used.
     -/ undef
   | /--
-    The resulting type is a de-Bruijn variable with index `idx`.
-    The index is used to check the type of the corresponding binder.
+    The resulting type is of the form `x a_1 ... a_numArgs` where `x` is the de-Bruijn variable with
+    index `idx`. The index is used to check the type of the corresponding binder.
     -/
-    bvar (idx : Nat)
+    bvar (idx : Nat) (numArgs : Nat)
 
 /-- Converts a `LBool` into an `ArrowPropResult`. -/
 private def toArrowPropResult : LBool → ArrowPropResult
@@ -428,28 +428,42 @@ term `1 + 1` is a proof. The function `isArrowProposition type 6` is invoked whe
 ```
 It is the type of `HAdd.hAdd`.
 Note that the resulting type is a de Bruijn variable.
+The de Bruijn variable may also be applied to arguments. For example, the type of a `match`
+auxiliary function, `casesOn`, or `brecOn` is of the form
+```
+{motive : Nat → Sort u} → (t : Nat) → ... → motive t
+```
+In this case, the sort of the resulting type is the codomain of the binder type of `motive`.
 -/
 private def isArrowProposition' : Expr → Nat → MetaM ArrowPropResult
   | .forallE _ t b _, n+1 => return processResult (← isArrowProposition' b n) t
   | .letE _ t _ b _,  n   => return processResult (← isArrowProposition' b n) t
   | .mdata _ e,       n   => isArrowProposition' e n
-  | .bvar idx,        0   => return .bvar idx
-  | type,             0   => return toArrowPropResult (← isPropQuick type)
+  | .bvar idx,        0   => return .bvar idx 0
+  | type,             0   =>
+    match type.getAppFn with
+    | .bvar idx => return .bvar idx type.getAppNumArgs
+    | _         => return toArrowPropResult (← isPropQuick type)
   | _,                _   => return .undef
 where
   /-- Auxiliary function for processing the result for the binders `forallE` and `letE`. -/
   processResult (r : ArrowPropResult) (binderType : Expr) : ArrowPropResult :=
     match r with
-    | .bvar 0       => checkProp binderType
-    | .bvar (idx+1) => .bvar idx
-    | r             => r
+    | .bvar 0       numArgs => checkProp binderType numArgs
+    | .bvar (idx+1) numArgs => .bvar idx numArgs
+    | r                     => r
 
-  /-- Returns `.true` if `e` is `Prop`, `.false` if it is `Type _`, and `.undef` otherwise. -/
-  checkProp : (e : Expr) → ArrowPropResult
-    | .sort u => if u.isNeverZero then .false else if u.isZero then .true else .undef
+  /--
+  Returns `.true` if `e` is of the form `A_1 → ... → A_numArgs → Prop`, `.false` if it is of the form
+  `A_1 → ... → A_numArgs → Type _`, and `.undef` otherwise.
+  -/
+  checkProp : (e : Expr) → (numArgs : Nat) → ArrowPropResult
+    | .sort u,          0   => if u.isNeverZero then .false else if u.isZero then .true else .undef
+    | .forallE _ _ b _, n+1 => checkProp b n
+    | .mdata _ e,       n   => checkProp e n
     /- `outParam` is used in many polymorphic functions in Lean. -/
-    | .app (.const ``outParam _) a => checkProp a
-    | _ => .undef
+    | .app (.const ``outParam _) a, n => checkProp a n
+    | _,                _   => .undef
 
 /--
 `isArrowProposition type n` is an "approximate" predicate which returns `LBool.true`
@@ -519,13 +533,18 @@ private partial def isArrowPropositionRaw' (env : Environment) : Expr → Nat �
   | .forallE _ t b _, n+1 => processResult (isArrowPropositionRaw' env b n) t
   | .letE _ t _ b _,  n   => processResult (isArrowPropositionRaw' env b n) t
   | .mdata _ e,       n   => isArrowPropositionRaw' env e n
-  | .bvar idx,        0   => some (.bvar idx)
-  | type,             0   => toArrowPropResult <$> isPropQuickRaw env type
+  | .bvar idx,        0   => some (.bvar idx 0)
+  | type,             0   =>
+    -- (as `isArrowProposition'`: a de Bruijn variable applied to arguments, e.g. a `motive`)
+    match type.getAppFn with
+    | .bvar idx => some (.bvar idx type.getAppNumArgs)
+    | _         => toArrowPropResult <$> isPropQuickRaw env type
   | _,                _   => some .undef
 where
   processResult : Option ArrowPropResult → Expr → Option ArrowPropResult
-    -- (`checkProp` is `undef` for a sort whose level decides nothing yet)
-    | some (.bvar 0), t => match isArrowProposition'.checkProp t with
+    -- (`checkProp` is `undef` for a sort whose level decides nothing yet: Lean's check decides it on
+    -- the instantiated type)
+    | some (.bvar 0 numArgs), t => match isArrowProposition'.checkProp t numArgs with
       | .undef => none
       | r => some r
     | some r, t => some (isArrowProposition'.processResult r t)

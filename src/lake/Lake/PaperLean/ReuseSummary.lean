@@ -22,13 +22,13 @@ namespace Lake.PaperLean.ReuseSummary
 def maxReasons := 10
 def maxLocations := 3
 
-private structure Reason where
+structure Reason where
   text : String
   total : Nat := 0
   /-- The count in a module, with the file and the position of its first. -/
   places : Array (Nat × String) := #[]
 
-private def addReason (rs : Array Reason) (text : String) (n : Nat) (place : String) : Array Reason :=
+def addReason (rs : Array Reason) (text : String) (n : Nat) (place : String) : Array Reason :=
   match rs.findIdx? (·.text == text) with
   | some i => rs.modify i fun r => { r with total := r.total + n, places := r.places.push (n, place) }
   | none => rs.push { text, total := n, places := #[(n, place)] }
@@ -36,7 +36,7 @@ private def addReason (rs : Array Reason) (text : String) (n : Nat) (place : Str
 /-- The reasons of the field `field` of a line, of the module `file`, added to `rs`, for the kind of
 reuse `kind`, and the number of computations that it says were left out of reuse altogether. What a
 reuse does not refuse is no reason here. -/
-private def addField (rs : Array Reason) (kind file field : String) : Array Reason × Nat := Id.run do
+def addField (rs : Array Reason) (kind file field : String) : Array Reason × Nat := Id.run do
   let mut rs := rs
   let mut excluded := 0
   for part in field.splitOn " | " do
