@@ -108,7 +108,7 @@ jobs:
           # the host compiler's runtime libraries from the pinned shell, as the x86-64 release build does
           cp -d "$GCC_LIB"/lib/libatomic.so* "$ZLIB"/lib/libz.so* llvm-host/lib/
           for c in llvm-host/bin/clang++ stage1/bin/clang; do
-            if ldd "$c" | grep -q 'not found'; then ldd "$c"; exit 1; fi
+            if [[ $(ldd "$c") == *"not found"* ]]; then ldd "$c"; exit 1; fi
           done
           cp -r stage1 stage2
           cp -r stage1 stage3
@@ -165,9 +165,14 @@ jobs:
           if [[ $VARIANT == pgo ]]; then
             for a in "$T"/lib/lean/*.a "$T"/lib/*.a; do
               [ -f "$a" ] || continue
-              if "$B/llvm-host/bin/llvm-readelf" -S --wide "$a" | grep -q '\.llvm\.lto'; then
+              # (the section list is read whole: `| grep -q` would end the reader early, and under pipefail
+              # its broken pipe would read as "no bitcode")
+              sections=$("$B/llvm-host/bin/llvm-readelf" -S --wide "$a")
+              if grep -q '\.llvm\.lto' <<< "$sections"; then
                 "$B/llvm-host/bin/llvm-objcopy" --remove-section=.llvm.lto "$a"
-                if "$B/llvm-host/bin/llvm-readelf" -S --wide "$a" | grep -q '\.llvm\.lto'; then echo "bitcode left in $a"; exit 1; fi
+                sections=$("$B/llvm-host/bin/llvm-readelf" -S --wide "$a")
+                if grep -q '\.llvm\.lto' <<< "$sections"; then echo "bitcode left in $a"; exit 1; fi
+                echo "dropped the bitcode of ${a#$T/}"
               fi
             done
           fi
@@ -178,36 +183,53 @@ jobs:
       - name: Profile use
         if: matrix.variant == 'pgo'
         run: |
-          python3 -I - "$R" >> "$GITHUB_STEP_SUMMARY" <<'EOF'
-          import re, sys
-          R = sys.argv[1]
-          src, st2 = f"{R}/src/", f"{R}/build/stage2/"
-          rows = {"C++ (src/)": [0, 0, set()], "generated C (stage 2)": [0, 0, set()]}
-          pat = re.compile(r"warning: (\S+?): (?:no profile data available for function|function control flow change detected \(hash mismatch\)) ")
-          for log in (f"{R}/logs/build-stage1.log", f"{R}/logs/build-stage2.log"):
-              for line in open(log, errors="replace"):
-                  m = pat.search(line)
-                  if not m:
-                      continue
-                  f = m.group(1)
-                  key = "C++ (src/)" if f.startswith(src) and f.endswith(".cpp") else "generated C (stage 2)" if f.startswith(st2) else None
-                  if key is None:
-                      continue
-                  row = rows[key]
-                  if "hash mismatch" in line:
-                      row[1] += 1
+          python3 -I - "$R" "$B/llvm/bin/llvm-profdata" >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          import os, re, subprocess, sys
+          R, profdata = sys.argv[1], sys.argv[2]
+          missing = re.compile(r"warning: (\S+?): no profile data available for function ")
+          mismatch = re.compile(r"warning: (\S+?): function control flow change detected \(hash mismatch\) ")
+          print("### Profile use\n")
+          print("| build log | functions without profile data | hash mismatches | files with either (C++ / C) |")
+          print("|---|---|---|---|")
+          samples = []
+          for stage in ("stage1", "stage2"):
+              n_missing = n_mismatch = 0
+              files = set()
+              for line in open(f"{R}/logs/build-{stage}.log", errors="replace"):
+                  m = missing.search(line)
+                  if m:
+                      n_missing += 1
                   else:
-                      row[0] += 1
-                  row[2].add(f)
-          print("### Profile use\n\n| files | functions without profile data | hash mismatches | files with either |\n|---|---|---|---|")
-          for k, (missing, mismatch, files) in rows.items():
-              print(f"| {k} | {missing} | {mismatch} | {len(files)} |")
-          for log in ("stage1", "stage2"):
-              n = sum("[-Wbackend-plugin]" in line for line in open(f"{R}/logs/build-{log}.log", errors="replace"))
-              print(f"- {n} profile warnings in the {log} build log")
-          print("\nThe x86-64 release build reported 23 (C++) and 202 (generated C) functions without data and one mismatch (`_lean_main`).\n")
+                      m = mismatch.search(line)
+                      if not m:
+                          continue
+                      n_mismatch += 1
+                  files.add(m.group(1))
+                  if stage == "stage2" and len(samples) < 8:
+                      samples.append(line.strip()[:200])
+              cpp = sum(f.endswith(".cpp") for f in files)
+              print(f"| {stage} | {n_missing} | {n_mismatch} | {len(files)} ({cpp} / {len(files) - cpp}) |")
+          if os.path.exists(profdata):
+              out = subprocess.run([profdata, "show", f"{R}/profile.profdata"], capture_output=True, text=True).stdout
+              print("\nThe profile: " + "; ".join(l.strip() for l in out.splitlines() if l.startswith("Total")))
+          print("\nThe shipped toolchain is stage 2; stage 1 is the compiler that builds it.")
+          print("\nFirst warnings of the stage 2 log:\n\n```\n" + "\n".join(samples) + "\n```")
           EOF
           cat "$GITHUB_STEP_SUMMARY"
+      - name: Pack the build logs
+        if: always()
+        shell: bash -euxo pipefail {0}
+        run: |
+          mkdir -p "$R/logpack"
+          tar -C "$R" -cf - logs | zstd -q -T0 -19 -o "$R/logpack/logs-$VARIANT.tar.zst"
+      - name: Upload the build logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: logs-${{ matrix.variant }}
+          path: /srv/b/rel-pgo/logpack/*
+          compression-level: 0
+          retention-days: 30
       - name: Package
         shell: bash -euxo pipefail {0}
         run: |
@@ -220,18 +242,19 @@ jobs:
           done
           # the pinned runtimes copied from the build shell keep its /nix/store search path: drop it
           for f in "$T"/lib/libatomic.so* "$T"/lib/libgcc_s.so* "$T"/lib/libz.so*; do
-            if [ -f "$f" ] && [ ! -L "$f" ] && readelf -d "$f" | grep -qE '(RPATH|RUNPATH).*/nix/store'; then
+            if [ -f "$f" ] && [ ! -L "$f" ] && [[ $(readelf -d "$f") =~ (RPATH|RUNPATH).*/nix/store ]]; then
               patchelf --remove-rpath "$f"
             fi
           done
           find "$T" -type f | while read -r f; do
-            if file "$f" | grep -q ELF && readelf -d "$f" 2>/dev/null | grep -qE '(RPATH|RUNPATH).*/nix/store'; then
-              echo "::warning::search path into /nix/store: ${f#$T/}"
+            if [[ $(file -b "$f") == ELF* ]]; then
+              if [[ $(readelf -d "$f" 2>/dev/null) =~ (RPATH|RUNPATH).*/nix/store ]]; then
+                echo "::warning::search path into /nix/store: ${f#$T/}"
+              fi
+              readelf -V "$f" >> "$R/logs/versions.txt"
             fi
           done
-          find "$T" -type f | while read -r f; do
-            if file "$f" | grep -q ELF; then readelf -V "$f"; fi
-          done | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 > "$R/logs/glibc-floor"
+          grep -o 'GLIBC_[0-9.]*' "$R/logs/versions.txt" | sort -uV | tail -1 > "$R/logs/glibc-floor"
           chmod -R go-w "$T"
           mkdir "$R/pack"
           tar --format=posix --no-xattrs --no-acls --no-selinux --numeric-owner --owner=0 --group=0 \
