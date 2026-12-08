@@ -1,0 +1,298 @@
+# Builds the PaperLean toolchain of a release tag for Linux aarch64 on a hosted arm64 runner, in the flake's
+# `oldGlibcAArch` shell (an old glibc, so the toolchain runs on older distributions), with the bundled lean-llvm
+# (`script/prepare-llvm-linux.sh`), from the tree `script/paperlean-export-source.sh` exports
+# (`CHECK_OLEAN_VERSION=ON`, githash of the upstream release), the way the Linux x86-64 release is built:
+# stage 2 is shipped, with official Lean's checkers added to bin/.
+#
+# Two variants:
+# - pgo: ThinLTO and the release's merged PGO profile (.github/pgo), which was trained on the x86-64 build of the
+#   same source tree. IR PGO keys file-local functions by their source path, so the build uses the same absolute
+#   paths as that build (`R` below). No BOLT: its profile is tied to the x86-64 binary.
+# - plain: the same build without profile and LTO, for comparison.
+#
+# Each variant is uploaded as a workflow artifact holding `paperlean-v<VERSION>-linux_aarch64.tar.zst` (named
+# like a release asset) and its SHA256SUMS line. The tests run after the upload and do not hold it back.
+name: Linux aarch64 toolchain
+
+on:
+  push:
+    branches: [ci/linux-aarch64]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.sha }}
+
+env:
+  SOURCE_REF: v0.2.5-lean4.36.0
+  LLVM_URL: https://github.com/leanprover/lean-llvm/releases/download/23.1.1/lean-llvm-aarch64-linux-gnu.tar.zst
+  LLVM_SHA256: f34d733ffaa72a7411eea4c887546a5cddc798a960b45835857f24f17253c962
+  OFFICIAL_URL: https://github.com/leanprover/lean4/releases/download/v4.36.0/lean-4.36.0-linux_aarch64.tar.zst
+  OFFICIAL_SHA256: 35471998152191ef809418ce5bf61f8fc5f209e5e3be05b48bdc4949fdb3e726
+  # the decompressed .github/pgo/profile.profdata.zst
+  PROFILE_SHA256: c9f8a54f972708091bf90856dc373361653f7c33dfb7c08c094aef1376e0c42a
+
+jobs:
+  build:
+    name: ${{ matrix.variant }}
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [pgo, plain]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    defaults:
+      run:
+        shell: nix develop .#oldGlibcAArch -c bash -euxo pipefail {0}
+    env:
+      VARIANT: ${{ matrix.variant }}
+      R: /srv/b/rel-pgo
+      B: /srv/b/rel-pgo/build
+      NIX_BUILD_SHELL: bash
+    steps:
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
+        with:
+          summarize: false
+      - name: Checkout the release source
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.SOURCE_REF }}
+      - name: Checkout the profile
+        uses: actions/checkout@v6
+        with:
+          path: ci
+          sparse-checkout: .github/pgo
+      - name: Fetch the inputs
+        shell: bash -euxo pipefail {0}
+        run: |
+          df -h /
+          nproc
+          free -g
+          sudo apt-get update -q
+          sudo apt-get install -y -q zstd patchelf binutils file
+          sudo mkdir -p "$R"
+          sudo chown "$(id -u):$(id -g)" "$R"
+          mkdir "$R/logs" "$R/dl" "$R/official"
+          git log -1 --format='%H %s'
+          script/paperlean-export-source.sh HEAD "$R/src"
+          UPSTREAM=$(sed -n 's/^set(LEAN_UPSTREAM_GITHASH "\([0-9a-f]\{40\}\)".*/\1/p' "$R/src/src/CMakeLists.txt")
+          curl -fsSL -o "$R/dl/lean-llvm-aarch64-linux-gnu.tar.zst" "$LLVM_URL"
+          echo "$LLVM_SHA256  $R/dl/lean-llvm-aarch64-linux-gnu.tar.zst" | sha256sum -c
+          curl -fsSL -o "$R/dl/official.tar.zst" "$OFFICIAL_URL"
+          echo "$OFFICIAL_SHA256  $R/dl/official.tar.zst" | sha256sum -c
+          tar --zstd -xf "$R/dl/official.tar.zst" -C "$R/official" --strip-components=1
+          rm "$R/dl/official.tar.zst"
+          test "$("$R/official/bin/lean" --githash)" = "$UPSTREAM"
+          if [[ $VARIANT == pgo ]]; then
+            zstd -q -dc ci/.github/pgo/profile.profdata.zst > "$R/profile.profdata"
+            echo "$PROFILE_SHA256  $R/profile.profdata" | sha256sum -c
+          fi
+          {
+            echo "NAME=paperlean-v$(cat "$R/src/paperlean/VERSION")-linux_aarch64"
+            echo "UPSTREAM=$UPSTREAM"
+            echo "N=$(nproc)"
+          } >> "$GITHUB_ENV"
+      - name: Open Nix shell once
+        run: true
+      - name: Configure
+        run: |
+          mkdir "$B"
+          cd "$B"
+          prepare=$("$R/src/script/prepare-llvm-linux.sh" "$R/dl/lean-llvm-aarch64-linux-gnu.tar.zst")
+          eval "OPTIONS=($prepare)"
+          printf '%s\n' "${OPTIONS[@]}" > "$R/logs/prepare-options.txt"
+          unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT
+          # the host compiler's runtime libraries from the pinned shell, as the x86-64 release build does
+          cp -d "$GCC_LIB"/lib/libatomic.so* "$ZLIB"/lib/libz.so* llvm-host/lib/
+          for c in llvm-host/bin/clang++ stage1/bin/clang; do
+            if ldd "$c" | grep -q 'not found'; then ldd "$c"; exit 1; fi
+          done
+          cp -r stage1 stage2
+          cp -r stage1 stage3
+          case $VARIANT in
+            plain)
+              compile_flags="-fmacro-prefix-map=$R/src/="
+              profile_link='' ;;
+            pgo)
+              # (`-mllvm -pgo-warn-missing-function` only reports functions without profile data, for the summary)
+              compile_flags="-fmacro-prefix-map=$R/src/= -fprofile-use=$R/profile.profdata -flto=thin -ffat-lto-objects -mllvm -pgo-warn-missing-function"
+              profile_link="-flto=thin -Wl,--fat-lto-objects -Wl,--thinlto-jobs=$N" ;;
+          esac
+          extra_link="-fuse-ld=lld -Wl,--threads=$N $profile_link"
+          platform_link=''
+          for o in "${OPTIONS[@]}"; do
+            case "$o" in -DLEANC_INTERNAL_LINKER_FLAGS=*) platform_link=${o#*=} ;; esac
+          done
+          [[ $platform_link == *ROOT* ]]
+          direct_link="${platform_link//ROOT/$B/stage1} $extra_link"
+          cmake -S "$R/src" -B "$B" --preset release "${OPTIONS[@]}" \
+            -DCMAKE_BUILD_TYPE=Release -DCHECK_OLEAN_VERSION=ON -DLEAN_VERSION_IS_RELEASE=1 \
+            -DSTRIP_BINARIES=OFF -DCCACHE=OFF -DSTAGE0_CCACHE=OFF -DUSE_LAKE=ON -DUSE_LAKE_CACHE=OFF \
+            -DLEAN_INSTALL_SUFFIX=-linux_aarch64 "-DLEAN_INSTALL_PREFIX=$R/inst" \
+            "-DLEAN_EXTRA_CXX_FLAGS=$compile_flags" "-DPAPERLEAN_STDLIB_CC_FLAGS=$compile_flags" \
+            "-DCMAKE_EXE_LINKER_FLAGS=$extra_link" "-DCMAKE_SHARED_LINKER_FLAGS=$direct_link" \
+            "-DPAPERLEAN_TOOLCHAIN_LINKER_FLAGS=$extra_link" -DLEAN_EXTRA_OPTS=-j1 -DGIT_EXECUTABLE=/usr/bin/git
+      - name: Build stage 1
+        timeout-minutes: 150
+        run: |
+          cd "$B"
+          export PAPERLEAN_CACHE_DIR=$R/cache-build CMAKE_BUILD_PARALLEL_LEVEL=$N
+          unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT
+          SECONDS=0
+          { make stage1-configure -j"$N" && make stage1 -j"$N"; } > "$R/logs/build-stage1.log" 2>&1 ||
+            { tail -150 "$R/logs/build-stage1.log"; exit 1; }
+          tail -5 "$R/logs/build-stage1.log"
+          echo "stage 1 built in $((SECONDS / 60)) min" | tee -a "$R/logs/times.txt"
+      - name: Build stage 2
+        timeout-minutes: 150
+        run: |
+          cd "$B"
+          export PAPERLEAN_CACHE_DIR=$R/cache-build CMAKE_BUILD_PARALLEL_LEVEL=$N
+          unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT
+          SECONDS=0
+          make stage2 -j"$N" > "$R/logs/build-stage2.log" 2>&1 || { tail -150 "$R/logs/build-stage2.log"; exit 1; }
+          tail -5 "$R/logs/build-stage2.log"
+          echo "stage 2 built in $((SECONDS / 60)) min" | tee -a "$R/logs/times.txt"
+      - name: Install stage 2
+        run: |
+          make -C "$B/stage2" install -j"$N" > "$R/logs/install.log" 2>&1 || { tail -80 "$R/logs/install.log"; exit 1; }
+          mv "$R"/inst/lean-*-linux_aarch64 "$R/inst/$NAME"
+          T=$R/inst/$NAME
+          # the archives' fat LTO objects: drop their bitcode, as the x86-64 release does
+          if [[ $VARIANT == pgo ]]; then
+            for a in "$T"/lib/lean/*.a "$T"/lib/*.a; do
+              [ -f "$a" ] || continue
+              if "$B/llvm-host/bin/llvm-readelf" -S --wide "$a" | grep -q '\.llvm\.lto'; then
+                "$B/llvm-host/bin/llvm-objcopy" --remove-section=.llvm.lto "$a"
+                if "$B/llvm-host/bin/llvm-readelf" -S --wide "$a" | grep -q '\.llvm\.lto'; then echo "bitcode left in $a"; exit 1; fi
+              fi
+            done
+          fi
+          # build options must not reach the C compiler and linker flags the toolchain gives its users
+          printf "import Lean\n#eval Lean.versionString\n#eval Lean.githash\n#eval Lean.Compiler.FFI.getCFlags'\n#eval Lean.Compiler.FFI.getLinkerFlags' true\n#eval Lean.Compiler.FFI.getLinkerFlags' false\n" > "$R/flags.lean"
+          "$T/bin/lean" -j1 "$R/flags.lean" | tee "$R/logs/flags.out"
+          if grep -qE 'profile|lto|emit-relocs|--threads' "$R/logs/flags.out"; then echo "build options leaked"; exit 1; fi
+      - name: Profile use
+        if: matrix.variant == 'pgo'
+        run: |
+          python3 -I - "$R" >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          import re, sys
+          R = sys.argv[1]
+          src, st2 = f"{R}/src/", f"{R}/build/stage2/"
+          rows = {"C++ (src/)": [0, 0, set()], "generated C (stage 2)": [0, 0, set()]}
+          pat = re.compile(r"warning: (\S+?): (?:no profile data available for function|function control flow change detected \(hash mismatch\)) ")
+          for log in (f"{R}/logs/build-stage1.log", f"{R}/logs/build-stage2.log"):
+              for line in open(log, errors="replace"):
+                  m = pat.search(line)
+                  if not m:
+                      continue
+                  f = m.group(1)
+                  key = "C++ (src/)" if f.startswith(src) and f.endswith(".cpp") else "generated C (stage 2)" if f.startswith(st2) else None
+                  if key is None:
+                      continue
+                  row = rows[key]
+                  if "hash mismatch" in line:
+                      row[1] += 1
+                  else:
+                      row[0] += 1
+                  row[2].add(f)
+          print("### Profile use\n\n| files | functions without profile data | hash mismatches | files with either |\n|---|---|---|---|")
+          for k, (missing, mismatch, files) in rows.items():
+              print(f"| {k} | {missing} | {mismatch} | {len(files)} |")
+          for log in ("stage1", "stage2"):
+              n = sum("[-Wbackend-plugin]" in line for line in open(f"{R}/logs/build-{log}.log", errors="replace"))
+              print(f"- {n} profile warnings in the {log} build log")
+          print("\nThe x86-64 release build reported 23 (C++) and 202 (generated C) functions without data and one mismatch (`_lean_main`).\n")
+          EOF
+          cat "$GITHUB_STEP_SUMMARY"
+      - name: Package
+        shell: bash -euxo pipefail {0}
+        run: |
+          T=$R/inst/$NAME
+          # official Lean v4.36.0's checkers, as the x86-64 release ships them
+          for b in con-leche con-ron lean4lean nanoda_bin leanchecker-paranoid; do
+            test -f "$R/official/bin/$b"
+            test ! -e "$T/bin/$b"
+            install -m 0755 "$R/official/bin/$b" "$T/bin/$b"
+          done
+          # the pinned runtimes copied from the build shell keep its /nix/store search path: drop it
+          for f in "$T"/lib/libatomic.so* "$T"/lib/libgcc_s.so* "$T"/lib/libz.so*; do
+            if [ -f "$f" ] && [ ! -L "$f" ] && readelf -d "$f" | grep -qE '(RPATH|RUNPATH).*/nix/store'; then
+              patchelf --remove-rpath "$f"
+            fi
+          done
+          find "$T" -type f | while read -r f; do
+            if file "$f" | grep -q ELF && readelf -d "$f" 2>/dev/null | grep -qE '(RPATH|RUNPATH).*/nix/store'; then
+              echo "::warning::search path into /nix/store: ${f#$T/}"
+            fi
+          done
+          find "$T" -type f | while read -r f; do
+            if file "$f" | grep -q ELF; then readelf -V "$f"; fi
+          done | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 > "$R/logs/glibc-floor"
+          chmod -R go-w "$T"
+          mkdir "$R/pack"
+          tar --format=posix --no-xattrs --no-acls --no-selinux --numeric-owner --owner=0 --group=0 \
+            --pax-option=delete=atime,delete=ctime -C "$R/inst" -cf - "$NAME" |
+            zstd -q -T0 -19 -o "$R/pack/$NAME.tar.zst"
+          test "$(zstd -q -dc "$R/pack/$NAME.tar.zst" | tar -tf - | cut -d/ -f1 | sort -u)" = "$NAME"
+          cd "$R/pack"
+          sha256sum "$NAME.tar.zst" | tee SHA256SUMS
+          {
+            echo "### $NAME ($VARIANT)"
+            echo
+            echo "- source: \`$(cat "$R/src/PAPERLEAN_COMMIT")\` ($SOURCE_REF), githash \`$UPSTREAM\`"
+            echo "- $(paste -sd ';' "$R/logs/times.txt")"
+            echo "- newest glibc symbol needed: \`$(cat "$R/logs/glibc-floor")\`"
+            echo "- \`$(cat SHA256SUMS)\`, $(du -h "$NAME.tar.zst" | cut -f1)"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Smoke test the packed toolchain
+        shell: bash -euxo pipefail {0}
+        run: |
+          mkdir "$RUNNER_TEMP/smoke"
+          cd "$RUNNER_TEMP/smoke"
+          zstd -q -dc "$R/pack/$NAME.tar.zst" | tar -xf -
+          T=$RUNNER_TEMP/smoke/$NAME
+          "$T/bin/lean" --version
+          test "$("$T/bin/lean" --githash)" = "$UPSTREAM"
+          "$T/bin/paperlean" --version
+          printf 'def main : IO Unit := IO.println "hello from PaperLean"\n' > Main.lean
+          "$T/bin/lean" -c Main.c Main.lean
+          "$T/bin/leanc" Main.c -o main
+          ./main
+          PATH="$T/bin:$PATH" lake new demo
+          cd demo
+          PATH="$T/bin:$PATH" lake build
+          PATH="$T/bin:$PATH" lake exe demo
+      - name: Upload the toolchain
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.NAME }}-${{ matrix.variant }}
+          path: /srv/b/rel-pgo/pack/*
+          compression-level: 0
+          retention-days: 30
+      # The tests run on stage 2 as the x86-64 release runs them: without the shell's CC/CXX (PaperLean refuses
+      # them as native inputs it cannot pin), with official v4.36.0 for the compatibility tests, and without
+      # lint.py (it needs the commit's git metadata) and the three tests whose C fixtures need the toolchain's
+      # own compiler environment.
+      - name: Test PaperLean
+        continue-on-error: true
+        timeout-minutes: 90
+        run: |
+          cd "$B/stage2"
+          unset CC CXX
+          export OFFICIAL_LEAN_TOOLCHAIN=$R/official
+          umask 022
+          ctest -j"$N" -R '^paperlean/' -E '^paperlean/(v023_output_cancel|v023_proof_budget|v023_uv_abi)\.sh$' \
+            --output-on-failure --timeout 3600
+      - name: Test Lean
+        continue-on-error: true
+        timeout-minutes: 90
+        run: |
+          cd "$B/stage2"
+          unset CC CXX
+          export OFFICIAL_LEAN_TOOLCHAIN=$R/official
+          umask 022
+          ctest -j"$N" -E '^paperlean/|^lint\.py$' --output-on-failure --timeout 3600
