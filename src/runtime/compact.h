@@ -40,9 +40,18 @@ struct region_view {
 
 class LEAN_EXPORT object_compactor {
     struct max_sharing_table;
-    friend struct max_sharing_hash;
-    friend struct max_sharing_eq;
-    lean::unordered_map<object*, object_offset, std::hash<object*>, std::equal_to<object*>> m_obj_table;
+    // PaperLean: the pointer table (source object -> offset) is an open-addressing table (linear probing,
+    // power-of-two capacity, at most half full) instead of a node-based `unordered_map`: one array instead of one
+    // heap node per compacted object, and no per-node free when the compactor dies. Its contents are the same
+    // (insert-if-absent), so the output bytes are the same.
+    struct obj_entry { object * m_key; object_offset m_val; };
+    obj_entry * m_obj_table = nullptr;
+    size_t m_obj_mask = 0;
+    size_t m_obj_count = 0;
+    unsigned m_obj_shift = 0;
+    bool obj_find(object * o, object_offset & r) const;
+    void obj_insert(object * o, object_offset off);
+    void obj_grow();
     std::unique_ptr<max_sharing_table> m_max_sharing_table;
     // Scratch stack of child offsets, to avoid repeated stack allocs during recursion
     std::vector<object_offset> m_tmp;

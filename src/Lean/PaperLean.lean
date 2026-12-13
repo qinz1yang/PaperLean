@@ -8,6 +8,7 @@ prelude
 public import Lean.PaperLean.Base
 public import Lean.PaperLean.EnvDeps
 public import Lean.PaperLean.GraphDiff
+public import Lean.PaperLean.Heartbeats
 public import Lean.PaperLean.OLeanPack
 public import Lean.PaperLean.Import
 public import Lean.PaperLean.ImportState

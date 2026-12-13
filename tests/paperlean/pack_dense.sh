@@ -18,7 +18,10 @@ ROOT="$TMP_DIR/lib"
 cat > "$TMP_DIR/pack.lean" <<'EOF'
 import Lean.PaperLean.OLeanPack
 def main (args : List String) : IO Unit := do
-  let n ← Lean.PaperLean.OLeanPack.create #[args[1]!] args[0]!
+  let baseAddr : USize := match args[2]? with
+    | some s => s.toNat!.toUSize
+    | none => 0x200000000000
+  let n ← Lean.PaperLean.OLeanPack.create #[args[1]!] args[0]! (baseAddr := baseAddr)
   IO.println s!"packed: {decide (n > 0)}"
 EOF
 capture lean --run "$TMP_DIR/pack.lean" "$TMP_DIR/init.paperlean" "$ROOT"
@@ -66,6 +69,51 @@ $DIFF -- "$TMP_DIR/plain.out" "$TMP_DIR/packed.out" || fail "output differs when
 capture env LEAN_PATH="$ROOT" LEAN_OLEAN_PACK="$TMP_DIR/init.paperlean" PAPERLEAN_IMPORT=check lean "$TMP_DIR/test.lean"
 check_out_contains "Nat.add_comm"
 $DIFF -- "$TMP_DIR/plain.out" "$CAPTURED.out.produced" || fail "PAPERLEAN_IMPORT=check differs from the plain import"
+
+# Cross-pack regression: two separate packs where PkgB imports PkgA (so PkgA's Name appears both as
+# a dense-area `name_copy` in PkgB's pack and as an original region object in PkgA's pack).
+# Previously `PAPERLEAN_IMPORT=check` failed with "pointer is already matched with a different object".
+MP="$TMP_DIR/multipack"
+mkdir -p "$MP/src/PkgA" "$MP/src/PkgB" "$MP/libA/PkgA" "$MP/libB/PkgB"
+cat > "$MP/src/PkgA/Base.lean" <<'EOF'
+def pkgAVal : Nat := 42
+EOF
+cat > "$MP/src/PkgA/Sub.lean" <<'EOF'
+import PkgA.Base
+def pkgASub : Nat := pkgAVal + 1
+EOF
+cat > "$MP/src/PkgB/Mid.lean" <<'EOF'
+import PkgA.Base
+import PkgA.Sub
+def pkgBMid : Nat := pkgAVal + pkgASub
+EOF
+cat > "$MP/src/PkgB/Top.lean" <<'EOF'
+import PkgA.Sub
+import PkgB.Mid
+def pkgBTop : Nat := pkgASub + pkgBMid
+EOF
+env LEAN_PATH="$MP/libA:$ROOT" lean -R "$MP/src" -o "$MP/libA/PkgA/Base.olean" "$MP/src/PkgA/Base.lean" || fail "build PkgA.Base"
+env LEAN_PATH="$MP/libA:$ROOT" lean -R "$MP/src" -o "$MP/libA/PkgA/Sub.olean" "$MP/src/PkgA/Sub.lean" || fail "build PkgA.Sub"
+env LEAN_PATH="$MP/libB:$MP/libA:$ROOT" lean -R "$MP/src" -o "$MP/libB/PkgB/Mid.olean" "$MP/src/PkgB/Mid.lean" || fail "build PkgB.Mid"
+env LEAN_PATH="$MP/libB:$MP/libA:$ROOT" lean -R "$MP/src" -o "$MP/libB/PkgB/Top.olean" "$MP/src/PkgB/Top.lean" || fail "build PkgB.Top"
+capture lean --run "$TMP_DIR/pack.lean" "$MP/a.paperlean" "$MP/libA" 36283883716608
+check_out_contains "packed: true"
+capture lean --run "$TMP_DIR/pack.lean" "$MP/b.paperlean" "$MP/libB" 37383395344384
+check_out_contains "packed: true"
+cat > "$MP/client.lean" <<'EOF'
+import PkgA.Base
+import PkgB.Top
+#eval pkgAVal + pkgBTop
+EOF
+MULTI_LP="$MP/libB:$MP/libA:$ROOT"
+MULTI_PACK="$MP/b.paperlean:$MP/a.paperlean:$TMP_DIR/init.paperlean"
+capture env LEAN_PATH="$MULTI_LP" lean "$MP/client.lean"
+cp "$CAPTURED.out.produced" "$MP/plain.out"
+capture env LEAN_PATH="$MULTI_LP" LEAN_OLEAN_PACK="$MULTI_PACK" PAPERLEAN_IMPORT=check PAPERLEAN_IMPORT_TIMING=1 lean "$MP/client.lean"
+check_out_contains "170"
+check_out_contains "paperlean-timing modules.fast"
+grep -v "^paperlean-" "$CAPTURED.out.produced" > "$MP/checked.out"
+$DIFF -- "$MP/plain.out" "$MP/checked.out" || fail "multi-pack PAPERLEAN_IMPORT=check output differs"
 
 # The dense copies do not make a changed file acceptable: the pack's own freshness check still
 # reads the file's identity.

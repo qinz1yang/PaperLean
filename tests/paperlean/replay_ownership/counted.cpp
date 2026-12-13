@@ -34,10 +34,11 @@ extern "C" LEAN_EXPORT uint8_t paperlean_test_replay_ownership(b_lean_obj_arg ex
     watching = true;
 
     // Releasing at import exit and rejecting a replay with a different initial state
-    // must each destroy the fresh result. An actual image must admit both launches.
-    lean_paperlean_prefetch_imported_state(ext, as, 1);
+    // must each destroy non-persistent results. (Persistent replays are built persistent
+    // directly in the worker thread to avoid a main-thread mark traversal.)
+    lean_paperlean_prefetch_imported_state(ext, as, 0);
     lean_paperlean_drop_prefetched_replays(lean_box(0));
-    lean_paperlean_prefetch_imported_state(ext, as, 1);
+    lean_paperlean_prefetch_imported_state(ext, as, 0);
     if (take_prefetched(ext, lean_box(0), as)) return 0;
     if (constructed != 2 || finalized != 2) {
         std::fprintf(stderr, "discarded: %u constructed, %u finalized\n", constructed.load(), finalized.load());
@@ -48,7 +49,7 @@ extern "C" LEAN_EXPORT uint8_t paperlean_test_replay_ownership(b_lean_obj_arg ex
         lean_paperlean_prefetch_imported_state(ext, as, persistent);
         object * r = take_prefetched(ext, initial.raw(), as);
         if (!r || lean_is_persistent(r) != persistent) return 0;
-        if (lean_ctor_num_objs(r) != 7 || lean_is_persistent(lean_ctor_get(r, 6)) != persistent) return 0;
+        if (lean_ctor_num_objs(r) != 7 || lean_is_persistent(lean_ctor_get(r, 0)) != persistent) return 0;
         lean_dec(r);
     }
     watching = false;

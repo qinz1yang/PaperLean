@@ -176,3 +176,40 @@ END
   capture env PAPERLEAN_ACCELERATE=1 lake lean "UseV$version.lean"
   printf '%s\n' "$version" | $DIFF -- - "$CAPTURED.out.produced" || fail "conflicting variable ran natively"
 done
+
+# N1 regression: replacing a cached `.o` under a newer key with a valid older `.o` (or a 0-byte `.o`)
+# and forcing relink must NOT produce the stale evaluated value; compileCached must detect the
+# mismatched/missing receipt digest, rebuild the unit, and link the verified object.
+N1_DIR="$TMP_DIR/n1"
+mkdir -p "$N1_DIR/dep" "$N1_DIR/ws" "$N1_DIR/cache"
+printf 'name = "dep"\n[[lean_lib]]\nname = "Dep"\n' > "$N1_DIR/dep/lakefile.toml"
+printf 'def doubleValue (v : Nat) : Nat := v * 2\n' > "$N1_DIR/dep/Dep.lean"
+printf 'name = "ws"\n[[require]]\nname = "dep"\npath = "../dep"\n[[lean_lib]]\nname = "App"\n' > "$N1_DIR/ws/lakefile.toml"
+printf 'import Dep\n#eval doubleValue 21\n' > "$N1_DIR/ws/Probe.lean"
+printf 'import Dep\ndef appVal := doubleValue 21\n' > "$N1_DIR/ws/App.lean"
+(cd "$N1_DIR/ws" && run env PAPERLEAN_CACHE_DIR="$N1_DIR/cache" lake build Dep)
+(cd "$N1_DIR/ws" && run env PAPERLEAN_CACHE_DIR="$N1_DIR/cache" lake paperlean prepare -j 1)
+OLD_OBJ=$(ls "$N1_DIR/cache"/prepared/*/objects/*.o | head -1)
+[ -f "$OLD_OBJ" ] || fail "N1: missing initial cached object"
+cp "$OLD_OBJ" "$N1_DIR/old_42.o"
+printf 'def doubleValue (v : Nat) : Nat := v * 3\n' > "$N1_DIR/dep/Dep.lean"
+(cd "$N1_DIR/ws" && run env PAPERLEAN_CACHE_DIR="$N1_DIR/cache" lake build Dep)
+(cd "$N1_DIR/ws" && run env PAPERLEAN_CACHE_DIR="$N1_DIR/cache" lake paperlean prepare -j 1)
+NEW_OBJ=$(for f in "$N1_DIR/cache"/prepared/*/objects/*.o; do if [ "$f" != "$OLD_OBJ" ]; then echo "$f"; fi; done | head -1)
+[ -f "$NEW_OBJ" ] || fail "N1: missing updated cached object"
+# Swap old 42 object bytes into NEW_OBJ and remove native dir to force relink
+rm -rf "$N1_DIR/cache"/prepared/*/native/dep-*
+cp "$N1_DIR/old_42.o" "$NEW_OBJ"
+(cd "$N1_DIR/ws" && run env PAPERLEAN_CACHE_DIR="$N1_DIR/cache" lake paperlean prepare -j 1)
+(cd "$N1_DIR/ws" && capture env PAPERLEAN_CACHE_DIR="$N1_DIR/cache" PAPERLEAN_IMPORT_TIMING=1 lake paperlean env --strict -- lean Probe.lean)
+check_out_contains "paperlean-timing native libs=1 modules=1 "
+{ grep -v "^paperlean-" "$CAPTURED.out.produced" || true; } | $DIFF -- <(printf '63\n') - ||
+  fail "N1 regression: stale cached .o bytes survived relink (got $(cat "$CAPTURED.out.produced"))"
+# Also test a zero-length corrupted object under the key
+rm -rf "$N1_DIR/cache"/prepared/*/native/dep-*
+: > "$NEW_OBJ"
+(cd "$N1_DIR/ws" && run env PAPERLEAN_CACHE_DIR="$N1_DIR/cache" lake paperlean prepare -j 1)
+(cd "$N1_DIR/ws" && capture env PAPERLEAN_CACHE_DIR="$N1_DIR/cache" PAPERLEAN_IMPORT_TIMING=1 lake paperlean env --strict -- lean Probe.lean)
+check_out_contains "paperlean-timing native libs=1 modules=1 "
+{ grep -v "^paperlean-" "$CAPTURED.out.produced" || true; } | $DIFF -- <(printf '63\n') - ||
+  fail "N1 regression: zero-byte cached .o broke native evaluation"

@@ -392,6 +392,33 @@ check_out_contains "Deleted the prepared data"
 capture lake paperlean --version
 LEANVER=$(sed -n 's/.*-lean//p' "$CAPTURED.out.produced")
 mkdir -p "$TMP_DIR/elan/bin" "$TMP_DIR/elan/toolchains"
+# C2 regression: pre-existing symlink, hard link, regular file, and directory at predictable
+# installer temp names (`paperlean.tmp.<pid>`, `paperlean.tmp.<pid>-0`) must remain untouched
+# (both bytes and mode), and `bin/paperlean` must be an independent regular file.
+mkdir -p "$TMP_DIR/elan_c2/bin"
+printf 'keep-this-23-byte-file!' > "$TMP_DIR/c2_sym_target"
+chmod 644 "$TMP_DIR/c2_sym_target"
+printf 'keep-hard-23-byte-file!' > "$TMP_DIR/c2_hard_target"
+chmod 644 "$TMP_DIR/c2_hard_target"
+python3 - "$TMP_DIR/elan_c2" "$TMP_DIR/c2_sym_target" "$TMP_DIR/c2_hard_target" "$LEANVER" <<'PY'
+import os, pathlib, stat, sys
+elan_home, sym_t, hard_t, leanver = sys.argv[1:5]
+pid = os.getpid()
+b = pathlib.Path(elan_home) / "bin"
+os.symlink(sym_t, b / f"paperlean.tmp.{pid}")
+os.link(hard_t, b / f"paperlean.tmp.{pid}-0")
+(b / f"paperlean.tmp.{pid}-1").write_text("keep-regular")
+(b / f"paperlean.tmp.{pid}-2").mkdir()
+os.environ["ELAN_HOME"] = elan_home
+os.environ["ELAN_TOOLCHAIN"] = f"me/PaperLean:v0.1.0-lean{leanver}"
+os.execvp("lake", ["lake", "paperlean", "install"])
+PY
+[ "$(cat "$TMP_DIR/c2_sym_target")" = "keep-this-23-byte-file!" ] || fail "C2: symlink target modified"
+[ "$(stat -c %a "$TMP_DIR/c2_sym_target" 2>/dev/null || stat -f %Lp "$TMP_DIR/c2_sym_target")" = 644 ] || fail "C2: symlink target mode changed"
+[ "$(cat "$TMP_DIR/c2_hard_target")" = "keep-hard-23-byte-file!" ] || fail "C2: hardlink target modified"
+[ "$(stat -c %a "$TMP_DIR/c2_hard_target" 2>/dev/null || stat -f %Lp "$TMP_DIR/c2_hard_target")" = 644 ] || fail "C2: hardlink target mode changed"
+[ ! -L "$TMP_DIR/elan_c2/bin/paperlean" ] && [ -f "$TMP_DIR/elan_c2/bin/paperlean" ] && [ -x "$TMP_DIR/elan_c2/bin/paperlean" ] ||
+  fail "C2: installed bin/paperlean is not an independent executable"
 capture env ELAN_HOME="$TMP_DIR/elan" ELAN_TOOLCHAIN=me/PaperLean:v0.1.0-lean$LEANVER lake paperlean install
 check_out_contains "Installed the paperlean command"
 FE="$TMP_DIR/elan/bin/paperlean"

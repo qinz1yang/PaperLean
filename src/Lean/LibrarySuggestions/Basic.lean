@@ -455,15 +455,14 @@ def empty : Selector := fun _ _ => pure #[]
 def random (gen : StdGen := ⟨37, 59⟩) : Selector := fun _ cfg => do
   IO.stdGenRef.set gen
   let env ← getEnv
-  if cfg.maxSuggestions == 0 then return #[]
-  let consts ← env.const2ModIdx.keysArray.filterM fun name => do
-    return !isDeniedPremise env name && (← cfg.filter name)
-  if consts.isEmpty then return #[]
+  let max := cfg.maxSuggestions
+  let consts := env.const2ModIdx.keysArray
   let mut suggestions := #[]
-  for _ in [:cfg.maxSuggestions] do
-    let i ← IO.rand 0 (consts.size - 1)
+  while suggestions.size < max do
+    let i ← IO.rand 0 consts.size
     let name := consts[i]!
-    suggestions := suggestions.push { name, score := 1.0 / consts.size.toFloat }
+    unless isDeniedPremise env name do
+      suggestions := suggestions.push { name := name, score := 1.0 / consts.size.toFloat }
   return suggestions
 
 /-- A library suggestion engine that returns locally defined theorems (those in the current file). -/
@@ -480,7 +479,7 @@ def currentFile : Selector := fun _ cfg => do
     -- Allow private names since they're accessible from the current module
     if isDeniedPremise env name (allowPrivate := true) then
       continue
-    if wasOriginallyTheorem env name && (← cfg.filter name) then
+    if wasOriginallyTheorem env name then
       suggestions := suggestions.push { name := name, score := 1.0 }
   return suggestions
 

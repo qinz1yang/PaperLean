@@ -128,14 +128,21 @@ def tag (ext : TagDeclarationExtension) (env : Environment) (declName : Name) : 
 -- PaperLean: keep the native lookup cache out of compiled importers.
 @[noinline] def isTagged (ext : TagDeclarationExtension) (env : Environment) (declName : Name)
     (asyncMode := ext.toEnvExtension.asyncMode) : Bool :=
-  -- PaperLean: (for an imported name, the answer through this thread's cache of lookups)
-  let imported? (_ : Unit) := env.getModuleIdxFor? declName |>.map fun modIdx =>
-    (ext.getModuleEntries env modIdx).binSearchContains declName Name.quickLt
-  match (PaperLean.nativePath env).select
-      (PaperLean.cachedLookup 2 env.importedModuleIdxs (ext.getImportedEntries env) declName imported?)
-      (imported? ()) with
-  | some tagged => tagged
-  | none        => (ext.getState (asyncMode := asyncMode) (asyncDecl := declName) env).contains declName
+  -- PaperLean: (for an imported name, the answer through this thread's cache of lookups;
+  -- scalar UInt8 avoids allocating `Option.some` on a cache miss: 0 = not imported, 1 = false, 2 = true)
+  (PaperLean.nativePath env).select
+    (let entries := ext.getImportedEntries env
+     match PaperLean.cachedLookup (α := UInt8) 2 env.importedModuleIdxs entries declName
+        fun _ => match env.getModuleIdxFor? declName with
+          | some modIdx =>
+            if entries[modIdx]!.binSearchContains declName Name.quickLt then 2 else 1
+          | none => 0 with
+      | 2 => true
+      | 1 => false
+      | _ => (ext.getState (asyncMode := asyncMode) (asyncDecl := declName) env).contains declName)
+    (match env.getModuleIdxFor? declName with
+      | some modIdx => (ext.getModuleEntries env modIdx).binSearchContains declName Name.quickLt
+      | none        => (ext.getState (asyncMode := asyncMode) (asyncDecl := declName) env).contains declName)
 
 end TagDeclarationExtension
 

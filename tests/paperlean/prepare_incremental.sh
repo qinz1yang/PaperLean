@@ -81,3 +81,25 @@ for p in a b; do
     fail "the entries of $p changed"
 done
 [ "$(ls -d "$CACHE"/*/pack/c-* | wc -l | tr -d ' ')" = 2 ] || fail "not two packs of c in the cache"
+
+# P3 regression: `paperlean build --prepare` (refresh) must recover cleanly if the existing root
+# base pack was deleted or modified/chmodded, rather than crashing with `file not found`.
+run lake paperlean build --prepare
+ROOT_PACK_REL=$(python3 -I -c 'import json; d=json.load(open(".lake/paperlean/env.json")); print([p for p in d["packs"] if p.endswith("/root.paperlean")][0])')
+[ -f ".lake/paperlean/$ROOT_PACK_REL" ] || fail "P3 setup: missing initial root pack $ROOT_PACK_REL"
+
+# Case 1: delete the root base pack, then run `paperlean build --prepare`
+rm -f ".lake/paperlean/$ROOT_PACK_REL"
+run lake paperlean build --prepare
+ROOT_PACK_REL2=$(python3 -I -c 'import json; d=json.load(open(".lake/paperlean/env.json")); r=[p for p in d["packs"] if p.endswith("/root.paperlean")]; assert len(r)==1, r; print(r[0])')
+[ -f ".lake/paperlean/$ROOT_PACK_REL2" ] || fail "P3 delete: refresh did not recreate root pack $ROOT_PACK_REL2"
+[ "$ROOT_PACK_REL2" != "$ROOT_PACK_REL" ] || fail "P3 delete: expected fresh root pack path"
+check_use "after P3 deleted root pack recovery"
+
+# Case 2: chmod the root base pack (changes ctime/identity -> unusable), then run `paperlean build --prepare`
+chmod 0644 ".lake/paperlean/$ROOT_PACK_REL2"
+run lake paperlean build --prepare
+ROOT_PACK_REL3=$(python3 -I -c 'import json; d=json.load(open(".lake/paperlean/env.json")); r=[p for p in d["packs"] if p.endswith("/root.paperlean")]; assert len(r)==1, r; print(r[0])')
+[ -f ".lake/paperlean/$ROOT_PACK_REL3" ] || fail "P3 chmod: refresh did not recreate root pack $ROOT_PACK_REL3"
+[ "$ROOT_PACK_REL3" != "$ROOT_PACK_REL2" ] || fail "P3 chmod: expected fresh root pack path after chmod"
+check_use "after P3 chmodded root pack recovery"

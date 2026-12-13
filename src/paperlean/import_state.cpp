@@ -100,7 +100,20 @@ size_t push_capacity(size_t size, size_t cap, bool exclusive) {
     return cap < 2 * size + 1 ? (cap + 1) * 2 : cap;
 }
 
-object * alloc_array(size_t size, size_t cap) { return lean_alloc_array(size, cap); }
+// Whether the objects that the replay's `materialize` allocates on this thread are made persistent at once: set by
+// `replay_state` for a state that is made persistent as soon as it is taken (`prefetch::persistent`). Only the
+// headers' reference counts differ (no allocation is added or removed); `lean_mark_persistent` stops at an object
+// that is already persistent, so the mark of the taken state (`take_prefetched`) no longer traverses it.
+thread_local bool t_persistent = false;
+inline object * fresh(object * o) { if (t_persistent) lean_internal_set_rc(o, 0); return o; }
+struct persistent_scope {
+    explicit persistent_scope(bool p) { t_persistent = p; }
+    ~persistent_scope() { t_persistent = false; }
+};
+// The reference that a new object of the state takes to an object `o` it holds (`lean_inc`); defined below.
+void hold(object * o);
+
+object * alloc_array(size_t size, size_t cap) { return fresh(lean_alloc_array(size, cap)); }
 
 // =======================================
 // `PersistentHashMap`
@@ -294,11 +307,11 @@ class hmap {
             object * vs = alloc_array(c.size, c.cap);
             for (uint32 i = 0; i < c.size; i++) {
                 pair const & q = m_pairs[c.pairs()[i]];
-                lean_inc(q.key.obj);
+                hold(q.key.obj);
                 lean_array_set_core(ks, i, q.key.obj);
                 lean_array_set_core(vs, i, value(q.val));
             }
-            object * res = lean_alloc_ctor(1, 2, 0);
+            object * res = fresh(lean_alloc_ctor(1, 2, 0));
             lean_ctor_set(res, 0, ks);
             lean_ctor_set(res, 1, vs);
             return res;
@@ -312,17 +325,17 @@ class hmap {
                 e = lean_box(2);
             } else if ((s & 3) == 1) {
                 pair const & q = m_pairs[s >> 2];
-                e = lean_alloc_ctor(0, 2, 0);
-                lean_inc(q.key.obj);
+                e = fresh(lean_alloc_ctor(0, 2, 0));
+                hold(q.key.obj);
                 lean_ctor_set(e, 0, q.key.obj);
                 lean_ctor_set(e, 1, value(q.val));
             } else {
-                e = lean_alloc_ctor(1, 1, 0);
+                e = fresh(lean_alloc_ctor(1, 1, 0));
                 lean_ctor_set(e, 0, materialize_node(s, value));
             }
             lean_array_set_core(es, j, e);
         }
-        object * res = lean_alloc_ctor(0, 1, 0);
+        object * res = fresh(lean_alloc_ctor(0, 1, 0));
         lean_ctor_set(res, 0, es);
         return res;
     }
@@ -535,6 +548,19 @@ inline bool in_ranges(std::vector<pack_range> const & ranges, uint64 a) {
 inline bool image_obj_ok(uint64 a) { return a % 8 == 0 && in_ranges(*g_image_packs, a); }
 // keys and names may also be scalars
 inline bool image_key_ok(uint64 a) { return (a & 1) == 1 || image_obj_ok(a); }
+// With `t_persistent`, an object that a persistent object of the state holds must be persistent too, as
+// `lean_mark_persistent` of the whole state would have made it: the image's objects and persistent entries already
+// are; a few objects come from Lean functions (`eraseFwdIfBwd`'s converse origins, `toUnfoldThms`' equations).
+//
+// An object in the image's packs is recognized by its address and not touched: the keys, values, names and
+// origins of the image's entries lie there (`check_image_entry`), and every object of a pack is persistent
+// (compacted objects have reference count 0, `lean_set_non_heap_header`), so `lean_inc` would only read its
+// header, mostly on pages that the import does not otherwise touch.
+void hold(object * o) {
+    if (lean_is_scalar(o) || in_ranges(*g_image_packs, reinterpret_cast<uint64>(o))) return;
+    if (t_persistent && !lean_is_persistent(o)) lean_mark_persistent(o);
+    else lean_inc_ref(o);
+}
 
 // `n` zero-initialized elements of a trivial type; large blocks are mapped, so that the pages that
 // are never written are never touched.
@@ -566,7 +592,17 @@ public:
 #if defined(LEAN_MMAP) && !defined(LEAN_WINDOWS)
         if (n * sizeof(T) >= (1u << 20)) {
             void * m = mmap(nullptr, n * sizeof(T), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (m != MAP_FAILED) { data = static_cast<T *>(m); mapped = true; }
+            if (m != MAP_FAILED) {
+                data = static_cast<T *>(m);
+                mapped = true;
+#ifdef MADV_HUGEPAGE
+                // The replay's per-node tables are sized by the image's whole trie universe (for Mathlib's simp set
+                // 1.5 M nodes, 23 MB) and written sparsely by a process (about 30% of the nodes, spread out): with
+                // 4 KB pages that is about 5,000 page faults per process. Where transparent huge pages are `madvise`
+                // only, this asks for them; elsewhere it changes nothing.
+                madvise(m, n * sizeof(T), MADV_HUGEPAGE);
+#endif
+            }
         }
 #endif
         if (!data) data = static_cast<T *>(calloc(n, sizeof(T)));
@@ -948,8 +984,8 @@ class trie_builder {
             lean_assert(num == 1 && t.nvals == 0 && !t.leaf);
             uint32 c = m_children[base];
             m_children.resize(base);
-            object * r = lean_alloc_ctor(g_trie_chain_tag, 2, 0);
-            lean_inc(m_states[c].key);
+            object * r = fresh(lean_alloc_ctor(g_trie_chain_tag, 2, 0));
+            hold(m_states[c].key);
             lean_ctor_set(r, 0, m_states[c].key);
             lean_ctor_set(r, 1, materialize_node(c));
             return r;
@@ -964,7 +1000,7 @@ class trie_builder {
             size_t k = 0;
             for (uint32 l = t.vals; l; l = m_vals[l - 1].next) {
                 object * v = m_vals[l - 1].value;
-                lean_inc(v);
+                hold(v);
                 lean_array_set_core(vs, k++, v);
             }
         }
@@ -975,15 +1011,15 @@ class trie_builder {
             cs = alloc_array(num, pushed_capacity(t.leaf ? 0 : 1, num));
             for (size_t k = 0; k < num; k++) {
                 uint32 c = m_children[base + k];
-                object * pair = lean_alloc_ctor(0, 2, 0);
-                lean_inc(m_states[c].key);
+                object * pair = fresh(lean_alloc_ctor(0, 2, 0));
+                hold(m_states[c].key);
                 lean_ctor_set(pair, 0, m_states[c].key);
                 lean_ctor_set(pair, 1, materialize_node(c));
                 lean_array_set_core(cs, k, pair);
             }
         }
         m_children.resize(base);
-        object * r = lean_alloc_ctor(g_trie_node_tag, 2, 0);
+        object * r = fresh(lean_alloc_ctor(g_trie_node_tag, 2, 0));
         lean_ctor_set(r, 0, vs);
         lean_ctor_set(r, 1, cs);
         return r;
@@ -1160,14 +1196,14 @@ struct simp_replay {
     }
     object * materialize() {
         auto unit = [](uint64) { return lean_box(0); };
-        object * r = lean_alloc_ctor(0, g_simp_theorems_fields, 0);
+        object * r = fresh(lean_alloc_ctor(0, g_simp_theorems_fields, 0));
         lean_ctor_set(r, 0, pre.materialize());
         lean_ctor_set(r, 1, post.materialize());
         lean_ctor_set(r, 2, lemma_names.materialize(unit));
         lean_ctor_set(r, 3, to_unfold.materialize(unit));
         lean_ctor_set(r, 4, erased.materialize(unit));
         lean_ctor_set(r, 5, to_unfold_thms.materialize([](uint64 v) {
-            object * a = reinterpret_cast<object *>(v); lean_inc(a); return a; }));
+            object * a = reinterpret_cast<object *>(v); hold(a); return a; }));
         return r;
     }
 };
@@ -1187,10 +1223,10 @@ struct instances_replay {
             instance_names.insert(hkey { d.cls, in.names.hash(d.cls), d.obj }, reinterpret_cast<uint64>(d.value));
     }
     object * materialize() {
-        object * r = lean_alloc_ctor(0, g_instances_fields, 0);
+        object * r = fresh(lean_alloc_ctor(0, g_instances_fields, 0));
         lean_ctor_set(r, 0, tree.materialize());
         lean_ctor_set(r, 1, instance_names.materialize([](uint64 v) {
-            object * e = reinterpret_cast<object *>(v); lean_inc(e); return e; }));
+            object * e = reinterpret_cast<object *>(v); hold(e); return e; }));
         lean_inc(erased);
         lean_ctor_set(r, 2, erased);
         return r;
@@ -1758,17 +1794,21 @@ std::vector<object *> nonempty_arrays(b_obj_arg as) {
 // tables `x` if not `nullptr`; `nullptr` if the models do not cover an entry, or if the tables turn
 // out to be damaged, which marks them unusable. Calls Lean functions only for the arrays that are not
 // in the image.
-object * replay_state_core(state_kind kind, image_ext const * x, object * initial, std::vector<object *> const & arrays);
-object * replay_state(state_kind kind, image_ext const * x, object * initial, std::vector<object *> const & arrays) {
+object * replay_state_core(state_kind kind, image_ext const * x, object * initial, std::vector<object *> const & arrays,
+                           bool persistent);
+// With `persistent`, the state's new objects are allocated persistent (`t_persistent`).
+object * replay_state(state_kind kind, image_ext const * x, object * initial, std::vector<object *> const & arrays,
+                      bool persistent) {
     try {
-        return replay_state_core(kind, x, initial, arrays);
+        return replay_state_core(kind, x, initial, arrays, persistent);
     } catch (image_damaged &) {
         image_ext_damaged(static_cast<uint32>(x - g_image->exts));
         return nullptr;
     }
 }
 
-object * replay_state_core(state_kind kind, image_ext const * x, object * initial, std::vector<object *> const & arrays) {
+object * replay_state_core(state_kind kind, image_ext const * x, object * initial, std::vector<object *> const & arrays,
+                           bool persistent) {
     interning in(kind);
     if (x) load_interning(in, *x);
     std::vector<entry_step> steps;
@@ -1815,10 +1855,16 @@ object * replay_state_core(state_kind kind, image_ext const * x, object * initia
     size_t replayed = 0;
     if (kind == state_kind::simp) {
         simp_replay s(in, initial);
-        if (for_each([&](entry_desc const & d) { s.add(d); replayed++; })) r = replayed ? s.materialize() : initial;
+        if (for_each([&](entry_desc const & d) { s.add(d); replayed++; })) {
+            persistent_scope scope(persistent);
+            r = replayed ? s.materialize() : initial;
+        }
     } else {
         instances_replay s(in, initial);
-        if (for_each([&](entry_desc const & d) { s.add(d); replayed++; })) r = replayed ? s.materialize() : initial;
+        if (for_each([&](entry_desc const & d) { s.add(d); replayed++; })) {
+            persistent_scope scope(persistent);
+            r = replayed ? s.materialize() : initial;
+        }
     }
     // with no entry, the fold's state is the initial state itself
     if (r == initial) lean_inc(initial);
@@ -1894,6 +1940,8 @@ struct prefetch {
     void join() { if (thread) { thread->join(); thread.reset(); } }
     ~prefetch() {
         join();
+        // (a persistent result that is not taken, which happens only when finalization ends early, stays
+        // allocated: `lean_dec` does not free persistent objects)
         if (result) lean_dec(result);
         if (initial) lean_dec(initial);
     }
@@ -2083,7 +2131,8 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_prefetch_imported_state(b_obj_arg 
         p->thread.reset(new lthread([q, i, kind] {
             struct release_slot { ~release_slot() { release_import_worker(); } } slot;
             if (!image_ext_usable(i)) return;
-            q->result = replay_state(kind, &g_image->exts[i], q->initial, q->arrays);
+            // a state that is marked persistent when it is taken is built persistent
+            q->result = replay_state(kind, &g_image->exts[i], q->initial, q->arrays, q->persistent);
         }));
     } catch (std::exception const &) {
         release_import_worker();
@@ -2133,7 +2182,7 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_imported_state(b_obj_arg ext_name,
     if (!init_trie_empty()) return decline("unexpected `createNodes`");
     if (x && x->kind != static_cast<uint32>(kind)) return decline("the image has another kind");
     if (!valid_initial(initial, num_fields(kind))) return decline("unexpected initial state");
-    object * r = replay_state(kind, x, initial, nonempty_arrays(as));
+    object * r = replay_state(kind, x, initial, nonempty_arrays(as), false);
     if (!r) return decline(x && !image_ext_usable(static_cast<uint32>(x - g_image->exts)) ? "its image is damaged" : "an entry with no keys");
     return some(r);
 }

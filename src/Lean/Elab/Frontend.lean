@@ -17,6 +17,8 @@ import Lean.Util.ProfilerServer
 import Lean.PaperLean.Speculation
 import Lean.PaperLean.SectionVars
 import Lean.PaperLean.TCCache
+import Lean.PaperLean.Heartbeats
+import Lean.PaperLean.System
 
 public section
 
@@ -269,8 +271,25 @@ private def setMainModule (snap : Language.Lean.InitialSnapshot) (m : Name) :
     result? := some { parsed with
       processedSnap := .finished none newProcessed } }
 
--- PaperLean: (not inlined: its body calls PaperLean's code)
-@[noinline] def runFrontend
+/-- PaperLean: the contents of the `.ilean` of `runFrontend`. A top-level `@[noinline]` function
+(not a local `BaseIO` closure, whose pure part `findModuleRefs` the compiler can hoist to where the
+closure is created), so that its work runs on another thread while the `.olean` is written. -/
+@[noinline] private def mkIleanJson (snaps : Language.SnapshotTree) (fileMap : FileMap) (mainModuleName : Name)
+    (headerStx : Syntax) : BaseIO String := do
+  let trees := snaps.getAll.flatMap (match ·.infoTree? with | some t => #[t] | _ => #[])
+  let references := Lean.Server.findModuleRefs fileMap trees (localVars := false)
+  let (moduleRefs, decls) ← references.toLspModuleRefs
+  let ilean := {
+    module        := mainModuleName
+    directImports := Server.collectImports ⟨headerStx⟩
+    references    := moduleRefs
+    decls
+    : Lean.Server.Ilean
+  }
+  return Json.compress $ toJson ilean
+
+-- PaperLean: (not inlined: its body calls PaperLean's code; keeps `runFrontend` signature unchanged for ABI)
+@[noinline] def runFrontendCore
     (input : String)
     (opts : Options)
     (fileName : String)
@@ -286,6 +305,7 @@ private def setMainModule (snap : Language.Lean.InitialSnapshot) (m : Name) :
     (incrSaveFileName? : Option System.FilePath := none)
     (incrLoadFileName? : Option System.FilePath := none)
     (incrHeaderSaveFileName? : Option System.FilePath := none)
+    (beforeOutputs? : Option (Environment → IO Unit) := none)
     : IO (Option Environment) := do
   let startTime := (← IO.monoNanosNow).toFloat / 1000000000
   let inputCtx := Parser.mkInputContext input fileName
@@ -390,6 +410,18 @@ private def setMainModule (snap : Language.Lean.InitialSnapshot) (m : Name) :
   if hasErrors then
     return none
 
+  if ← PaperLean.heartbeatsEnabled then
+    PaperLean.writeHeartbeats mainModuleName.toString PaperLean.version PaperLean.build Lean.githash
+
+  -- PaperLean: compute `.ilean` contents (and caller's output work, e.g. `.c` in `Lean.Shell`) on
+  -- other threads while the `.olean` is written. Files are still written in the same order with
+  -- the same contents and only after earlier writes succeed. Disabled when profiler options are on.
+  let ileanJson : BaseIO String := mkIleanJson snaps inputCtx.fileMap mainModuleName snap.stx
+  let overlap := !(profiler.get opts || profiler.get finalOpts || trace.profiler.get opts || trace.profiler.get finalOpts)
+  let ileanTask? ← if overlap && ileanFileName?.isSome then some <$> BaseIO.asTask ileanJson else pure none
+  if overlap then
+    if let some f := beforeOutputs? then f env
+
   if let some oleanFileName := oleanFileName? then
     profileitIO ".olean serialization" finalOpts do
       let commandLints := collectCommandLints snaps none #[]
@@ -397,17 +429,10 @@ private def setMainModule (snap : Language.Lean.InitialSnapshot) (m : Name) :
       writeModule (writeIR := !Compiler.compiler.postponeCompile.get finalOpts) env oleanFileName
 
   if let some ileanFileName := ileanFileName? then
-    let trees := snaps.getAll.flatMap (match ·.infoTree? with | some t => #[t] | _ => #[])
-    let references := Lean.Server.findModuleRefs inputCtx.fileMap trees (localVars := false)
-    let (moduleRefs, decls) ← references.toLspModuleRefs
-    let ilean := {
-      module        := mainModuleName
-      directImports := Server.collectImports ⟨snap.stx⟩
-      references    := moduleRefs
-      decls
-      : Lean.Server.Ilean
-    }
-    IO.FS.writeFile ileanFileName $ Json.compress $ toJson ilean
+    let json ← match ileanTask? with
+      | some t => IO.wait t
+      | none => ileanJson
+    IO.FS.writeFile ileanFileName json
 
   if let some out := trace.profiler.output.get? opts then
     let traceStates := snaps.getAll.map (·.traces)
@@ -422,6 +447,28 @@ private def setMainModule (snap : Language.Lean.InitialSnapshot) (m : Name) :
   Runtime.forget snaps
   PaperLean.epochMark "frontend.end"
   return some env
+
+-- PaperLean: preserve exact upstream `runFrontend` signature and ABI.
+@[noinline] def runFrontend
+    (input : String)
+    (opts : Options)
+    (fileName : String)
+    (mainModuleName : Name)
+    (trustLevel : UInt32 := 0)
+    (oleanFileName? : Option System.FilePath := none)
+    (ileanFileName? : Option System.FilePath := none)
+    (jsonOutput : Bool := false)
+    (errorOnKinds : Array Name := #[])
+    (plugins : Array Plugin := #[])
+    (printStats : Bool := false)
+    (setup? : Option ModuleSetup := none)
+    (incrSaveFileName? : Option System.FilePath := none)
+    (incrLoadFileName? : Option System.FilePath := none)
+    (incrHeaderSaveFileName? : Option System.FilePath := none)
+    : IO (Option Environment) :=
+  runFrontendCore input opts fileName mainModuleName trustLevel oleanFileName? ileanFileName?
+    jsonOutput errorOnKinds plugins printStats setup? incrSaveFileName? incrLoadFileName?
+    incrHeaderSaveFileName? none
 
 end Lean.Elab
 -- Modified by PaperLean.

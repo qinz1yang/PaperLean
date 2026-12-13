@@ -1175,8 +1175,20 @@ public def Module.ltarFacetConfig : ModuleFacetConfig ltarFacet :=
   -- (`Lake.PaperLean.MidBuild`); a compile that ends with an error releases its count here
   PaperLean.MidBuildHook.compileStarting ctx mod
   let start ← IO.monoMsNow
+  let traceHash := (← getTrace).hash.hex
+  let wsDir := (← getWorkspace).dir
+  let leanEnv : BaseIO (Array (String × Option String)) := do
+    let base ← PaperLean.BuildData.leanEnvFor ctx
+    if (← PaperLean.accelerated) && (← IO.getEnv "PAPERLEAN_HEARTBEATS") != some "0" then
+      let hbFile := wsDir / ".lake" / "paperlean-heartbeats.paperlean" / s!"{mod.name}-{traceHash}.json"
+      let required := (← IO.getEnv "PAPERLEAN_HEARTBEATS_REQUIRED") == some "1"
+      return base ++ #[("PAPERLEAN_HEARTBEATS_FILE", some hbFile.toString),
+                       ("PAPERLEAN_HEARTBEATS_KEY", some traceHash),
+                       ("PAPERLEAN_HEARTBEATS_OPTIONAL", if required then none else some "1")]
+    else
+      return base
   try
-    compileLeanModuleForBuild (PaperLean.BuildData.leanEnvFor ctx) (PaperLean.SetupIndex.launchDirFor ctx)
+    compileLeanModuleForBuild leanEnv (PaperLean.SetupIndex.launchDirFor ctx)
       presetup.srcFile relSrcFile setup mod.setupFile arts args (← getLeanPath) (← getLean)
     scheduler.compiled mod ((← IO.monoMsNow) - start)
     mod.computeArtifacts setup.isModule presetup.postponeCompile
@@ -1264,7 +1276,8 @@ where
     have : GetMTime Module := ⟨(·.getMTime presetup.isModule presetup.postponeCompile)⟩
     have : CheckExists Module := ⟨(·.checkExists presetup.isModule presetup.postponeCompile)⟩
     let savedTrace ← readTraceFile mod.traceFile
-    if (← mod.pkg.isArtifactCacheWritable) then
+    let noArtifactCache := (← IO.getEnv "PAPERLEAN_NO_ARTIFACT_CACHE") == some "1"
+    if (← mod.pkg.isArtifactCacheWritable) && !noArtifactCache then
       let restore ← mod.pkg.restoreAllArtifacts
       match (← fetchFromCache? presetup savedTrace restore) with
       | .complete arts =>
@@ -1301,7 +1314,7 @@ where
             discard <| mod.buildLean presetup
         mod.computeArtifacts presetup.isModule presetup.postponeCompile
       else
-        if (← mod.pkg.isArtifactCacheReadable) then
+        if (← mod.pkg.isArtifactCacheReadable) && !noArtifactCache then
           match (← fetchFromCache? presetup savedTrace true) with
           | .complete arts =>
               return arts

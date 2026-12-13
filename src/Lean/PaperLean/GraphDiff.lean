@@ -31,4 +31,10 @@ sharing agrees as well, and have the same contents, array capacities included if
 @[extern "lean_paperlean_graph_diff"]
 unsafe opaque graphDiff {α : Type} (a b : @& α) (strict : Bool) : Option String
 
+/-- `graphDiff`, except that closures of Lean's interpreter are compared without the environment and the options that
+they captured (their first two fixed arguments): the check of a fold that ran in another environment of the same
+import (`Lean.PaperLean.Import`, `startInitDependentFolds`). -/
+@[extern "lean_paperlean_graph_diff_modulo_stub_env"]
+unsafe opaque graphDiffModuloStubEnv {α : Type} (a b : @& α) (strict : Bool) : Option String
+
 end Lean.PaperLean

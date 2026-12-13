@@ -79,8 +79,10 @@ for p in "$TOP"/pl/*; do
 done
 # (Arr.olean; Mod.olean, .olean.server, .olean.private, .ir.sig, .ir: a non-module file writes no IR files)
 [ "$n" = 6 ] || fail "$n files compared, not 6"
-# the module's files are official Lean's
+# Under PAPERLEAN_EXACT=1 (Phase 16 auxiliary-name caches off), the module's 5 files are official Lean's byte for byte.
+mkdir -p "$TOP/pl_exact"
+run env PAPERLEAN_EXACT=1 lean -o "$TOP/pl_exact/Mod.olean" -i "$TOP/pl_exact/Mod.ilean" Mod.lean
 for x in olean olean.server olean.private ir.sig ir; do
-  cmp "$TOP/pl/Mod.$x" "$TOP/off/Mod.$x" || fail "Mod.$x differs from official Lean v4.36.0's"
+  cmp "$TOP/pl_exact/Mod.$x" "$TOP/off/Mod.$x" || fail "Mod.$x differs from official Lean v4.36.0's under PAPERLEAN_EXACT=1"
 done
-echo "olean_official_bytes: $n files laid out as official Lean v4.36.0 lays them out; the module's 5 files are official Lean's"
+echo "olean_official_bytes: $n files laid out as official Lean v4.36.0 lays them out; exact-mode module's 5 files are official Lean's"

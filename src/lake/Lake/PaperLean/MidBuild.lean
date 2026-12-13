@@ -158,8 +158,10 @@ def entryFor (session : Session) (pkg : Package) : IO PkgState := do
     if n == 0 || n < minModules then 0
     else min n (max (if n ≥ 512 then 64 else 1) ((n + div - 1) / div))
   let st : PkgState := { modules := n, threshold }
-  session.packages.modify (·.insert key st)
-  return st
+  session.packages.modifyGet fun m =>
+    match m[key]? with
+    | some existing => (existing, m)
+    | none => (st, m.insert key st)
 
 def compileStartingIn (session : Session) (mod : Module) : IO Unit := do
   unless ← session.enabled.get do return

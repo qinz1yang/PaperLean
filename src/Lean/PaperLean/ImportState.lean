@@ -168,12 +168,14 @@ def checkImportedStateImpl (extName : Name) (fast fold : NonScalar) : IO Unit :=
 opaque writeImportImageCore (out : @& String) (exts : @& Array (Name × UInt8)) : IO Nat
 
 /--
-Writes an import image of the first olean pack in use (`LEAN_OLEAN_PACK`) to `out` and returns the
+Writes an import image of the olean packs in use (`LEAN_OLEAN_PACK`) to `out` and returns the
 number of entries in it: the entries of every packed module for the simp sets registered so far (for
 example by importing the modules that define them) and for the instance extension, in the form in
 which importing builds their states. Setting `LEAN_IMPORT_IMAGE` to the image makes imports use it
-for the entries of packed modules; an image written for another pack, by another version or damaged
-is ignored with a warning.
+for the entries of packed modules; when loaded directly by `lean`, the loader verifies that every
+pack referenced by the image is currently mapped at its matching checksum and address range (while
+`paperlean` also validates the exact active pack list via `.checked.json`), ignoring a mismatched or
+damaged image with a warning.
 -/
 public def writeImportImage (out : System.FilePath) : IO Nat := do
   writeImportImageCore out.toString (← importedStateKinds)

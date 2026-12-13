@@ -86,8 +86,9 @@ private def sameOptionExpr (a b : Option Expr) : Bool := match a, b with
 private def checkField (info : ConstantInfo) (us : List Level) (args : Array Expr)
     (i : Nat) : MetaM Unit := do
   let e := mkAppN (mkConst info.name us) args
-  -- Cold, matching hot, and other-universe memo states. A cold/other-level fast path
-  -- may omit the full memo; later full instantiation must compute the baseline bytes.
+  -- Cold, matching hot, and other-universe memo states. `projFastPathTarget?` identifies
+  -- eligible constructor projections with zero heartbeat overhead, and `whnfProjImp` populates
+  -- `Core.State.cache.instLevelValue` just as upstream `unfoldDefault` does.
   for memoKind in [0:3] do
     modifyThe Core.State fun s => { s with cache.instLevelValue := s.cache.instLevelValue.erase info.name }
     let expected := info.instantiateValueLevelParams! us
@@ -96,7 +97,11 @@ private def checkField (info : ConstantInfo) (us : List Level) (args : Array Exp
       discard <| instantiateValueLevelParams info (us.map Level.succ)
     let before ← getThe Core.State
     let metaBefore ← get
-    let fast ← unfoldDefaultProj? info us e i
+    let target? ← projFastPathTarget? info e i
+    let some (value, n, argIdx) := target? | throwError "fully applied fixture rejected"
+    let val ← if info.levelParams.isEmpty then pure value else instantiateValueLevelParams info us
+    let some body := betaBody? val n | throwError "missing beta body"
+    let field := PaperLean.exprInstantiate (body.getArg! argIdx) e.getAppRevArgs
     let coreAfter ← getThe Core.State
     let metaAfter ← get
     unless before.ngen.namePrefix == coreAfter.ngen.namePrefix && before.ngen.idx == coreAfter.ngen.idx do
@@ -107,22 +112,12 @@ private def checkField (info : ConstantInfo) (us : List Level) (args : Array Exp
       let some (_, old) := before.cache.instLevelValue.find? info.name | throwError "missing hot fixture"
       let some (_, now) := coreAfter.cache.instLevelValue.find? info.name | throwError "lost hot memo"
       unless (unsafe ptrEq old now) do throwError "existing full-value hit was replaced"
-    let some fast := fast | throwError "fully applied fixture rejected"
-    match fast with
-    | .inr field =>
-      let expectedField ← projectCore? (expected.betaRev args.reverse) i
-      unless expectedField.any (·.equal field) do throwError "selected field differs"
-      unless projOracle || memoKind == 1 do
-        let old := before.cache.instLevelValue.find? info.name
-        let now := coreAfter.cache.instLevelValue.find? info.name
-        let same := match old, now with
-          | none, none => true
-          | some (u, a), some (v, b) => u == v && (unsafe ptrEq a b)
-          | _, _ => false
-        unless same do throwError "fast miss unexpectedly changed full-value memo"
-    | .inl value =>
-      unless sameOptionExpr value (PaperLean.betaRev expected args.reverse) do
-        throwError "fallback beta result differs"
+    let expectedField ← projectCore? (expected.betaRev args.reverse) i
+    unless expectedField.any (·.equal field) do throwError "selected field differs"
+    let some (cachedUs, cachedVal) := coreAfter.cache.instLevelValue.find? info.name
+      | throwError "fast path failed to populate full-value memo"
+    unless cachedUs == us && cachedVal.equal expected do
+      throwError "fast path populated wrong full-value memo"
     let actual ← instantiateValueLevelParams info us
     unless actual.equal expected do throwError "later full instantiation differs from baseline"
     let again ← instantiateValueLevelParams info us
@@ -149,10 +144,10 @@ run_meta do
             for i in [0:4] do checkField tagged us args i
       -- Partial and over applications remain on the original path.
       let partialApp := mkAppN (mkConst ``wide us) (xs.extract 0 (xs.size - 1))
-      unless (← unfoldDefaultProj? info us partialApp 0).isNone do
+      unless (← projFastPathTarget? info partialApp 0).isNone do
         throwError "partial application incorrectly projected"
       let overApp := mkApp (mkAppN (mkConst ``wide us) xs) (mkNatLit 0)
-      unless (← unfoldDefaultProj? info us overApp 0).isNone do
+      unless (← projFastPathTarget? info overApp 0).isNone do
         throwError "over application incorrectly projected"
       -- The custom-predicate branch permits a closed selected field too.
       withReader (fun c => { c with customCanUnfoldPredicate? := some (fun _ _ => pure true) }) do

@@ -27,6 +27,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #include <fcntl.h>
 #include <sys/stat.h>
 #if defined(LEAN_MMAP) && !defined(LEAN_WINDOWS)
+#include <dirent.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -59,6 +60,7 @@ public:
     file_descriptor & operator=(file_descriptor const &) = delete;
     ~file_descriptor() { if (m_fd != -1) close(m_fd); }
     int get() const { return m_fd; }
+    int release() { int fd = m_fd; m_fd = -1; return fd; }
     operator bool() const { return m_fd != -1; }
 };
 }
@@ -1577,9 +1579,17 @@ char const * process_import_image() {
 
 namespace {
 #if defined(LEAN_MMAP) && !defined(LEAN_WINDOWS)
+// The path of a packed part, with a search-path alias kept for its CompactedRegion metadata.
+std::string pack_part_path(loaded_pack const & p, pack_entry const & e, char const * read_root = nullptr) {
+    std::string path = read_root ? read_root : p.roots[e.root_idx] + "/";
+    if (read_root && !path.empty() && path.back() != '/') path += '/';
+    path.append(p.begin + p.hdr.strings_off + e.path.off, e.path.len);
+    return path;
+}
+
 // Existing literal-path precedence, also used after rewriting a proven directory alias.
 bool find_literal_pack(std::string const & fname, std::vector<region_view> const & deps, pack_hit & hit,
-                       std::string const * selected, bool & below_root, bool & decided) {
+                       std::pair<std::string, std::string> const * alias, bool & below_root, bool & decided) {
     // The first pack that has the file below the first of its roots that is a prefix of its path
     // decides (`module_here` follows the same rule); a later pack can then add files below the same
     // root or replace files that changed (`paperlean build --prepare`).
@@ -1596,23 +1606,52 @@ bool find_literal_pack(std::string const & fname, std::vector<region_view> const
                 break;
             decided = true;
             pack_entry const & e = p.entries[idx];
-            if (e.chain >= p.hdr.num_chains) p.damaged();
-            bool deps_match = e.chain < p.hdr.num_chains && chain_unchanged(p, e.chain);
-            // The directory alias may have changed since its roots were resolved.
-            if (deps_match && selected) {
-                deps_match = source_file_matches(*selected, p.identity(static_cast<uint64_t>(idx)));
-            }
-            // checking the chain checked its entries, among them `e` if it is part `e.part` of it
-            if (deps_match && (e.part >= p.chains[e.chain].count ||
-                               static_cast<uint64_t>(p.chains[e.chain].first) + e.part != static_cast<uint64_t>(idx))) {
+            if (e.chain >= p.hdr.num_chains || !p.chain_ok(e.chain)) {
                 p.damaged();
-                deps_match = false;
+                count_served(false);
+                return false;
+            }
+            pack_chain const & c = p.chains[e.chain];
+            if (e.part >= c.count || static_cast<uint64_t>(c.first) + e.part != static_cast<uint64_t>(idx)) {
+                p.damaged();
+                count_served(false);
+                return false;
             }
             // The earlier parts of the chain must be exactly the given dependencies, as served from
             // this pack.
-            deps_match = deps_match && deps.size() == e.part;
+            bool deps_match = deps.size() == e.part;
             for (uint32_t i = 0; deps_match && i < e.part; i++)
-                deps_match = deps[i].begin == p.begin + p.entries[p.chains[e.chain].first + i].offset;
+                deps_match = deps[i].begin == p.begin + p.entries[c.first + i].offset;
+            if (deps_match && e.part == 0) {
+                deps_match = chain_unchanged(p, e.chain);
+                // The directory alias may have changed since its roots were resolved; check every
+                // part of the chain through the alias before serving part 0.
+                if (deps_match && alias) {
+                    for (uint32_t i = c.first; i < c.first + c.count; i++) {
+                        std::string literal = pack_part_path(p, p.entries[i]);
+                        if (!below_directory(literal, alias->second)) {
+                            deps_match = false;
+                            break;
+                        }
+                        std::string aliased = alias->first.empty()
+                            ? literal.substr(alias->second.size() + 1)
+                            : alias->first + literal.substr(alias->second.size());
+                        if (!source_file_matches(aliased, p.identity(i))) {
+                            deps_match = false;
+                            break;
+                        }
+                    }
+                }
+            } else if (deps_match && olean_githash_checked()) {
+                // Earlier parts of this chain were already served from this pack; keep the chain
+                // atomic even if a file's mode or contents change concurrently between parts.
+                for (uint32_t i = c.first; i < c.first + c.count; i++) {
+                    if (!(p.entries[i].flags & entry_githash_match)) {
+                        deps_match = false;
+                        break;
+                    }
+                }
+            }
             if (!deps_match) {
                 count_served(false);
                 return false;
@@ -1645,7 +1684,7 @@ bool find_in_packs(std::string const & fname, std::vector<region_view> const & d
                 if (!below_directory(fname, alias.first)) continue;
                 path = alias.second + fname.substr(alias.first.size());
             }
-            if (find_literal_pack(path, deps, hit, &fname, below_root, decided)) return true;
+            if (find_literal_pack(path, deps, hit, &alias, below_root, decided)) return true;
             if (decided) return false;
         }
     }
@@ -2289,9 +2328,9 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_olean_pack_write(b_obj_arg ochains
         // the pack is on the disk before its name is, so that one found under its name is whole
         if (sync && !side_file_sync(ofd.fd()))
             throw exception((sstream() << "failed to write '" << tmp << "': " << strerror(errno)).str());
-        // Readers acquiring the published pack wait on its inode until its identity is
-        // recorded. Writers additionally lock the parent directory during just the pair
-        // of renames: locks on distinct new inodes cannot serialize these publications.
+        // Writers serialize the pair of renames (pack + side identity) using parent-directory
+        // publication locks so concurrent writers cannot cross-pair them; lockless readers either
+        // observe a consistent pack+identity pair or conservatively miss during the rename window.
         size_t slash = out.rfind('/');
         std::string parent = slash == std::string::npos ? "." : out.substr(0, slash + 1);
         file_descriptor dfd(open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
@@ -2351,14 +2390,6 @@ loaded_pack * pack_of(uint32_t id, uint32_t & idx) {
         !(module_status(packs, pi, idx) & module_valid))
         return nullptr;
     return &packs[pi];
-}
-
-// The path of a packed part, with a search-path alias kept for its CompactedRegion metadata.
-std::string pack_part_path(loaded_pack const & p, pack_entry const & e, char const * read_root = nullptr) {
-    std::string path = read_root ? read_root : p.roots[e.root_idx] + "/";
-    if (read_root && !path.empty() && path.back() != '/') path += '/';
-    path.append(p.begin + p.hdr.strings_off + e.path.off, e.path.len);
-    return path;
 }
 
 // The parts of `chain` as `(ModuleData × CompactedRegion)` pairs, served like `lean_compacted_region_read`.
@@ -2591,16 +2622,18 @@ struct pack_index_file {
     file_identity identity(uint64_t i) const { return bound.empty() ? entry_identity(entries[i]) : bound[i]; }
 
     // Reads the index of the pack `name`, or of the pack that the binding `name` binds; `err` says
-    // why it cannot.
-    bool read(std::string const & name, std::string & err, bool through_binding = true) {
+    // why it cannot. When `out_fd` is non-null, transfers ownership of the verified pack's open fd.
+    bool read(std::string const & name, std::string & err, bool through_binding = true, int * out_fd = nullptr) {
         fname = name;
+        if (out_fd) *out_fd = -1;
         file_descriptor fd(open(fname.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
         if (!fd) { err = strerror(errno); return false; }
         binding b;
         if (through_binding && is_binding(fd.get())) {
             if (!read_binding(name, fd.get(), b, err)) return false;
-            if (!read(b.pack, err, false)) { err = "its pack '" + b.pack + "': " + err; return false; }
+            if (!read(b.pack, err, false, out_fd)) { err = "its pack '" + b.pack + "': " + err; return false; }
             if (hdr.common.checksum != b.pack_checksum || hdr.num_entries != b.ids.size() || hdr.num_roots != b.roots.size()) {
+                if (out_fd && *out_fd >= 0) { close(*out_fd); *out_fd = -1; }
                 err = "it binds another pack than '" + b.pack + "'"; return false;
             }
             root_paths = std::move(b.roots);
@@ -2643,6 +2676,7 @@ struct pack_index_file {
             if (!str_ok(roots[i])) { err = "corrupt"; return false; }
             root_paths.push_back(resolve_root(fname, str(roots[i])));
         }
+        if (out_fd) *out_fd = fd.release();
         return true;
     }
 
@@ -2693,6 +2727,24 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_use_process_packs(b_obj_arg packs,
     std::pair<std::string, std::string> * none = nullptr;
     if (!g_process_packs.compare_exchange_strong(none, own, std::memory_order_acq_rel)) delete own;
     return io_result_mk_ok(lean_box(0));
+}
+
+/* packRoots (pack : @& String) : IO (Array String)
+   The resolved root directories of `pack` (or of the binding `pack`). */
+extern "C" LEAN_EXPORT obj_res lean_paperlean_pack_roots(b_obj_arg opath) {
+#if defined(LEAN_MMAP) && !defined(LEAN_WINDOWS)
+    pack_index_file pf;
+    std::string err;
+    if (!pf.read(lean_string_cstr(opath), err))
+        return io_result_mk_error(err.c_str());
+    object * r = lean_alloc_array(0, pf.root_paths.size());
+    for (std::string const & root : pf.root_paths)
+        r = lean_array_push(r, mk_string(root));
+    return io_result_mk_ok(r);
+#else
+    (void)opath;
+    return io_result_mk_ok(lean_alloc_array(0, 0));
+#endif
 }
 
 /* packStaleness (pack : @& String) : IO (Nat × Nat)
@@ -2813,7 +2865,10 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_olean_pack_verify(b_obj_arg opath)
     try {
     pack_index_file pf;
     std::string err;
-    if (!pf.read(lean_string_cstr(opath), err)) return io_result_mk_ok(mk_string(err));
+    int raw_fd = -1;
+    bool ok = pf.read(lean_string_cstr(opath), err, /*through_binding=*/true, &raw_fd);
+    file_descriptor fd(raw_fd);
+    if (!ok) return io_result_mk_ok(mk_string(err));
     pack_tables t;
     if (pf.hdr.validated != g_pack_validated || pack_header_checksum(pf.hdr) != pf.hdr.header_checksum || !t.init_header(pf.hdr))
         return io_result_mk_ok(mk_string("corrupt"));
@@ -2823,8 +2878,7 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_olean_pack_verify(b_obj_arg opath)
         std::string(pf.index.data() + blocks_size, pf.index.size() - blocks_size))
         return io_result_mk_ok(mk_string("corrupt (block checksums)"));
     if (char const * why = t.check_all()) return io_result_mk_ok(mk_string(why));
-    file_descriptor fd(open(pf.fname.c_str(), O_RDONLY | O_CLOEXEC));
-    if (!fd) return io_result_mk_ok(mk_string(strerror(errno)));
+    if (!fd) return io_result_mk_ok(mk_string("cannot be read"));
     uint64_t sum;
     if (int e = pack_payload_checksum(fd.get(), pf.hdr.entries_off, sum))
         return io_result_mk_ok(mk_string(strerror(e)));
@@ -2842,6 +2896,241 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_olean_pack_verify(b_obj_arg opath)
    The files below `root` (relative to it) that the packs `packs`, in this order, serve: Lean reads a
    file from the first of them that has it below a matching root, if its chain did not change since
    packing. A pack that cannot be read serves nothing. Reads only the packs' indexes. */
+/* packInventory (packs : @& Array String) (root : @& String) : IO (Array String × Array String)
+   Effective files in `packs` (in precedence order, e.g. delta before base) below `root`, split into
+   `(fresh, stale)`: the first pack carrying a chain decides it; a chain is fresh iff its root matches
+   `root` and every file in the chain still matches disk (`!chain_changed`). Fails closed if any pack
+   cannot be read. */
+extern "C" LEAN_EXPORT obj_res lean_paperlean_pack_inventory(b_obj_arg opacks, b_obj_arg oroot) {
+#if defined(LEAN_MMAP) && !defined(LEAN_WINDOWS)
+    std::string root = lean_string_cstr(oroot);
+    while (root.size() > 1 && root.back() == '/') root.pop_back();
+    struct stat root_st;
+    bool root_st_ok = (stat(root.c_str(), &root_st) == 0 && S_ISDIR(root_st.st_mode));
+    size_t np = lean_array_size(opacks);
+    std::vector<pack_index_file> pfs(np);
+    std::vector<std::vector<uint8_t>> root_ok(np);
+    size_t est_entries = 0;
+    for (size_t pi = 0; pi < np; pi++) {
+        std::string err;
+        if (!pfs[pi].read(lean_string_cstr(lean_array_get_core(opacks, pi)), err))
+            return io_result_mk_error(err.c_str());
+        est_entries += pfs[pi].hdr.num_entries;
+        root_ok[pi].resize(pfs[pi].root_paths.size(), 0);
+        for (size_t r = 0; r < pfs[pi].root_paths.size(); r++) {
+            if (pfs[pi].root_paths[r] == root) {
+                root_ok[pi][r] = 1;
+            } else if (root_st_ok) {
+                struct stat st;
+                if (stat(pfs[pi].root_paths[r].c_str(), &st) == 0 &&
+                    st.st_dev == root_st.st_dev && st.st_ino == root_st.st_ino)
+                    root_ok[pi][r] = 1;
+            }
+        }
+    }
+    struct decided_chain {
+        size_t pi;
+        uint64_t ci;
+        bool pre_ok;
+        std::vector<std::string> files;
+    };
+    std::vector<decided_chain> chains;
+    std::vector<std::string> corrupt;
+    std::unordered_set<std::string> decided;
+    decided.reserve(est_entries);
+    for (size_t pi = 0; pi < np; pi++) {
+        pack_index_file const & pf = pfs[pi];
+        for (uint64_t c = 0; c < pf.hdr.num_chains; c++) {
+            pack_chain const & ch = pf.chains[c];
+            if (ch.count == 0 || ch.first >= pf.hdr.num_entries || ch.count > pf.hdr.num_entries - ch.first) {
+                corrupt.emplace_back("<corrupt-chain>");
+                continue;
+            }
+            pack_entry const & first = pf.entries[ch.first];
+            if (first.root_idx >= pf.root_paths.size() || !pf.str_ok(first.path)) {
+                corrupt.emplace_back("<corrupt-entry>");
+                continue;
+            }
+            std::string first_path = pf.str(first.path);
+            if (!decided.insert(first_path).second) continue;
+            std::vector<std::string> files;
+            files.reserve(ch.count);
+            bool ok_strings = true;
+            for (uint32_t i = ch.first; i < ch.first + ch.count; i++) {
+                if (!pf.str_ok(pf.entries[i].path)) { ok_strings = false; break; }
+                files.push_back(pf.str(pf.entries[i].path));
+                decided.insert(files.back());
+            }
+            if (!ok_strings || files.empty()) {
+                corrupt.push_back(std::move(first_path));
+                continue;
+            }
+            bool pre_ok = root_ok[pi][first.root_idx] != 0;
+            chains.push_back(decided_chain{pi, c, pre_ok, std::move(files)});
+        }
+    }
+    std::vector<uint8_t> chain_fresh(chains.size(), 0);
+    auto check_range = [&](size_t from, size_t to) {
+        for (size_t idx = from; idx < to; idx++) {
+            decided_chain const & dc = chains[idx];
+            if (dc.pre_ok && !pfs[dc.pi].chain_changed(static_cast<int32_t>(dc.ci)))
+                chain_fresh[idx] = 1;
+        }
+    };
+    unsigned hc = std::thread::hardware_concurrency();
+    unsigned threads = chains.size() < 1024 || hc < 2 ? 1 : std::min<unsigned>(hc, 4);
+    auto bound = [&](unsigned t) { return chains.size() * t / threads; };
+    std::vector<std::thread> workers;
+    unsigned t = 1;
+    for (; t < threads; t++) {
+        try {
+            workers.emplace_back(check_range, bound(t), bound(t + 1));
+        } catch (std::system_error &) {
+            break;
+        }
+    }
+    check_range(0, bound(1));
+    check_range(bound(t), chains.size());
+    for (std::thread & w : workers) w.join();
+
+    object * fresh = lean_alloc_array(0, 0);
+    object * stale = lean_alloc_array(0, 0);
+    for (std::string const & s : corrupt)
+        stale = lean_array_push(stale, lean_mk_string(s.c_str()));
+    for (size_t idx = 0; idx < chains.size(); idx++) {
+        object * & dst = chain_fresh[idx] ? fresh : stale;
+        for (std::string const & f : chains[idx].files)
+            dst = lean_array_push(dst, lean_mk_string(f.c_str()));
+    }
+    object * r = lean_alloc_ctor(0, 2, 0);
+    lean_ctor_set(r, 0, fresh);
+    lean_ctor_set(r, 1, stale);
+    return io_result_mk_ok(r);
+#else
+    (void)opacks; (void)oroot;
+    return io_result_mk_error("packInventory: packs are not supported on this platform");
+#endif
+}
+
+static bool has_pack_ext(std::string_view name) {
+    auto ends = [&](std::string_view suf) {
+        return name.size() >= suf.size() && name.compare(name.size() - suf.size(), suf.size(), suf) == 0;
+    };
+    return ends(".olean") || ends(".olean.server") || ends(".olean.private") || ends(".ir.sig") || ends(".ir");
+}
+
+/* walkPackFiles (dir : @& String) : IO (Array String)
+   Relative paths below `dir` with packable extensions (`.olean`, `.olean.server`, `.olean.private`,
+   `.ir.sig`, `.ir`). Uses `d_type` where available to avoid `stat` on unrelated files. */
+extern "C" LEAN_EXPORT obj_res lean_paperlean_walk_pack_files(b_obj_arg odir) {
+#if defined(LEAN_MMAP) && !defined(LEAN_WINDOWS)
+    std::string root = lean_string_cstr(odir);
+    while (root.size() > 1 && root.back() == '/') root.pop_back();
+    struct stat root_st;
+    if (stat(root.c_str(), &root_st) != 0) {
+        if (errno == ENOENT || errno == ENOTDIR)
+            return io_result_mk_ok(lean_alloc_array(0, 0));
+        return io_result_mk_error((sstream() << "walkPackFiles '" << root << "': " << strerror(errno)).str().c_str());
+    }
+    if (!S_ISDIR(root_st.st_mode))
+        return io_result_mk_ok(lean_alloc_array(0, 0));
+
+    std::vector<std::string> out;
+    std::vector<std::pair<dev_t, ino_t>> ancestors;
+    ancestors.emplace_back(root_st.st_dev, root_st.st_ino);
+    std::string walk_err;
+    std::function<bool(std::string const &, std::string const &)> walk =
+        [&](std::string const & full_dir, std::string const & rel_dir) -> bool {
+        DIR * dp = opendir(full_dir.c_str());
+        if (!dp) {
+            if (errno == ENOENT || errno == ENOTDIR) return true;
+            walk_err = (sstream() << "walkPackFiles '" << full_dir << "': " << strerror(errno)).str();
+            return false;
+        }
+        errno = 0;
+        while (struct dirent * ent = readdir(dp)) {
+            char const * nm = ent->d_name;
+            if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) {
+                errno = 0;
+                continue;
+            }
+            std::string_view nv(nm);
+            bool is_dir = false;
+            bool is_reg = false;
+            bool need_stat = false;
+#ifdef _DIRENT_HAVE_D_TYPE
+            if (ent->d_type == DT_DIR) {
+                is_dir = true;
+            } else if (ent->d_type == DT_REG) {
+                is_reg = true;
+            } else if (ent->d_type == DT_UNKNOWN || ent->d_type == DT_LNK) {
+                need_stat = true;
+            }
+#else
+            need_stat = true;
+#endif
+            std::string child_full;
+            struct stat st;
+            bool have_st = false;
+            if (need_stat) {
+                child_full = full_dir + "/" + nm;
+                if (stat(child_full.c_str(), &st) == 0) {
+                    have_st = true;
+                    is_dir = S_ISDIR(st.st_mode);
+                    is_reg = S_ISREG(st.st_mode);
+                } else if (errno != ENOENT && errno != ENOTDIR && errno != ELOOP) {
+                    int e = errno;
+                    closedir(dp);
+                    walk_err = (sstream() << "walkPackFiles '" << child_full << "': " << strerror(e)).str();
+                    return false;
+                }
+            }
+            if (is_dir) {
+                if (child_full.empty()) child_full = full_dir + "/" + nm;
+                if (!have_st && stat(child_full.c_str(), &st) != 0) {
+                    if (errno == ENOENT || errno == ENOTDIR) { errno = 0; continue; }
+                    int e = errno;
+                    closedir(dp);
+                    walk_err = (sstream() << "walkPackFiles '" << child_full << "': " << strerror(e)).str();
+                    return false;
+                }
+                bool cycle = false;
+                for (auto const & a : ancestors) {
+                    if (a.first == st.st_dev && a.second == st.st_ino) { cycle = true; break; }
+                }
+                if (!cycle) {
+                    ancestors.emplace_back(st.st_dev, st.st_ino);
+                    std::string child_rel = rel_dir.empty() ? std::string(nm) : rel_dir + "/" + nm;
+                    bool ok = walk(child_full, child_rel);
+                    ancestors.pop_back();
+                    if (!ok) { closedir(dp); return false; }
+                }
+            } else if (is_reg && has_pack_ext(nv)) {
+                out.push_back(rel_dir.empty() ? std::string(nm) : rel_dir + "/" + nm);
+            }
+            errno = 0;
+        }
+        if (errno != 0) {
+            int e = errno;
+            closedir(dp);
+            walk_err = (sstream() << "walkPackFiles '" << full_dir << "': " << strerror(e)).str();
+            return false;
+        }
+        closedir(dp);
+        return true;
+    };
+    if (!walk(root, "")) return io_result_mk_error(walk_err.c_str());
+    object * arr = lean_alloc_array(0, out.size());
+    for (std::string const & s : out)
+        arr = lean_array_push(arr, lean_mk_string(s.c_str()));
+    return io_result_mk_ok(arr);
+#else
+    (void)odir;
+    return io_result_mk_error("walkPackFiles: not supported on this platform");
+#endif
+}
+
+/* packFreshFiles (packs : @& Array String) (root : @& String) : IO (Array String) */
 extern "C" LEAN_EXPORT obj_res lean_paperlean_pack_fresh_files(b_obj_arg opacks, b_obj_arg oroot) {
     object * out = lean_alloc_array(0, 0);
 #if defined(LEAN_MMAP) && !defined(LEAN_WINDOWS)
@@ -3034,6 +3323,14 @@ extern "C" LEAN_EXPORT uint8_t lean_paperlean_pack_module_is_module(uint32_t id)
     return p && (p->modules[idx].flags & pack_module_is_module);
 }
 
+/* packModuleHasIR (m : UInt32) : Bool
+   Whether `m` has an IR chain packed (`.ir.sig` / `.ir`). */
+extern "C" LEAN_EXPORT uint8_t lean_paperlean_pack_module_has_ir(uint32_t id) {
+    uint32_t idx;
+    loaded_pack * p = pack_of(id, idx);
+    return p && p->modules[idx].ir_chain >= 0;
+}
+
 /* packModuleParts (m : UInt32) (ir : Bool) (count : UInt32) (readRoot? : @& Option String) :
      BaseIO (Option (Array (ModuleData × CompactedRegion)))
    The first `count` parts of the `.olean` or IR chain of `m` as `readModuleDataParts` reads them, if
@@ -3051,7 +3348,7 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_pack_module_parts(uint32_t id, uin
     char const * read_root = lean_is_scalar(read_root_opt) ? nullptr : lean_string_cstr(lean_ctor_get(read_root_opt, 0));
     if (read_root) {
         pack_chain const & c = p->chains[chain];
-        for (uint32_t i = c.first; i < c.first + count; i++) {
+        for (uint32_t i = c.first; i < c.first + c.count; i++) {
             std::string path = pack_part_path(*p, p->entries[i], read_root);
             if (!source_file_matches(path, p->identity(i))) return lean_box(0);
         }

@@ -74,9 +74,27 @@ def instantiateLevelParamsArray (e : Expr) (paramNames : Array Name) (lvls : Arr
     e.instantiateLevelParamsCore fun p =>
       getParamSubstArray paramNames lvls p 0
 
+private def getParamSubstOrDefault (d : Level) : List Name → List Level → Name → Level
+  | p::ps, u::us, p' => if p == p' then u else getParamSubstOrDefault d ps us p'
+  | _,     _,     _  => d
+
+private def substLevelParams (paramNames : List Name) (lvls : List Level) : Level → Level
+  | u@(.succ v)     => if u.hasParam then u.updateSucc! (substLevelParams paramNames lvls v) else u
+  | u@(.max v₁ v₂)  => if u.hasParam then u.updateMax! (substLevelParams paramNames lvls v₁) (substLevelParams paramNames lvls v₂) else u
+  | u@(.imax v₁ v₂) => if u.hasParam then u.updateIMax! (substLevelParams paramNames lvls v₁) (substLevelParams paramNames lvls v₂) else u
+  | u@(.param n)    => getParamSubstOrDefault u paramNames lvls n
+  | u               => u
+
+private def substLevelList (paramNames : List Name) (lvls : List Level) : List Level → List Level
+  | []    => []
+  | u::us => substLevelParams paramNames lvls u :: substLevelList paramNames lvls us
+
 /-- The `const` and `sort` case of `instantiateLevelParamsCore.replaceFn`, for
-`instantiateLevelParamsNative`. -/
+`instantiateLevelParamsNative`, specialized to avoid per-leaf closure and `Option` allocations. -/
 @[export lean_paperlean_inst_lparams_leaf]
 private def instantiateLevelParamsLeaf (e : Expr) (paramNames : List Name) (lvls : List Level) : Expr :=
-  (instantiateLevelParamsCore.replaceFn (getParamSubst paramNames lvls) e).getD e
+  match e with
+  | .const _ us => e.updateConst! (substLevelList paramNames lvls us)
+  | .sort u     => e.updateSort! (substLevelParams paramNames lvls u)
+  | _           => e
 -- Modified by PaperLean.

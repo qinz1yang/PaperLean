@@ -18,6 +18,7 @@ import Lean.CoreM
 import Lean.Compiler.Options
 import Lake.PaperLean.BuildEnv
 import Lake.PaperLean.Env
+import Lake.PaperLean.ServerHook
 
 /-! # Common Build Actions
 Low level actions to build common Lean artifacts via the Lean toolchain.
@@ -112,9 +113,15 @@ def withChildSetup (launchDir : BaseIO (Option FilePath)) (file : FilePath)
   -- PaperLean: with the olean packs written so far during the build (`Lake.PaperLean.BuildData`),
   -- which the logged command leaves out, so that the log that the trace records is Lake's
   logVerbose (mkCmdLog spawnArgs)
+  -- PaperLean: when fork serving is opted in for `paperlean build` (`Lake.PaperLean.Server`), route the compile
+  -- to the build's fork server for its variables, which serves it identically to a fresh `lean` or falls back cleanly.
+  let cenv := spawnArgs.env ++ (← childEnv)
+  let serve := match ← PaperLean.ServerHook.socketFor lean cenv with
+    | some s => #[("PAPERLEAN_LEAN_SERVER", some s)]
+    | none => #[]
   let out ← rawProc (quiet := true) { spawnArgs with
     args := args.set! (args.size - 2) setupPath.toString
-    env := spawnArgs.env ++ (← childEnv) }
+    env := cenv ++ serve }
   let outLogPos ← getLogPos
   unless out.stdout.isEmpty do
     let txt ← out.stdout.split '\n' |>.foldM (init := "") fun (txt : String) ln => do

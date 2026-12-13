@@ -46,8 +46,10 @@ PILES = {
 SKIP = {"async_select_channel.lean", "sync_mutex.lean"}
 VARIANTS = {
     "exact": {"PAPERLEAN_EXACT": "1"},
-    # (every search kept, as the problems of these files are small)
-    "oracle": {"PAPERLEAN_REUSE": "1", "PAPERLEAN_REUSE_ORACLE": "1", "PAPERLEAN_REUSE_MIN_HEARTBEATS": "0"},
+    # (every search kept, as the problems of these files are small; Phase 16 caches disabled here
+    # so `oracle` compares speculation reuse against `exact` like-for-like)
+    "oracle": {"PAPERLEAN_REUSE": "1", "PAPERLEAN_REUSE_ORACLE": "1", "PAPERLEAN_REUSE_MIN_HEARTBEATS": "0",
+               "PAPERLEAN_DEFEQ_CACHE": "0", "PAPERLEAN_TC_CROSS_CMD_CACHE": "0"},
 }
 ARTIFACTS = ["olean", "olean.server", "olean.private", "ilean", "c"]
 TIMEOUT = 600

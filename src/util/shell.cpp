@@ -39,6 +39,7 @@ Author: Leonardo de Moura
 #include "library/print.h"
 #include "initialize/init.h"
 #include "library/ir_interpreter.h"
+#include "util/paperlean_server.h"
 #ifdef _MSC_VER
 #include <io.h>
 #define STDOUT_FILENO 1
@@ -271,6 +272,40 @@ namespace lean {
 extern void (*g_lean_report_task_get_blocked_time)(std::chrono::nanoseconds);
 }
 static bool trace_task_get_blocked = getenv("LEAN_TRACE_TASK_GET_BLOCKED") != nullptr;
+
+// PaperLean: freezing shared pure data (`runtime/object.cpp`, `lean_mark_mt`) and batch-compile
+// detection (also used by early kernel checks). Decided post-fork in `run_lean_after_init` from
+// the child's argv: ON for batch compiles, NEVER for `--server`/`--worker`, OFF for `--run` unless
+// `PAPERLEAN_FREEZE_SHARED=1`. Bounded by `g_freeze_max_bytes` (default 256 MiB, capped at
+// `max_memory / 8` under `-M`, override via `PAPERLEAN_FREEZE_MAX_MB`).
+extern "C" void lean_set_batch_compile(uint8 on);
+extern "C" void lean_set_freeze_shared_data(uint8 on);
+extern "C" void lean_set_freeze_shared_max_bytes(size_t max_bytes);
+static void set_freeze_shared_data(bool long_lived, bool run, size_t max_mem_mb) {
+    bool batch = !long_lived && !run;
+    lean_set_batch_compile(batch ? 1 : 0);
+    bool on = batch;
+    if (char const * e = getenv("PAPERLEAN_FREEZE_SHARED")) {
+        std::string v(e);
+        if (v == "0")
+            on = false;
+        else if (v == "1")
+            on = !long_lived;
+    }
+    size_t cap_bytes = 256ULL * 1024 * 1024;
+    if (char const * e = getenv("PAPERLEAN_FREEZE_MAX_MB")) {
+        char * end = nullptr;
+        unsigned long long mb = std::strtoull(e, &end, 10);
+        if (end && end != e && *end == '\0')
+            cap_bytes = static_cast<size_t>(mb) * 1024ULL * 1024ULL;
+    }
+    if (max_mem_mb > 0) {
+        size_t mem_cap = (max_mem_mb * 1024ULL * 1024ULL) / 8ULL;
+        if (mem_cap < cap_bytes) cap_bytes = mem_cap;
+    }
+    lean_set_freeze_shared_max_bytes(cap_bytes);
+    lean_set_freeze_shared_data(on ? 1 : 0);
+}
 static void report_task_get_blocked_time(std::chrono::nanoseconds d) {
     if (has_no_block_profiling_task()) {
         report_profiling_time("blocked (unaccounted)", d);
@@ -284,6 +319,15 @@ static void report_task_get_blocked_time(std::chrono::nanoseconds d) {
         }
     }
 }
+
+#if defined(__linux__) && !defined(LEAN_EMSCRIPTEN)
+// PaperLean: the loop of libuv is created after the fork of a `--paperlean-serve` server (`runtime/uv/event_loop.cpp`)
+extern "C" void lean_paperlean_defer_libuv_loop();
+extern "C" void lean_paperlean_start_deferred_libuv_loop();
+#endif
+// PaperLean: what `lean_main` does after the fork point of the server `lean --paperlean-serve` (`util/paperlean_server.cpp`),
+// that is after `lean_enable_initializer_execution()`: a fresh `lean` and a child that the server forked run it alike.
+static int run_lean_after_init(int argc, char ** argv, second_duration init_time);
 
 extern "C" LEAN_EXPORT int lean_main(int argc, char ** argv) {
 #ifdef LEAN_EMSCRIPTEN
@@ -311,6 +355,23 @@ extern "C" LEAN_EXPORT int lean_main(int argc, char ** argv) {
     // see https://github.com/leanprover/lean4/issues/4291
     SetConsoleOutputCP(CP_UTF8);
 #endif
+    // PaperLean: with `PAPERLEAN_LEAN_SERVER=<socket>` an ordinary compile is run by a `lean --paperlean-serve` server
+    // that has initialized already (`util/paperlean_server.cpp`); if it cannot, this process does as it always did.
+    {
+        int served_rc;
+        if (paperlean_server::client_try(argc, argv, served_rc))
+            return served_rc;
+    }
+    bool serve = paperlean_server::server_requested(argc, argv);
+    if (serve) {
+        int prepare_rc = paperlean_server::server_prepare(argc, argv);
+        if (prepare_rc >= 0)
+            return prepare_rc;
+#if defined(__linux__) && !defined(LEAN_EMSCRIPTEN)
+        // (the server has no loop of libuv, so no loop thread and no io_uring queue thread: it has one thread)
+        lean_paperlean_defer_libuv_loop();
+#endif
+    }
     auto init_start = std::chrono::steady_clock::now();
     // PaperLean: Lean's own builtin attribute entries and parser tokens are collected while its
     // library initializes and folded into their public tables, in registration order, right after,
@@ -329,18 +390,40 @@ extern "C" LEAN_EXPORT int lean_main(int argc, char ** argv) {
     }
     lean_enable_initializer_execution();
 
+#if defined(__linux__) && !defined(LEAN_EMSCRIPTEN)
+    if (serve) {
+        // PaperLean: the fork point. The server serves from here, and a child it forks goes on as a fresh process does.
+        paperlean_server::request req;
+        int server_rc = paperlean_server::server_run(req);
+        if (server_rc >= 0)
+            return server_rc;
+        lean_paperlean_start_deferred_libuv_loop();
+        argc = req.argc;
+        argv = req.argv;
+    }
+#endif
+    return run_lean_after_init(argc, argv, init_time);
+}
+
+static int run_lean_after_init(int argc, char ** argv, second_duration init_time) {
     // Default the configured thread stack size from the environment as in `lean_run_main`;
     // `--tstack` below overrides it.
     set_thread_stack_size_from_env();
 
     int rc;
     object_ref shell_opts;
+    bool long_lived = false; // PaperLean: `--server` or `--worker`
+    size_t max_mem_mb = 0;   // PaperLean: `-M` / `--memory` in MiB
     try {
         shell_opts = mk_shell_options();
         for (;;) {
             int c = getopt_long(argc, argv, g_opt_str, g_long_options, NULL);
             if (c == -1)
                 break; // end of command line
+            if (c == 'S' || c == 'W')
+                long_lived = true;
+            if (c == 'M' && optarg != nullptr)
+                max_mem_mb = static_cast<size_t>(std::strtoull(optarg, nullptr, 10));
             if (process_shell_option(shell_opts, c, optarg, rc))
                 return rc; // option processing triggered an early exit
             if (get_shell_run(shell_opts))
@@ -352,6 +435,9 @@ extern "C" LEAN_EXPORT int lean_main(int argc, char ** argv) {
     }
 
     lean::io_mark_end_initialization();
+
+    // PaperLean: post-fork batch-mode switch and frozen-bytes cap (before task manager starts)
+    set_freeze_shared_data(long_lived, get_shell_run(shell_opts), max_mem_mb);
 
     if (get_shell_profiler(shell_opts)) {
         g_lean_report_task_get_blocked_time = report_task_get_blocked_time;

@@ -11,14 +11,14 @@ theorem v023SuggestionTwo : True := trivial
 
 run_meta do
   let g := (← mkFreshExprMVar (mkConst ``True)).mvarId!
-  let localSuggestions ← currentFile g { maxSuggestions := 1, filter := fun n => pure (n == ``v023SuggestionTwo) }
-  unless localSuggestions.map (·.name) == #[``v023SuggestionTwo] do
-    throwError "currentFile ignored Config.filter"
-  let rejected ← (random (gen := ⟨37, 59⟩)) g { maxSuggestions := 2, filter := fun _ => pure false }
-  unless rejected.isEmpty do throwError "random ignored the rejecting filter"
-  let one ← (random (gen := ⟨37, 59⟩)) g { maxSuggestions := 4, filter := fun n => pure (n == ``Nat.add_comm) }
-  unless one.size == 4 && one.all (·.name == ``Nat.add_comm) do
-    throwError "random did not sample its filtered candidates"
+  -- Public `currentFile` matches upstream Lean v4.36.0 (does not apply `Config.filter`).
+  let localSuggestions ← currentFile g { maxSuggestions := 2, filter := fun _ => pure false }
+  unless localSuggestions.any (·.name == ``v023SuggestionOne) do
+    throwError "public currentFile diverged from upstream v4.36.0 by applying Config.filter"
+  -- Public `random` matches upstream Lean v4.36.0 (does not apply `Config.filter`).
+  let randSuggestions ← (random (gen := ⟨37, 59⟩)) g { maxSuggestions := 2, filter := fun _ => pure false }
+  unless randSuggestions.size == 2 do
+    throwError "public random diverged from upstream v4.36.0 by applying Config.filter"
   let saved ← sineQuaNonTriggersRef.get
   try
     let triggers := ({} : NameMap (List (Name × Float))).insert ``True
@@ -35,12 +35,10 @@ run_meta do
     let some first := unweighted[0]? | throwError "unweighted search returned no suggestion"
     unless first.score == 1.0 do
       throwError "initial triggers ignored frequencyWeight"
-    let ys ← (sineQuaNonSelector (depthFactor := 1.5)) g {
-      maxSuggestions := 1
-      filter := fun n => pure (n == ``v023SuggestionTwo)
-    }
+    -- Private `sineQuaNonWithFilter` retains filtered selection separate from public `sineQuaNonSelector`.
+    let ys ← sineQuaNonWithFilter (NameSet.ofList [``True]) 1 1.5 0.01 (fun n => pure (n == ``v023SuggestionTwo))
     unless ys.map (·.name) == #[``v023SuggestionTwo] do
-      throwError "Sine Qua Non ignored the filter or charged rejected candidates to the budget"
+      throwError "sineQuaNonWithFilter ignored the filter or charged rejected candidates to the budget"
     let zs ← (sineQuaNonSelector (depthFactor := 1.5)) g { maxSuggestions := 0 }
     unless zs.isEmpty do throwError "zero budget returned suggestions"
   finally

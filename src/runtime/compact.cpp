@@ -10,6 +10,8 @@ Modified by PaperLean.
 #include <unordered_map>
 #include <vector>
 #include <cstring>
+#include <cstdlib>
+#include <new>
 #include <lean/lean.h>
 #include "runtime/hash.h"
 #include "runtime/compact.h"
@@ -32,46 +34,102 @@ Modified by PaperLean.
 #endif
 
 #define LEAN_COMPACTOR_INIT_SZ 1024*1024
-#define LEAN_MAX_SHARING_TABLE_INITIAL_SIZE 1024*1024
+// PaperLean: initial capacities of the open-addressing tables below (powers of two; they double when half full).
+// The node-based set this replaces started with 2^20 buckets (8 MB) per compactor, i.e. per module and part chain.
+#define LEAN_MAX_SHARING_TABLE_INITIAL_SIZE (1u << 14)
+#define LEAN_OBJ_TABLE_INITIAL_LOG2 14
 
 // uncomment to track the number of each kind of object in an .olean file
 // #define LEAN_TAG_COUNTERS
 
 namespace lean {
 
-struct max_sharing_key {
-    size_t m_offset;
-    size_t m_size;
-    max_sharing_key(size_t offset, size_t sz):m_offset(offset), m_size(sz) {}
-};
-
-struct max_sharing_hash {
-    object_compactor * m;
-    max_sharing_hash(object_compactor * manager):m(manager) {}
-    unsigned operator()(max_sharing_key const & k) const {
-        return hash_str(k.m_size, reinterpret_cast<unsigned char const *>(m->m_begin) + k.m_offset, 17);
-    }
-};
-
-struct max_sharing_eq {
-    object_compactor * m;
-    max_sharing_eq(object_compactor * manager):m(manager) {}
-    bool operator()(max_sharing_key const & k1, max_sharing_key const & k2) const {
-        if (k1.m_size != k2.m_size) return false;
-        return memcmp(reinterpret_cast<char*>(m->m_begin) + k1.m_offset, reinterpret_cast<char*>(m->m_begin) + k2.m_offset, k1.m_size) == 0;
-    }
-};
-
-
+// PaperLean: the structural-sharing table is an open-addressing set of the compacted objects' (offset, size, hash)
+// (linear probing, power-of-two capacity, at most half full) instead of a node-based `unordered_set`. An object is
+// inserted only when no byte-equal one is present, so every content occurs at most once and a lookup's result is a
+// function of the contents alone: the emitted bytes are the same as with the node-based set. The stored 64-bit hash
+// (the same `hash_str` as before) avoids most `memcmp`s and any rehashing of object bytes when the table grows.
 struct object_compactor::max_sharing_table {
-    lean::unordered_set<max_sharing_key, max_sharing_hash, max_sharing_eq> m_table;
+    struct entry { size_t m_offset; size_t m_size; uint64 m_hash; };  // m_size == 0: empty slot
+    entry * m_table;
+    size_t m_mask;
+    size_t m_count = 0;
     // The offsets of the bignums by their values: their bytes hold a pointer to their digits, which
     // `m_table` would compare.
     std::unordered_map<std::string, size_t> m_mpz_table;
-    max_sharing_table(object_compactor * manager):
-        m_table(LEAN_MAX_SHARING_TABLE_INITIAL_SIZE, max_sharing_hash(manager), max_sharing_eq(manager)) {
+    max_sharing_table():
+        m_table(static_cast<entry *>(calloc(LEAN_MAX_SHARING_TABLE_INITIAL_SIZE, sizeof(entry)))),
+        m_mask(LEAN_MAX_SHARING_TABLE_INITIAL_SIZE - 1) {
+        if (!m_table) throw std::bad_alloc();
+    }
+    ~max_sharing_table() { free(m_table); }
+    max_sharing_table(max_sharing_table const &) = delete;
+    max_sharing_table & operator=(max_sharing_table const &) = delete;
+    void grow() {
+        size_t old_cap = m_mask + 1;
+        size_t new_cap = old_cap * 2;
+        entry * nt = static_cast<entry *>(calloc(new_cap, sizeof(entry)));
+        if (!nt) throw std::bad_alloc();
+        size_t nmask = new_cap - 1;
+        for (size_t j = 0; j < old_cap; j++) {
+            entry const & e = m_table[j];
+            if (e.m_size == 0) continue;
+            size_t i = static_cast<size_t>(e.m_hash) & nmask;
+            while (nt[i].m_size != 0) i = (i + 1) & nmask;
+            nt[i] = e;
+        }
+        free(m_table);
+        m_table = nt;
+        m_mask = nmask;
     }
 };
+
+static inline size_t obj_table_hash(object * o, unsigned shift) {
+    // Fibonacci hashing of the address: the top bits of the product
+    return static_cast<size_t>((reinterpret_cast<uint64>(o) * 0x9E3779B97F4A7C15ull) >> shift);
+}
+
+bool object_compactor::obj_find(object * o, object_offset & r) const {
+    size_t i = obj_table_hash(o, m_obj_shift);
+    for (;;) {
+        obj_entry const & e = m_obj_table[i];
+        if (e.m_key == nullptr) return false;
+        if (e.m_key == o) { r = e.m_val; return true; }
+        i = (i + 1) & m_obj_mask;
+    }
+}
+
+void object_compactor::obj_grow() {
+    size_t old_cap = m_obj_mask + 1;
+    size_t new_cap = old_cap * 2;
+    obj_entry * nt = static_cast<obj_entry *>(calloc(new_cap, sizeof(obj_entry)));
+    if (!nt) throw std::bad_alloc();
+    unsigned nshift = m_obj_shift - 1;
+    size_t nmask = new_cap - 1;
+    for (size_t j = 0; j < old_cap; j++) {
+        obj_entry const & e = m_obj_table[j];
+        if (e.m_key == nullptr) continue;
+        size_t i = obj_table_hash(e.m_key, nshift);
+        while (nt[i].m_key != nullptr) i = (i + 1) & nmask;
+        nt[i] = e;
+    }
+    free(m_obj_table);
+    m_obj_table = nt;
+    m_obj_mask = nmask;
+    m_obj_shift = nshift;
+}
+
+// insert if absent, as `unordered_map::insert`
+void object_compactor::obj_insert(object * o, object_offset off) {
+    if ((m_obj_count + 1) * 2 > m_obj_mask + 1) obj_grow();
+    size_t i = obj_table_hash(o, m_obj_shift);
+    for (;;) {
+        obj_entry & e = m_obj_table[i];
+        if (e.m_key == o) return;
+        if (e.m_key == nullptr) { e.m_key = o; e.m_val = off; m_obj_count++; return; }
+        i = (i + 1) & m_obj_mask;
+    }
+}
 
 LEAN_EXPORT std::vector<lib_info> get_loaded_libs() {
     std::vector<lib_info> libs;
@@ -141,7 +199,7 @@ std::vector<lib_info> object_compactor::used_libs() const {
 
 object_compactor::object_compactor(void * base_addr, std::vector<region_view> dep_regions,
                                    bool allow_closures):
-    m_max_sharing_table(new max_sharing_table(this)),
+    m_max_sharing_table(new max_sharing_table()),
     m_dep_regions(std::move(dep_regions)),
     m_libs(get_loaded_libs()),
     m_allow_closures(allow_closures),
@@ -152,9 +210,14 @@ object_compactor::object_compactor(void * base_addr, std::vector<region_view> de
     // Sort dep regions by `begin` address for binary search in `to_offset`.
     std::sort(m_dep_regions.begin(), m_dep_regions.end(),
               [](region_view const & a, region_view const & b) { return a.begin < b.begin; });
+    m_obj_table = static_cast<obj_entry *>(calloc(size_t(1) << LEAN_OBJ_TABLE_INITIAL_LOG2, sizeof(obj_entry)));
+    if (!m_obj_table) throw std::bad_alloc();
+    m_obj_mask = (size_t(1) << LEAN_OBJ_TABLE_INITIAL_LOG2) - 1;
+    m_obj_shift = 64 - LEAN_OBJ_TABLE_INITIAL_LOG2;
 }
 
 object_compactor::~object_compactor() {
+    free(m_obj_table);
     free(m_begin);
 }
 
@@ -188,18 +251,29 @@ void * object_compactor::alloc(size_t sz) {
 object_offset object_compactor::save(object * o, object * new_o) {
     lean_assert(m_begin <= new_o && new_o < m_end);
     object_offset off = reinterpret_cast<object_offset>(reinterpret_cast<char*>(new_o) - reinterpret_cast<char*>(m_begin) + reinterpret_cast<size_t>(m_base_addr));
-    m_obj_table.insert(std::make_pair(o, off));
+    obj_insert(o, off);
     return off;
 }
 
 object_offset object_compactor::save_max_sharing(object * o, object * new_o, size_t new_o_sz) {
-    max_sharing_key k(reinterpret_cast<char*>(new_o) - reinterpret_cast<char*>(m_begin), new_o_sz);
-    auto it = m_max_sharing_table->m_table.find(k);
-    if (it != m_max_sharing_table->m_table.end()) {
-        m_end = new_o;
-        new_o = reinterpret_cast<lean_object*>(reinterpret_cast<char*>(m_begin) + it->m_offset);
-    } else {
-        m_max_sharing_table->m_table.insert(k);
+    max_sharing_table & t = *m_max_sharing_table;
+    char * begin = static_cast<char*>(m_begin);
+    size_t new_off = reinterpret_cast<char*>(new_o) - begin;
+    uint64 h = hash_str(new_o_sz, reinterpret_cast<unsigned char const *>(new_o), 17);
+    if ((t.m_count + 1) * 2 > t.m_mask + 1) t.grow();
+    size_t i = static_cast<size_t>(h) & t.m_mask;
+    for (;;) {
+        max_sharing_table::entry & e = t.m_table[i];
+        if (e.m_size == 0) {
+            e.m_offset = new_off; e.m_size = new_o_sz; e.m_hash = h; t.m_count++;
+            break;
+        }
+        if (e.m_hash == h && e.m_size == new_o_sz && memcmp(begin + e.m_offset, new_o, new_o_sz) == 0) {
+            m_end = new_o;
+            new_o = reinterpret_cast<lean_object*>(begin + e.m_offset);
+            break;
+        }
+        i = (i + 1) & t.m_mask;
     }
     return save(o, new_o);
 }
@@ -219,9 +293,9 @@ object_offset object_compactor::to_offset(object * o) {
     if (lean_is_scalar(o)) {
         return o;
     } else {
-        auto it = m_obj_table.find(o);
-        if (it != m_obj_table.end()) {
-            return it->second;
+        object_offset found;
+        if (obj_find(o, found)) {
+            return found;
         }
         // Only check dep regions for non-heap objects
         if (!m_dep_regions.empty() && !lean_has_rc(o)) {
@@ -238,7 +312,7 @@ object_offset object_compactor::to_offset(object * o) {
                     // Object is in this dep region, compute its base_addr-relative pointer
                     object_offset off = reinterpret_cast<object_offset>(
                         reinterpret_cast<size_t>(region.base_addr) + (addr - static_cast<char *>(region.begin)));
-                    m_obj_table.insert(std::make_pair(o, off));
+                    obj_insert(o, off);
                     return off;
                 }
             }

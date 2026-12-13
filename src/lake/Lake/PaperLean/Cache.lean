@@ -57,6 +57,19 @@ public def root? : BaseIO (Option FilePath) := do
     return some (FilePath.mk dir)
   return (· / "paperlean") <$> (← getSystemCacheHome?)
 
+/-- Create any missing components of a default cache ancestor privately (`0700`), without altering
+existing ancestors. -/
+partial def createPrivateAncestors (dir : FilePath) : IO Unit := do
+  let s := dir.toString
+  let trimmed := if s.length > 1 then (s.dropEndWhile (· == '/')).toString else s
+  let dir : FilePath := ⟨if trimmed.isEmpty then "/" else trimmed⟩
+  try discard <| dir.symlinkMetadata catch
+    | .noFileOrDirectory .. =>
+      if let some parent := dir.parent then
+        if parent != dir then createPrivateAncestors parent
+      Lean.PaperLean.privateCacheRoot dir.toString
+    | e => throw e
+
 /-- Create a cache root. Automatically selected per-user caches are private, including before
 writing temporary files; an explicit `PAPERLEAN_CACHE_DIR` keeps the caller's sharing policy. -/
 public def ensureRoot (root : FilePath) : IO Unit := do
@@ -68,11 +81,7 @@ public def ensureRoot (root : FilePath) : IO Unit := do
         let .ok configured ← (IO.FS.realPath defaultRoot).toBaseIO | pure false
         pure (actual == configured)
       if isDefault then
-        try discard <| systemCache.symlinkMetadata catch
-          | .noFileOrDirectory .. =>
-            if let some parent := systemCache.parent then IO.FS.createDirAll parent
-            Lean.PaperLean.privateCacheRoot systemCache.toString
-          | e => throw e
+        createPrivateAncestors systemCache
         -- Protect the configured alias as well as the actual argument: if the alias
         -- changes after recognition, the caller still writes through its protected root.
         Lean.PaperLean.privateCacheRoot defaultRoot.toString

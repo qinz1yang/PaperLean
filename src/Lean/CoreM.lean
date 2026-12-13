@@ -11,6 +11,7 @@ public import Lean.ResolveName
 public import Lean.Language.Basic
 import Init.While
 import Lean.Compiler.NoncomputableAttr
+import Lean.PaperLean.Heartbeats
 
 public section
 
@@ -798,6 +799,16 @@ def wrapAsyncAsSnapshot {α : Type} (act : α → CoreM Unit) (cancelTk? : Optio
         unless e.isInterrupt do
           logError e.toMessageData
       finally
+        if ← PaperLean.heartbeatsEnabled then
+          let stop ← IO.getNumHeartbeats
+          let c ← read
+          let startPosRaw := c.ref.getPos?.getD 0
+          let pos := c.fileMap.toPosition startPosRaw
+          let endPos := c.fileMap.toPosition (c.ref.getTailPos?.getD startPosRaw)
+          let pfx := "elaborating proof of "
+          let label := if desc.startsWith pfx then (desc.drop pfx.length).toString else desc
+          PaperLean.recordHeartbeat label pos.line.toUInt32 pos.column.toUInt32 endPos.line.toUInt32
+            endPos.column.toUInt32 c.initHeartbeats.toUInt64 stop.toUInt64 c.maxHeartbeats.toUInt64
         addTraceAsMessages
       get
   let ctx ← readThe Core.Context

@@ -263,6 +263,112 @@ def currentArtifact (pkgs : Array Package) : IO (String → IO Bool) := do
     known.modify (·.insert stem b)
     return b
 
+/-- Maps a relative artifact path under `leanLibDir` (`Foo.olean`, `.olean.server`, `.olean.private`,
+`.ir.sig`, `.ir`) to its module's `.olean` key. -/
+def artifactModuleKey (rel : String) : String :=
+  if rel.endsWith ".olean.server" then (rel.dropEnd 7).toString
+  else if rel.endsWith ".olean.private" then (rel.dropEnd 8).toString
+  else if rel.endsWith ".ir.sig" then (rel.dropEnd 7).toString ++ ".olean"
+  else if rel.endsWith ".ir" then (rel.dropEnd 3).toString ++ ".olean"
+  else rel
+
+/-- Whether a relative artifact path under `pkg.leanLibDir` belongs to a current module of `pkg`
+whose `.lean` source file exists, matching `currentArtifact`. -/
+def currentRelArtifact (pkg : Package) : IO (String → IO Bool) := do
+  let known ← IO.mkRef ({} : Std.HashMap String Bool)
+  let exts := [".olean.server", ".olean.private", ".olean", ".ir.sig", ".ir"]
+  return fun rel => do
+    let stem := (exts.findSome? (rel.dropSuffix? ·)).map (·.toString) |>.getD rel
+    if let some b := (← known.get).get? stem then return b
+    let name := (stem.splitOn "/").foldl (init := Name.anonymous) Name.mkStr
+    let b ← match pkg.findModule? name with
+      | some mod => mod.leanFile.pathExists
+      | none => pure false
+    known.modify (·.insert stem b)
+    return b
+
+/-- The exact subset of relative packable files that `OLeanPack.create` / `chainsBelow` chains into
+a pack (`.olean` + optional `.olean.server` + optional `.olean.private`, and `.ir.sig` + optional
+`.ir`). -/
+def expectedPackFiles (files : Array String) : Std.HashSet String := Id.run do
+  let present : Std.HashSet String := files.foldl (·.insert ·) {}
+  let mut expected : Std.HashSet String := {}
+  for rel in files do
+    if rel.endsWith ".olean" then
+      expected := expected.insert rel
+      let srv := rel ++ ".server"
+      if present.contains srv then
+        expected := expected.insert srv
+        let priv := rel ++ ".private"
+        if present.contains priv then
+          expected := expected.insert priv
+    else if rel.endsWith ".ir.sig" then
+      expected := expected.insert rel
+      let ir := (rel.dropEnd 4).toString
+      if present.contains ir then
+        expected := expected.insert ir
+  return expected
+
+/-- Compares the expected relative files on disk against the effective pack inventory
+`(freshArr, staleArr)` in both directions, returning `(staleModules, totalModules)`. -/
+def comparePackInventory (expected : Std.HashSet String) (freshArr staleArr : Array String) :
+    Nat × Nat := Id.run do
+  let fresh : Std.HashSet String := freshArr.foldl (·.insert ·) {}
+  let mut staleMods : Std.HashSet String := {}
+  let mut allMods : Std.HashSet String := {}
+  for rel in expected do
+    let modKey := artifactModuleKey rel
+    allMods := allMods.insert modKey
+    unless fresh.contains rel do
+      staleMods := staleMods.insert modKey
+  for f in freshArr do
+    let modKey := artifactModuleKey f
+    allMods := allMods.insert modKey
+    unless expected.contains f do
+      staleMods := staleMods.insert modKey
+  for f in staleArr do
+    let modKey := artifactModuleKey f
+    allMods := allMods.insert modKey
+    staleMods := staleMods.insert modKey
+  return (staleMods.size, allMods.size)
+
+/-- Whether `pkg` has at least one current packable module (matching `prepare`'s `currentArtifact`
+filter and `OLeanPack.create`'s chain roots). -/
+public def hasCurrentPackableModule (pkg : Package) : IO Bool := do
+  let relFiles ← Lean.PaperLean.OLeanPack.walkPackFiles pkg.leanLibDir.toString
+  if relFiles.isEmpty then return false
+  let current ← currentRelArtifact pkg
+  for rel in relFiles do
+    if (rel.endsWith ".olean" || rel.endsWith ".ir.sig") && (← current rel) then
+      return true
+  return false
+
+/-- Compares the effective pack inventory (`packs`, in precedence order) against all packable files
+under `root` (e.g., Lean's installed `lib/lean`, matching `BuildData.chainsBelow`) in both
+directions. -/
+public def dirPackStaleness (root : FilePath) (packs : Array FilePath) : IO (Nat × Nat) := do
+  let (freshArr, staleArr) ← Lean.PaperLean.OLeanPack.inventory packs root
+  let relFiles ← Lean.PaperLean.OLeanPack.walkPackFiles root.toString
+  let expected := expectedPackFiles relFiles
+  return comparePackInventory expected freshArr staleArr
+
+/-- Compares the effective base-plus-delta pack inventory (`packs`, in precedence order) against
+`pkg`'s current built modules on disk (filtered by `currentArtifact`, matching `prepare`) in both
+directions: counts any current packable file on disk not served freshly by `packs` and any file in
+the effective pack inventory that is stale or no longer belongs to a current built module on disk
+(e.g. deleted `.olean`, deleted `.lean`, or changed/deleted `.ir`), plus total distinct modules
+across both sets. -/
+public def packStaleness (pkg : Package) (packs : Array FilePath) : IO (Nat × Nat) := do
+  let (freshArr, staleArr) ← Lean.PaperLean.OLeanPack.inventory packs pkg.leanLibDir
+  let relFiles ← Lean.PaperLean.OLeanPack.walkPackFiles pkg.leanLibDir.toString
+  let current ← currentRelArtifact pkg
+  let mut curFiles : Array String := #[]
+  for rel in relFiles do
+    if ← current rel then
+      curFiles := curFiles.push rel
+  let expected := expectedPackFiles curFiles
+  return comparePackInventory expected freshArr staleArr
+
 /-- `lib`, the native library of `pkg` that prepared data keeps, with what was found of its modules
 only for those whose files are still those of `oldPack`, the pack (or binding) that it holds for: the
 others are `outdated`. A module that did not change and imports one that runs in the interpreter still
@@ -371,7 +477,7 @@ def nativeKey (lean : LeanInstall) (pkg : Package) (pack : String) (mods others 
   let vars ← #["PAPERLEAN_EVAL_SECONDS", "PAPERLEAN_EVAL_MEMORY", "PAPERLEAN_UNIT_BYTES"].mapM fun v =>
     return s!"{v}={(← IO.getEnv v).getD ""}"
   let compilerId := (← nativeCompiler? lean).map (·.2) |>.getD "unsupported compiler"
-  return Cache.key <| #["native-portable-checked-v6", compilerId, pack, packageConfig lean pkg] ++ vars ++
+  return Cache.key <| #["native-portable-checked-v7", compilerId, pack, packageConfig lean pkg] ++ vars ++
     mods.map (fun m => s!"{m.name}\t{(hashes.getD m.cFile.toString default).2}") ++
     others.map (s!"other\t{·.name}") ++ deps
 
@@ -650,35 +756,36 @@ def enoughSpace (dir : FilePath) (need : Nat) (what : String) : IO Bool := do
   return true
 
 /-- Writes into `image-<stamp>/` of the data directory `dir` the import image of the packs `packs`
-(`LEAN_OLEAN_PACK`), after importing the modules `mods`; the image, relative to `dir`, or `none` if
-it cannot be written. -/
+(`LEAN_OLEAN_PACK`), after importing the modules `mods`; returns the image path relative to `dir`.
+Fails if writing or verifying the requested image fails. -/
 def writeImage (ws : Workspace) (dir : FilePath) (stamp : String) (mods : Array Module) (packs : String) :
-    IO (Option String) := do
+    IO String := do
   let start ← IO.monoMsNow
   IO.println s!"Writing the import image of {mods.size} modules..."
   let name := s!"image-{stamp}"
   let tmp := dir / name / "tmp"
   IO.FS.createDirAll tmp
-  IO.FS.writeFile (tmp / "Image.lean") imageProgram
-  IO.FS.writeFile (tmp / "modules.txt") ("\n".intercalate (mods.map (·.name.toString)).toList)
-  let out ← IO.Process.output {
-    cmd := ws.lakeEnv.lean.lean.toString
-    args := #["--run", (tmp / "Image.lean").toString, (dir / name / "image.paperlean").toString,
-      (tmp / "modules.txt").toString]
-    env := #[("LEAN_OLEAN_PACK", some packs), ("LEAN_IMPORT_IMAGE", none),
-      ("PAPERLEAN_NATIVE_LIBS", none), ("LEAN_PATH", some ws.augmentedLeanPath.toString)]
-  }
-  IO.FS.removeDirAll tmp
+  let out ← try
+    IO.FS.writeFile (tmp / "Image.lean") imageProgram
+    IO.FS.writeFile (tmp / "modules.txt") ("\n".intercalate (mods.map (·.name.toString)).toList)
+    IO.Process.output {
+      cmd := ws.lakeEnv.lean.lean.toString
+      args := #["--run", (tmp / "Image.lean").toString, (dir / name / "image.paperlean").toString,
+        (tmp / "modules.txt").toString]
+      env := #[("LEAN_OLEAN_PACK", some packs), ("LEAN_IMPORT_IMAGE", none),
+        ("PAPERLEAN_NATIVE_LIBS", none), ("LEAN_PATH", some ws.augmentedLeanPath.toString)]
+    }
+  finally
+    removePath tmp
   if out.exitCode == 0 then
     unless ← checkImportImage dir (some s!"{name}/image.paperlean") do
       throw <| IO.userError "the new import image failed verification; run `paperlean prepare` again"
     -- (the last line: packages' initializers may print too)
     IO.println s!"  {((out.stdout.dropEndWhile Char.isWhitespace).toString.splitOn "\n").getLast!} entries \
       ({showTime ((← IO.monoMsNow) - start)})"
-    return some s!"{name}/image.paperlean"
+    return s!"{name}/image.paperlean"
   else
-    IO.eprintln s!"paperlean: warning: no import image, as writing it failed:\n{out.stderr}"
-    return none
+    throw <| IO.userError s!"cannot write the import image:\n{out.stderr}"
 
 /-- Deletes what `data`, the new `env.json` of the data directory `dir`, does not refer to: the files of
 earlier runs (and of interrupted ones), and bindings of other packs. -/
@@ -1132,8 +1239,10 @@ def prepareIn (ws : Workspace) (opts : PrepareOptions) (dir : FilePath) (stamp :
       if toolchain?.isNone then
         IO.eprintln "paperlean: warning: no pack of Lean's library (there may not be enough disk space for \
           it); Lean reads it from disk"
+      let mut hasUnimportable := false
       if let .ok v ← IO.wait verdictsTask then
         unless v.missing.isEmpty do
+          hasUnimportable := true
           let eg := (v.missing.toSubarray 0 3).toArray.map fun (m, why) => s!"{m} {why}"
           IO.eprintln s!"paperlean: warning: modules of the dependencies import {v.missing.size} \
             modules that cannot be imported: {", ".intercalate eg.toList}\
@@ -1141,13 +1250,17 @@ def prepareIn (ws : Workspace) (opts : PrepareOptions) (dir : FilePath) (stamp :
             import them run in the interpreter where no plugin loads them. Build the dependencies with \
             `lake build`, then run `paperlean prepare` again."
       -- The import image of the packs, written again if they changed.
+      -- Intentionally absent when there are no dependency modules, no packs, or unimportable artifacts.
       imagePacks := toolchain?.toArray ++ (prepared.map (·.pack)).filter (!·.isEmpty)
-      if old?.any (fun old => old.imagePacks == imagePacks) &&
+      let packsArg := depPacks dir cacheRoot prepared toolchain?
+      if depMods.isEmpty || packsArg.isEmpty || hasUnimportable then
+        image? := none
+      else if old?.any (fun old => old.imagePacks == imagePacks) &&
           (← checkImportImage dir (old?.bind (·.image?))) &&
-          (← imageMatchesPacks dir (old?.bind (·.image?)) (depPacks dir cacheRoot prepared toolchain?)) then
+          (← imageMatchesPacks dir (old?.bind (·.image?)) packsArg) then
         image? := old?.bind (·.image?)
       else
-        image? ← writeImage ws dir stamp depMods (depPacks dir cacheRoot prepared toolchain?)
+        image? := some (← writeImage ws dir stamp depMods packsArg)
     let mut packs : Array String := #[]
     if opts.root then
       let rootDirName := s!"root-{stamp}"
@@ -1216,13 +1329,18 @@ directories, and the files `files` relative to `dir`), unless `env.json` already
 failure came after it was written). The data that an older `env.json` refers to is untouched. -/
 def removeFailedRun (ws : Workspace) (dir : FilePath) (stamp : String) (files : Array String := #[]) :
     IO Unit := do
-  let used := match ← readPreparedData ws.dir with
-    | some (.ok d) => d.packs ++ d.image?.toArray
-    | _ => #[]
+  let (used, usedBinds) := match ← readPreparedData ws.dir with
+    | some (.ok d) => (d.packs ++ d.image?.toArray, d.deps.map PreparedPackage.binding)
+    | _ => (#[], #[])
   for d in [s!"image-{stamp}", s!"root-{stamp}"] do
     if !used.any (·.startsWith (d ++ "/")) then removePath (dir / d)
   for f in files do
     if !used.contains f then BuildData.removePack (dir / f)
+  if ← isRealDirectory (dir / "bind") then
+    for e in ← (dir / "bind").readDir do
+      let rel := s!"bind/{e.fileName}"
+      unless usedBinds.contains rel || e.fileName.startsWith "id-" do
+        BuildData.removePack e.path
 
 /-- Deletes a file in place of the data directory `dir`, which only damage puts there. -/
 def removeFileAtDataDir (dir : FilePath) : IO Unit := do
@@ -1256,9 +1374,25 @@ public def prepare (ws : Workspace) (opts : PrepareOptions) : LoggerIO UInt32 :=
     | some old => do
       let packsOk ← old.deps.allM fun p => do
         if p.pack.isEmpty then pure true
-        else pure (← Lean.PaperLean.OLeanPack.whyIgnored ((old.cache : FilePath) / packFile p.pack).toString).isEmpty
+        else
+          let packOk := (← Lean.PaperLean.OLeanPack.whyIgnored ((old.cache : FilePath) / packFile p.pack).toString).isEmpty
+          if !packOk then return false
+          let some pkg := allDeps.find? (pkgKey · == p.pkg) | return false
+          let .ok pkgReal ← (IO.FS.realPath pkg.leanLibDir).toBaseIO | return false
+          let .ok roots ← (Lean.PaperLean.OLeanPack.roots (dir / p.binding).toString).toBaseIO | return false
+          roots.anyM fun r => do
+            match ← (IO.FS.realPath (FilePath.mk r)).toBaseIO with
+            | .ok rootReal => return rootReal == pkgReal
+            | .error _ => return false
       let toolchainOk ← match old.toolchain? with
-        | some t => pure (← Lean.PaperLean.OLeanPack.whyIgnored ((old.cache : FilePath) / t).toString).isEmpty
+        | some t =>
+          let tcPack := (old.cache : FilePath) / t
+          if !(← Lean.PaperLean.OLeanPack.whyIgnored tcPack.toString).isEmpty then
+            pure false
+          else
+            match ← (dirPackStaleness ws.lakeEnv.lean.leanLibDir #[tcPack]).toBaseIO with
+            | .ok (s, tot) => pure (s == 0 && tot > 0)
+            | .error _ => pure false
         | none => pure true
       pure (packsOk && toolchainOk)
     | none => pure false
@@ -1360,8 +1494,9 @@ public def cleanPackages (ws : Workspace) (pkgs : Array Package) : LoggerIO UInt
     try
       -- (without dependency packages, without the pack of Lean's library either)
       let toolchain? := if deps.isEmpty then none else old.toolchain?
-      let image? ← if deps.isEmpty then pure none else
-        writeImage ws dir stamp depMods (depPacks dir old.cache deps toolchain?)
+      let packsArg := depPacks dir old.cache deps toolchain?
+      let image? ← if deps.isEmpty || depMods.isEmpty || packsArg.isEmpty then pure none else
+        some <$> writeImage ws dir stamp depMods packsArg
       -- (what the libraries that stay say is of the files that their bindings serve)
       let libs ← (old.libs.filter (!gone ·.pkg)).mapM fun l => do
         match allDeps.find? (pkgKey · == l.pkg), deps.find? (·.pkg == l.pkg) with
@@ -1385,22 +1520,6 @@ public def cleanPackages (ws : Workspace) (pkgs : Array Package) : LoggerIO UInt
 
 /-- The address at which the pack of the root package's changes (`refresh`) is mapped. -/
 def rootDeltaBase : USize := 0x280000000000
-
-/-- The `.olean` files of `pkg`'s current modules that the packs `packs` (in this order) do not
-serve, as they changed or were added since packing, and the number of its current modules. -/
-public def packStaleness (pkg : Package) (packs : Array FilePath) : IO (Nat × Nat) := do
-  let fresh : Std.HashSet String := (← Lean.PaperLean.OLeanPack.freshFiles packs pkg.leanLibDir).foldl
-    (·.insert ·) {}
-  let current ← currentArtifact #[pkg]
-  let mut stale := 0
-  let mut total := 0
-  if ← pkg.leanLibDir.isDir then
-    for p in ← pkg.leanLibDir.walkDir do
-      if p.extension == some "olean" && (← current p.toString) then
-        total := total + 1
-        unless fresh.contains (p.toString.drop (pkg.leanLibDir.toString.length + 1)).toString do
-          stale := stale + 1
-  return (stale, total)
 
 /-- The root package's pack in `d`, and the pack of its changes (`refresh`) if there is one. -/
 public def rootPacks (d : PreparedData) : Option String × Option String :=
@@ -1462,9 +1581,20 @@ public def refresh (ws : Workspace) : LoggerIO UInt32 := do
     | some parent => pure (← isRealDirectory (dir / parent))
     | none => pure false)
   let d := { d with packs }
-  let (base?, delta?) := rootPacks d
-  -- the files to pack: all of the root package's current modules if it has no pack yet, otherwise
-  -- those that its pack does not serve
+  let (rawBase?, delta?) := rootPacks d
+  -- P3: check whether an existing root base pack is still usable (not deleted, corrupt, or chmodded);
+  -- if unusable, drop the old root base/delta from `d.packs` and rebuild a fresh full root pack.
+  let (base?, baseStale?, staleBase?) ← match rawBase? with
+    | some base =>
+      match ← (packStaleness ws.root #[dir / base]).toBaseIO with
+      | .ok st => pure (some base, some st, none)
+      | .error _ => pure (none, none, some base)
+    | none => pure (none, none, none)
+  let d := match staleBase? with
+    | some _ => { d with packs := d.packs.filter fun p => some p != rawBase? && some p != delta? }
+    | none => d
+  -- the files to pack: all of the root package's current modules if it has no usable pack yet,
+  -- otherwise those that its pack does not serve
   let fresh : Std.HashSet String ← match base? with
     | some base => (·.foldl (·.insert ·) {}) <$> Lean.PaperLean.OLeanPack.freshFiles #[dir / base] root
     | none => pure {}
@@ -1485,16 +1615,15 @@ public def refresh (ws : Workspace) : LoggerIO UInt32 := do
     try
       let start ← IO.monoMsNow
       let keep (f : String) : IO Bool := pure (files.contains f)
-      let (file?, packs) ← match base? with
-        | none =>
-          -- the root package's first pack
+      let (file?, packs) ← match base?, baseStale? with
+        | none, _ =>
+          -- the root package's first pack (or a full replacement after the previous base became unusable)
           let rel := s!"root-{stamp}/root.paperlean"
           IO.FS.createDirAll (dir / s!"root-{stamp}")
           let n ← Lean.PaperLean.OLeanPack.create #[root] (dir / rel) rootPackBase (storedRootsFor ws #[root]) keep
           IO.println s!"Packed {n} files of {ws.root.prettyName} ({showTime ((← IO.monoMsNow) - start)})."
           pure (some rel, d.packs.push rel)
-        | some base =>
-          let (stale, total) ← packStaleness ws.root #[dir / base]
+        | some _, some (stale, total) =>
           let others := d.packs.filter (some · != delta?)
           if files.isEmpty then
             IO.println s!"Nothing of {ws.root.prettyName} changed since its pack was written."
@@ -1510,9 +1639,15 @@ public def refresh (ws : Workspace) : LoggerIO UInt32 := do
                 little faster.)"
             -- before the root package's pack, so that it serves the files that changed
             pure (some rel, others.flatMap fun p => if some p == base? then #[rel, p] else #[p])
+        | some _, none => unreachable!
       ({ d with packs } : PreparedData).install dir
       if let some old := delta? then
         if some old != file? && isDeltaPath old then BuildData.removePack (dir / old)
+      if let some oldBase := staleBase? then
+        BuildData.removePack (dir / oldBase)
+        if let some parent := (oldBase : FilePath).parent then
+          if parent.toString.startsWith "root-" && isDataDirName parent.toString then
+            discard <| (IO.FS.removeDirAll (dir / parent)).toBaseIO
       if let some base := base? then removeLeftDeltas dir base packs
       return 0
     catch e => removeFailedRun ws dir stamp newDelta?.toArray; throw e

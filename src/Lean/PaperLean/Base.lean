@@ -124,6 +124,15 @@ the background where possible, from their `importedEntries` in `env`. -/
 opaque prefetchImportedStates {ε ω : Type} (env : ε) (opts : ω) (startingAt : Nat) (persistent : Bool) :
     BaseIO Unit
 
+/-- Starts, in the background, building the imported states that read what the import's `[init]` declarations
+set up (`Lean.Parser.parserExtension`: parser aliases, native and `[init]` values), right after `runInitAttrs`,
+from the `importedEntries` in `env` (the environment `finalizePersistentExtensions` started with). `0`: none started;
+`1`: started, its state is taken at its turn; `2`: started, its state may be taken later, before the first extension
+that this import registered, or at the end. (`PAPERLEAN_PARSER_FOLD`) With `early`, called before the finalization
+instead, it starts the fold only for the test mode `PAPERLEAN_PARSER_FOLD=early` (too early: before `runInitAttrs`). -/
+@[extern "lean_paperlean_start_init_dependent_folds"]
+opaque startInitDependentFolds {ε ω : Type} (env : ε) (opts : ω) (persistent early : Bool) : BaseIO UInt8
+
 /-- Waits for the states built in the background for `env` that were not used and releases them. -/
 @[extern "lean_paperlean_drop_prefetched_states"]
 opaque dropPrefetchedStates {ε : Type} (env : ε) : BaseIO Unit

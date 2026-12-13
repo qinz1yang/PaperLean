@@ -332,6 +332,32 @@ def compilerGate (inputs : Array CInput) (c : FilePath) (after : Bool) : IO Unit
     IO.sleep 100
   throw <| IO.userError s!"timed out waiting for {dir / signal}"
 
+/-- PaperLean (N1): verify a cached object file against its unit receipt (binding the full ordered
+compiler/flags/input-hash specification, non-empty size, and exact byte digest) and stage a private
+process-owned copy at `dst` for linking so later cache mutation cannot corrupt the linked library. -/
+def verifiedObjectCopy (obj dst : FilePath) (specHash : String) : BaseIO Bool := do
+  let receiptPath := obj.addExtension "receipt"
+  let r ← (do
+    let txt ← IO.FS.readFile receiptPath
+    let lines := txt.splitOn "\n"
+    unless lines.length >= 4 && lines[0]! == "paperlean-obj-v1" && lines[1]! == specHash do
+      return false
+    let some expectedSize := lines[2]!.toNat? | return false
+    let expectedHash := lines[3]!
+    unless expectedSize > 0 && !expectedHash.isEmpty do return false
+    let some _ ← statFile obj | return false
+    let bytes ← IO.FS.readBinFile obj
+    unless bytes.size == expectedSize do return false
+    let actualHash := Lean.PaperLean.OLeanPack.hashBytes bytes
+    unless actualHash == expectedHash do return false
+    IO.FS.writeBinFile dst bytes
+    return true).toBaseIO
+  match r with
+  | .ok true => return true
+  | _ =>
+    discard <| (IO.FS.removeFile dst).toBaseIO
+    return false
+
 /-- Build and publish only from the checked inputs. The unit includes original C paths through the
 private checked C files. The admitted C has only the toolchain header; stable logical module names
 and byte hashes allow the same unit to be reused in another checkout. -/
@@ -339,12 +365,18 @@ def compileCached (lean : LeanInstall) (objects tmp : FilePath) (mod : Module) (
     (unit : Bool) (inputs : Array CInput) (files : Array CheckedFile) : BaseIO (Option FilePath × Log) := do
   let some (driver, compilerId) ← nativeCompiler? lean | return (none, {})
   let args := objectArgs lean mod
-  let shape := #["portable-checked-c-v5", compilerId, toString unit] ++ args
+  let shape := #["portable-checked-c-v6", compilerId, toString unit] ++ args
   let cFiles := inputs.map (·.packHash)
   let shared := inputs.all (!·.packHash.isEmpty)
+  let unitSpec := String.intercalate "\x00" (shape ++ cFiles).toList
+  let specHash := Lean.PaperLean.OLeanPack.hashBytes unitSpec.toUTF8
   let obj := if shared then objects / s!"{Cache.key (shape ++ cFiles)}.o"
     else tmp / s!"{Cache.key (shape.push c.toString)}.o"
-  if (← statFile obj).isSome then return (some obj, {})
+  -- Process-private verified object path passed to the linker.
+  let privObj := tmp / s!"{Cache.key ((shape ++ cFiles).push c.toString)}.verified.o"
+  if shared then
+    if ← verifiedObjectCopy obj privObj specHash then
+      return (some privObj, {})
   -- `tmp` belongs to this package and process; distinct units have distinct `c` paths.
   let candidate := tmp / s!"{Cache.key ((shape ++ cFiles).push c.toString)}.o.tmp"
   let action : LoggerIO FilePath := do
@@ -363,16 +395,23 @@ def compileCached (lean : LeanInstall) (objects tmp : FilePath) (mod : Module) (
       compilerGate inputs c true
       check
       if (← statFile candidate).isNone then error "no object produced"
+      let bytes ← IO.FS.readBinFile candidate
+      if bytes.isEmpty then error "empty object produced"
+      let objHash := Lean.PaperLean.OLeanPack.hashBytes bytes
+      let receiptBody := s!"paperlean-obj-v1\n{specHash}\n{bytes.size}\n{objHash}\n"
       if shared then
         Cache.withKeyLock (objects.parent.getD objects) s!"objects/{obj.fileName.getD ""}" do
           -- Check the entire unit before making any of its code visible to another prepare.
           check
-          if (← statFile obj).isSome then return obj
-          IO.FS.rename candidate obj
-          return obj
+          if ← verifiedObjectCopy obj privObj specHash then
+            return privObj
+          IO.FS.writeBinFile privObj bytes
+          publishFile obj fun h => h.write bytes
+          publishFile (obj.addExtension "receipt") fun h => h.putStr receiptBody
+          return privObj
       else
-        IO.FS.rename candidate obj
-        return obj
+        IO.FS.rename candidate privObj
+        return privObj
     finally
       discard <| (IO.FS.removeFile candidate).toBaseIO
   Lake.LoggerIO.captureLog action

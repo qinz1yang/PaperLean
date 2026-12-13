@@ -439,11 +439,21 @@ as otherwise a stale entry can be revalidated.
 abbrev SynthInstanceCache :=
   PersistentHashMap SynthInstanceCacheKey (List SynthInstanceCacheEntry)
 
+/-- PaperLean 16(b): per-key cross-command instance read proofs stored parallel to `SynthInstanceCache`.
+Each entry pairs `(options, base)` (matching `SynthInstanceCacheEntry.deps`) with an opaque
+`InstanceReadProof` (`NonScalar`, defined privately in `Lean.Meta.SynthInstance`). -/
+abbrev SynthInstanceProofMap :=
+  PersistentHashMap SynthInstanceCacheKey (List (Array Name × Options × NonScalar))
+
 /-- The value stored in `Environment.synthCacheRaw?`. -/
 private structure PersistentSynthInstanceCache where
-  /-- `Environment.trackedGen` that `entries` were recorded at. -/
-  gen     : Nat
-  entries : SynthInstanceCache
+  /-- `Environment.trackedGen` that `entries` were most recently stamped at. -/
+  gen         : Nat
+  entries     : SynthInstanceCache
+  /-- PaperLean 16(b): fine-grained instance read proofs for cross-`trackedGen` reuse. -/
+  proofs      : SynthInstanceProofMap := {}
+  /-- Number of insertions since the last reset (caps memory across `trackedGen` advances). -/
+  insertCount : Nat := 0
   deriving Inhabited
 
 /--
@@ -460,7 +470,7 @@ invalidated entries in the environment until their query recurs.
 def _root_.Lean.Environment.synthCache (env : Environment) : SynthInstanceCache :=
   match env.synthCacheRaw? with
   | some v =>
-    -- safety: only `setSynthCache` stores a value
+    -- safety: only `setSynthCache` / `setSynthCacheWithProofs` store a value
     let c : PersistentSynthInstanceCache := unsafe unsafeCast v
     if c.gen == env.trackedGen then c.entries else {}
   | none   => {}
@@ -469,6 +479,29 @@ def _root_.Lean.Environment.synthCache (env : Environment) : SynthInstanceCache 
 def _root_.Lean.Environment.setSynthCache (env : Environment) (c : SynthInstanceCache) :
     Environment :=
   let c : PersistentSynthInstanceCache := { gen := env.trackedGen, entries := c }
+  { env with synthCacheRaw? := some (unsafe unsafeCast c) }
+
+/-- PaperLean 16(b): fast zero-allocation check whether `Environment.synthCacheRaw?` is populated. -/
+def _root_.Lean.Environment.hasSynthCache (env : Environment) : Bool :=
+  env.synthCacheRaw?.isSome
+
+/-- PaperLean 16(b): read the raw persistent typeclass cache and its fine-grained instance read
+proofs without clearing on `trackedGen` change. Callers MUST validate every entry before reuse. -/
+def _root_.Lean.Environment.synthCacheWithProofs (env : Environment) :
+    SynthInstanceCache × SynthInstanceProofMap × Nat × Nat :=
+  match env.synthCacheRaw? with
+  | some v =>
+    let c : PersistentSynthInstanceCache := unsafe unsafeCast v
+    (c.entries, c.proofs, c.gen, c.insertCount)
+  | none => ({}, {}, env.trackedGen, 0)
+
+/-- PaperLean 16(b): replace the persistent typeclass cache together with its read proofs. -/
+def _root_.Lean.Environment.setSynthCacheWithProofs (env : Environment)
+    (entries : SynthInstanceCache) (proofs : SynthInstanceProofMap) (insertCount : Nat) :
+    Environment :=
+  let c : PersistentSynthInstanceCache := {
+    gen := env.trackedGen, entries, proofs, insertCount
+  }
   { env with synthCacheRaw? := some (unsafe unsafeCast c) }
 
 /--

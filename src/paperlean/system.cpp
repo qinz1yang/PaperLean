@@ -13,6 +13,9 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/xattr.h>
+#endif
 #if defined(__APPLE__)
 #include <sys/acl.h>
 #include <membership.h>
@@ -254,6 +257,9 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_private_cache_root(b_obj_arg path)
                                   "': " + strerror(e)).c_str());
     };
     if (strlen(name) + 1 != lean_string_size(path)) { errno = EINVAL; return error(); }
+    std::string clean_str(name);
+    while (clean_str.size() > 1 && clean_str.back() == '/') clean_str.pop_back();
+    char const * clean = clean_str.c_str();
 #if defined(__APPLE__)
     uuid_t owner_uuid;
     bool owner_uuid_ready = false;
@@ -278,8 +284,10 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_private_cache_root(b_obj_arg path)
     // Do not change the permissions of the user's home or system-cache directory.
     // A root in an immediately replaceable directory cannot protect future writes.
     auto safe_parent = [&](std::string const & child) {
-        auto slash = child.find_last_of('/');
-        std::string parent = slash == std::string::npos ? "." : slash == 0 ? "/" : child.substr(0, slash);
+        std::string trimmed = child;
+        while (trimmed.size() > 1 && trimmed.back() == '/') trimmed.pop_back();
+        auto slash = trimmed.find_last_of('/');
+        std::string parent = slash == std::string::npos ? "." : slash == 0 ? "/" : trimmed.substr(0, slash);
         struct stat st;
         if (stat(parent.c_str(), &st) != 0) return false;
         if (!S_ISDIR(st.st_mode) || (st.st_uid != geteuid() && st.st_uid != 0) ||
@@ -287,6 +295,60 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_private_cache_root(b_obj_arg path)
             errno = EACCES;
             return false;
         }
+#if defined(__linux__)
+        if ((st.st_mode & S_ISVTX) == 0) {
+            int parent_fd = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (parent_fd < 0) return false;
+            struct stat opened;
+            int parent_error = 0;
+            if (fstat(parent_fd, &opened) != 0) parent_error = errno;
+            else if (opened.st_dev != st.st_dev || opened.st_ino != st.st_ino ||
+                     opened.st_uid != st.st_uid || opened.st_mode != st.st_mode) parent_error = EAGAIN;
+            if (!parent_error) {
+                char acl_buf[4096];
+                ssize_t n = fgetxattr(parent_fd, "system.posix_acl_access", acl_buf, sizeof(acl_buf));
+                if (n < 0) {
+                    if (errno != ENODATA && errno != ENOTSUP && errno != EOPNOTSUPP)
+                        parent_error = (errno == ERANGE) ? EACCES : errno;
+                } else {
+                    // Linux POSIX ACL xattr layout: uint32 version (2), followed by
+                    // { uint16 tag, uint16 perm, uint32 id } entries (little-endian on x86_64/arm64).
+                    uint32_t ver = 0;
+                    if (static_cast<size_t>(n) < 4 || ((static_cast<size_t>(n) - 4) % 8) != 0) {
+                        parent_error = EACCES;
+                    } else {
+                        memcpy(&ver, acl_buf, 4);
+                        if (ver != 2) {
+                            parent_error = EACCES;
+                        } else {
+                            size_t count = (static_cast<size_t>(n) - 4) / 8;
+                            uint16_t mask = 0x7;
+                            for (size_t i = 0; i < count; ++i) {
+                                uint16_t tag = 0, perm = 0;
+                                memcpy(&tag, acl_buf + 4 + i * 8, 2);
+                                memcpy(&perm, acl_buf + 6 + i * 8, 2);
+                                if (tag == 0x10) mask = perm; // ACL_MASK
+                            }
+                            for (size_t i = 0; i < count && !parent_error; ++i) {
+                                uint16_t tag = 0, perm = 0;
+                                uint32_t id = 0;
+                                memcpy(&tag, acl_buf + 4 + i * 8, 2);
+                                memcpy(&perm, acl_buf + 6 + i * 8, 2);
+                                memcpy(&id, acl_buf + 8 + i * 8, 4);
+                                if (tag == 0x01 || tag == 0x10) continue; // ACL_USER_OBJ, ACL_MASK
+                                uint16_t eff = (tag == 0x20) ? perm : (perm & mask);
+                                if ((eff & 0x02) == 0) continue; // no write bit
+                                if (tag == 0x02 && (id == geteuid() || id == opened.st_uid)) continue;
+                                parent_error = EACCES;
+                            }
+                        }
+                    }
+                }
+            }
+            close(parent_fd);
+            if (parent_error) { errno = parent_error; return false; }
+        }
+#endif
 #if defined(__APPLE__)
         int parent_fd = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (parent_fd < 0) return false;
@@ -330,12 +392,12 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_private_cache_root(b_obj_arg path)
 #endif
         return true;
     };
-    if (!safe_parent(name)) return error();
+    if (!safe_parent(clean)) return error();
     struct stat selected;
-    if (lstat(name, &selected) != 0) {
+    if (lstat(clean, &selected) != 0) {
         if (errno != ENOENT) return error();
-        if (mkdir(name, 0700) != 0 && errno != EEXIST) return error();
-        if (lstat(name, &selected) != 0) return error();
+        if (mkdir(clean, 0700) != 0 && errno != EEXIST) return error();
+        if (lstat(clean, &selected) != 0) return error();
     }
     if (selected.st_uid != geteuid() || (!S_ISDIR(selected.st_mode) && !S_ISLNK(selected.st_mode))) {
         errno = EACCES;
@@ -343,7 +405,7 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_private_cache_root(b_obj_arg path)
     }
     // An owner-controlled root alias is useful for relocating a large cache. Its target
     // must also be owned, and the alias must still select the opened directory.
-    char * resolved = realpath(name, nullptr);
+    char * resolved = realpath(clean, nullptr);
     if (!resolved) return error();
     std::string target(resolved);
     free(resolved);
@@ -358,7 +420,7 @@ extern "C" LEAN_EXPORT obj_res lean_paperlean_private_cache_root(b_obj_arg path)
     };
     auto selected_now = [&]() {
         struct stat link, at_path, opened;
-        if (lstat(name, &link) != 0 || stat(name, &at_path) != 0 || fstat(fd, &opened) != 0) return false;
+        if (lstat(clean, &link) != 0 || stat(clean, &at_path) != 0 || fstat(fd, &opened) != 0) return false;
         if (link.st_dev != selected.st_dev || link.st_ino != selected.st_ino ||
             link.st_uid != geteuid() || !S_ISDIR(opened.st_mode) || opened.st_uid != geteuid() ||
             at_path.st_dev != opened.st_dev || at_path.st_ino != opened.st_ino) {
