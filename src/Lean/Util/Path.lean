@@ -134,6 +134,9 @@ the search path stored next to it, so results are unaffected.
 private builtin_initialize oleanRootCacheRef : IO.Ref (SearchPath × List (Name × FilePath)) ←
   IO.mkRef ([], [])
 
+@[extern "lean_paperlean_copy_string"]
+private opaque copyCacheString (s : @& String) : String
+
 /-- Find the compiled `.olean` of a module in the `LEAN_PATH` search path. -/
 partial def findOLean (mod : Name) : IO FilePath := do
   let sp ← searchPathRef.get
@@ -147,9 +150,9 @@ partial def findOLean (mod : Name) : IO FilePath := do
     -- part of a module's data, a compacted region that is freed while the cache lives on (PaperLean's fast
     -- import frees what it read before it falls back; `Environment.freeRegions`): a key there would dangle,
     -- and the next lookup compared freed memory (a SIGSEGV in `Name.beq`). Other root shapes are not cached.
+    -- `copyCacheString` allocates a fresh heap string that the compiler cannot fold back to `s`.
     if let .str .anonymous s := pkg then
-      -- (`"".append s` is a new string: `lean_string_append` copies its first, shared argument and appends)
-      oleanRootCacheRef.set (sp, (Name.mkSimple ("".append s), root) :: cache)
+      oleanRootCacheRef.set (sp, (Name.mkSimple (copyCacheString s), root) :: cache)
     return modToFilePath root mod "olean"
   else
     let pkg := FilePath.mk <| mod.getRoot.toString (escape := false)

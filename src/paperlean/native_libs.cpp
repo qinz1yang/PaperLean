@@ -940,9 +940,11 @@ bool verify(b_obj_arg env, b_obj_arg opts, char const * list, native_modules & m
     std::unordered_map<std::string, size_t> by_path;
     for (size_t mi = 0; mi < ms.size(); mi++) by_path.emplace(ms[mi].canonical, mi);
     std::vector<bool> deps_ok(ms.size(), true);
+    std::vector<std::vector<size_t>> dep_indices(ms.size());
     for (size_t mi = ms.size(); mi-- > 0;) {
         manifest const & m = ms[mi];
         if (!m.needed) continue;
+        dep_indices[mi].reserve(m.hdr.num_deps);
         for (uint32_t i = 0; i < m.hdr.num_deps; i++) {
             std::string dep;
             auto it = canonical_path(m.path_of(m.deps()[i]), dep) ? by_path.find(dep) : by_path.end();
@@ -950,16 +952,18 @@ bool verify(b_obj_arg env, b_obj_arg opts, char const * list, native_modules & m
                 deps_ok[mi] = false;
                 continue;
             }
+            dep_indices[mi].push_back(it->second);
             ms[it->second].needed = true;
         }
     }
     for (size_t mi = 0; mi < ms.size(); mi++) {
         manifest & m = ms[mi];
         if (!m.needed) continue;
-        bool ok = deps_ok[mi];
+        bool ok = deps_ok[mi] && dep_indices[mi].size() == m.hdr.num_deps;
         for (uint32_t i = 0; ok && i < m.hdr.num_deps; i++) {
+            size_t dep_mi = dep_indices[mi][i];
             std::string dep;
-            ok = canonical_path(m.path_of(m.deps()[i]), dep) && ms[by_path[dep]].lib >= 0;
+            ok = canonical_path(m.path_of(m.deps()[i]), dep) && dep == ms[dep_mi].canonical && ms[dep_mi].lib >= 0;
         }
         if (!ok) { warn(m.path, "a library it is linked against is not used"); continue; }
         m.lib = load_lib(m);
@@ -1298,6 +1302,12 @@ void * found_native_initializer(char const * sym) {
 static std::atomic<bool> g_dynlib_loaded{false};
 
 void note_dynlib_load() { g_dynlib_loaded = true; }
+
+/* dynlibLoaded : BaseIO Bool -- whether `--load-dynlib` / `--plugin` loaded a library (`Lean.PaperLean.Import`)
+   (v4.36's `BaseIO` ABI, as `lean_paperlean_import_timing_enabled`: no world argument, the value unboxed) */
+extern "C" LEAN_EXPORT uint8 lean_paperlean_dynlib_loaded() {
+    return g_dynlib_loaded.load() ? 1 : 0;
+}
 
 bool skip_native_lookup(b_obj_arg env, b_obj_arg fn) {
 #ifdef PAPERLEAN_NATIVE_LIBS
@@ -1715,7 +1725,9 @@ bool read_c_unit(char const * path, c_unit & u) {
     if (!f) return false;
     char buf[1 << 16];
     for (size_t r; (r = fread(buf, 1, sizeof(buf), f)) > 0;) u.text.append(buf, r);
+    bool err = ferror(f) != 0;
     fclose(f);
+    if (err) return false;
     std::string const & t = u.text;
     // the current top-level item: its last identifier, that before its first `(`, that before its
     // `=`, and whether it is `extern`

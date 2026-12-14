@@ -147,9 +147,9 @@ lean RealizationsRead.lean > read.out 2>&1 || fail "RealizationsRead.lean failed
 [ "$(grep -c "enabled=true counted=" read.out)" = 4 ] && [ "$(grep -c "enabled=false counted=" read.out)" = 2 ] ||
   fail "RealizationsRead.lean does not test what it should: $(cat read.out)"
 ! grep "counted=" read.out | grep -v "counted=0$" || fail "the bookkeeping counted heartbeats: $(cat read.out)"
-# ... and a search through Lean's `getFunInfo` of imported constants, recorded: 588 is what it counts
+# ... and a search through Lean's `getFunInfo` of imported constants, recorded: 602 is what it counts
 # itself (official Lean v4.36.0's 622 less what PaperLean's recording leaves out, and no bookkeeping; it was
-# 494 of official rc3's 573).
+# 588 before removing `isPropQuickAppRaw` to eliminate per-query overs in 0.2.6, and 494 on rc3's 573).
 cat > RecordedSearch.lean <<'EOF2'
 import Lean
 open Lean Meta Elab
@@ -164,7 +164,7 @@ run_meta do
 EOF2
 lean RecordedSearch.lean > recorded.out 2>&1 || fail "RecordedSearch.lean failed: $(cat recorded.out)"
 N=$(sed -n 's/^search heartbeats: \([0-9]*\)$/\1/p' recorded.out)
-[ -n "$N" ] && [ "$N" -le 588 ] || fail "a recorded search counts more than its own 588 heartbeats: $(cat recorded.out)"
+[ -n "$N" ] && [ "$N" -le 602 ] || fail "a recorded search counts more than its own 602 heartbeats: $(cat recorded.out)"
 # ... and the recording of what Lean's functions read and do to their caches: the path of a thread that
 # records counts no more than the plain one, on what each of the hooks passes through. (On a hit of a
 # cache too, where a record that held the result of the lookup would keep Lean from reusing that object

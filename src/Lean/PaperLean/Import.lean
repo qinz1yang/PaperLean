@@ -367,12 +367,18 @@ def checkImportedFold (extName : Name) (env : Environment) (opts : Options)
   let background : Except IO.Error EnvExtensionState :=
     match background, (← IO.getEnv "PAPERLEAN_IMPORT_CHECK_FAULT") with
     | .ok state, some "fold" => .ok (unsafe unsafeCast #[state])
+    | .ok state, some "parser" => if extName == `Lean.Parser.parserExtension then .ok (unsafe unsafeCast #[state]) else .ok state
     | result, _ => result
   let here : Except IO.Error EnvExtensionState ←
     (withImportInterpreter env opts (fold ()).toBaseIO : BaseIO _)
   match background, here with
   | .ok background, .ok here =>
-    checkSameAsLegacy s!"the state of `addImportedFn` of {extName}" here background
+    if extName == `Lean.Parser.parserExtension then
+      -- (computed in the environment at its start, `startInitDependentFolds`: interpreted parsers captured that one)
+      if let some d := unsafe PaperLean.graphDiffModuloStubEnv here background true then
+        throw <| IO.userError s!"PAPERLEAN_IMPORT=check: the state of `addImportedFn` of {extName} differs from the legacy import: {d}"
+    else
+      checkSameAsLegacy s!"the state of `addImportedFn` of {extName}" here background
   | .ok _, .error e | .error e, .ok _ =>
     throw <| IO.userError s!"PAPERLEAN_IMPORT_CHECK_FOLDS: `addImportedFn` of {extName} fails on one path only: {e}"
   | .error _, .error _ => pure ()
@@ -387,6 +393,71 @@ def importedExtensionStateImpl (extName : Name) (as : Array (Array EnvExtensionE
   match result with
   | .ok state => pure state
   | .error e => throw e
+
+/-- Whether a `--load-dynlib` or `--plugin` library was loaded: its initializers may have registered extensions
+before an import starts, whose `addImportedFn` the parser state could be read by. -/
+@[extern "lean_paperlean_dynlib_loaded"]
+opaque dynlibLoaded : BaseIO Bool
+
+/-- Marks persistent the objects reachable from `a` that only this thread references, without entering multi-threaded
+or persistent ones (`lean_paperlean_mark_fresh_persistent`, `src/runtime/object.cpp`). -/
+@[extern "lean_paperlean_mark_fresh_persistent"]
+opaque markFreshPersistent {α : Type} [Nonempty α] (a : α) : BaseIO α
+
+/-- `false` once `startInitDependentFolds` ran in this process: only the first import's
+`finalizePersistentExtensions` starts with the extensions of Lean alone (and of nothing loaded by `dynlibLoaded`). -/
+builtin_initialize firstInitDependentFoldsRef : IO.Ref Bool ← IO.mkRef true
+
+/--
+`PaperLean.startInitDependentFolds`: starts the fold of `Lean.Parser.parserExtension` (`addImportedParserEntries`) on
+an import worker, called by `finalizePersistentExtensions` right after `runInitAttrs` with the environment it started
+with, `env`.
+
+What the fold reads, and why each is complete when it starts (`patches/01-parser-fold-background.md` of
+`paperlean-20211`):
+* its entries (`importedEntries` in `env`) and `env.header` (`hasRepeatedParserTokens`): set before finalization;
+* imported constants (`Environment.find?`, the constant maps) and the IR, `[extern]`, `[implemented_by]`, `[init]` and
+  `meta` data of imported declarations, read by the interpreter through the extensions' `importedEntries` (by module
+  index), never through a finalized state: set before finalization, so `env` gives the same answers as the later
+  environment of the foreground fold;
+* `[init]` values (the interpreter's table) and native module initializers (native constants such as compiled
+  `Parser`s): stored by `runInitAttrs` (natively, in the modules `loadNativeLibs` approved, or interpreted): complete
+  now; nothing stores them after `runInitAttrs`;
+* `parserAliasesRef` (`register_parser_alias` in imported `initialize`s, run by `runInitAttrs`) and the builtin
+  parser tables (`mkInitial`; set by Lean's own initialization, flushed at the start of the import): complete now;
+* `opts`: not changed.
+Its effects: `flushBuiltinTokens` (finds no pending lists, as the builtin registrations were flushed by
+`mkInitialExtensionStates`), interpreter caches (thread-safe), `panic!` messages of `addEntryImpl` (none known).
+Its errors are rethrown where the foreground fold throws them (`importedExtensionStateImpl`, and `finalizePersistentExtensions`
+takes a deferred state before rethrowing a later extension's error). `PAPERLEAN_IMPORT_CHECK_FOLDS=1` recomputes the
+state on the importing thread where it is taken and compares the two.
+`PAPERLEAN_PARSER_FOLD`: `0` off, `turn` taken at its turn, otherwise taken late (only in the process's first such
+import and without `dynlibLoaded`); `early` (a test of the check only) starts it before the finalization, before
+`runInitAttrs`, and takes it at its turn. `PAPERLEAN_IMPORT_CHECK_FAULT=parser` corrupts only this fold's state.
+-/
+@[export lean_paperlean_start_init_dependent_folds]
+def startInitDependentFoldsImpl (env : Environment) (opts : Options) (persistent early : Bool) : BaseIO UInt8 := do
+  let mode ← IO.getEnv "PAPERLEAN_PARSER_FOLD"
+  -- (`early`: a test of the check, which starts the fold before `runInitAttrs` and takes it at its turn)
+  if early != (mode == some "early") then return 0
+  let first ← firstInitDependentFoldsRef.swap false
+  if (← importMode) == 1 || !persistent then return 0
+  if mode == some "0" then return 0
+  let some descr := (← persistentEnvExtensionsRef.get).find? (·.name == `Lean.Parser.parserExtension) | return 0
+  let as := (unsafe descr.toEnvExtension.getStateImpl env.base.private.extensions).importedEntries
+  -- (the state is made persistent with the environment at the end of the import anyway: marked here, on the worker,
+  -- the task manager does not mark it multi-threaded, and `markPersistent` at the end of the import skips it)
+  let persist := (← IO.getEnv "PAPERLEAN_PARSER_FOLD_PERSIST") != some "0"
+  let fold : IO EnvExtensionState := do
+    try
+      let state ← IO.ofExcept (← (withImportInterpreter env opts (descr.addImportedFn as { env, opts }).toBaseIO : BaseIO _))
+      if persist then markFreshPersistent state else pure state
+    finally releaseImportWorker
+  let some task ← startImportFold descr.name fold.toBaseIO | return 0
+  importedFoldsRef.modify (·.push (descr.name, as, task))
+  let late := !(early || mode == some "turn" || !first || (← dynlibLoaded))
+  if ← importTimingEnabled then importTimingMark s!"parser fold started late={late} first={first}"
+  return if late then 2 else 1
 
 @[export lean_paperlean_drop_prefetched_states]
 def dropPrefetchedStatesImpl (env : Environment) : BaseIO Unit := do
@@ -551,6 +622,8 @@ opaque packModulePaths (m : UInt32) : Array String × Array String
 opaque packModulePackage (m : UInt32) : String × String
 @[extern "lean_paperlean_pack_module_is_module"]
 opaque packModuleIsModule (m : UInt32) : Bool
+@[extern "lean_paperlean_pack_module_has_ir"]
+opaque packModuleHasIR (m : UInt32) : Bool
 /-- The first `count` parts of the `.olean` (or IR) chain of `m`, if they can be served; if they are
 not checked yet, `packJoin` checks them. -/
 @[extern "lean_paperlean_pack_module_parts"]
@@ -589,10 +662,10 @@ def samePackDirectory (a b : System.FilePath) : IO Bool := do
   catch _ => return false
 
 /-- The search-path root from which Lean reads packed module `m`, if it is servable. `some none`
-uses the stored pack paths, also for explicit `artsOf`; `some (some root)` keeps an alias spelling. -/
-def packModuleReadRoot (m : UInt32) (artsOf : Std.HashMap UInt32 ImportArtifacts) :
+uses the stored pack paths; `some (some root)` keeps an alias spelling and checks alias identities. -/
+def packModuleReadRoot (m : UInt32) (artsOf : Std.HashMap UInt32 (ImportArtifacts × Option String)) :
     FastImportM (Option (Option String)) := do
-  if artsOf.contains m then return some none
+  if let some (_, readRoot?) := artsOf[m]? then return some readRoot?
   let (root, pkg) := packModulePackage m
   let dir := root ++ "/" ++ pkg
   let keepRoot (readRoot : String) : Option String := if readRoot == root then none else some readRoot
@@ -609,7 +682,8 @@ def packModuleReadRoot (m : UInt32) (artsOf : Std.HashMap UInt32 ImportArtifacts
   return readRoot?.map keepRoot
 
 partial def fastImportModules (imports : Array Import) (globalLevel : OLeanLevel)
-    (arts : NameMap ImportArtifacts) (isExported : Bool) (artsOf : Std.HashMap UInt32 ImportArtifacts)
+    (arts : NameMap ImportArtifacts) (isExported : Bool)
+    (artsOf : Std.HashMap UInt32 (ImportArtifacts × Option String))
     (reuse : Option ImportState := none) : FastImportM Unit := do
   goArray imports (importAll := true) (isExported := isExported) (needsData := true) (needsIRTrans := false)
   if globalLevel < .private then
@@ -760,7 +834,7 @@ where
     let some readRoot? ← packModuleReadRoot m artsOf |
       fastImportFail s!"{i.module} is not read from its pack"
     let count := match artsOf[m]? with
-      | some arts => (arts.oleanParts (inServer := globalLevel ≥ OLeanLevel.server)).size
+      | some (arts, _) => (arts.oleanParts (inServer := globalLevel ≥ OLeanLevel.server)).size
       | none => if packModuleIsModule m then 3 else 1
     let some parts ← packModuleParts m false count.toUInt32 readRoot? | fastImportFail s!"{i.module} cannot be served"
     return parts
@@ -775,12 +849,14 @@ where
     let some readRoot? ← packModuleReadRoot m artsOf |
       fastImportFail s!"{i.module} is not read from its pack"
     match artsOf[m]? with
-    | some arts =>
+    | some (arts, _) =>
       if arts.irParts.isEmpty then return (← readModuleDataParts arts.irParts)
       let some parts ← packModuleParts m true arts.irParts.size.toUInt32 readRoot? | fastImportFail s!"{i.module} cannot be served"
       return parts
     | none =>
-      if let some parts ← packModuleParts m true 2 readRoot? then return parts
+      if packModuleHasIR m then
+        let some parts ← packModuleParts m true 2 readRoot? | fastImportFail s!"{i.module} cannot be served"
+        return parts
       -- not packed: read as `importModulesCore` does
       readIR i.module
 
@@ -796,24 +872,67 @@ def envImportsId (env : Environment) : Array ModuleData := env.header.moduleData
 @[export lean_paperlean_is_imported_const]
 def isImportedConst (env : Environment) (n : Name) : Bool := (env.getModuleIdxFor? n).isSome
 
-/-- The artifacts given for packed modules, if they are the packed files; `none` if some are not. -/
+/-- The artifacts given for packed modules, if they are the packed files (literally or through a
+canonical directory alias); `none` if some are not. -/
 def packedArtifacts (arts : NameMap ImportArtifacts) (globalLevel : OLeanLevel) :
-    Option (Std.HashMap UInt32 ImportArtifacts) := do
-  let mut artsOf : Std.HashMap UInt32 ImportArtifacts := {}
+    IO (Option (Std.HashMap UInt32 (ImportArtifacts × Option String))) := do
+  let mut artsOf : Std.HashMap UInt32 (ImportArtifacts × Option String) := {}
+  let mut sameDirCache : Std.HashMap (String × String) Bool := {}
   for (n, art) in arts do
     let m := packModuleFind n
     if m == noPackModule then continue
     let (oleans, irs) := packModulePaths m
+    let (packRoot, _) := packModulePackage m
     let given := art.oleanParts (inServer := globalLevel ≥ OLeanLevel.server)
-    guard <| given.size ≤ oleans.size && (given.zip oleans).all fun (g, o) => g.toString == o
-    guard <| art.irParts.size ≤ irs.size && (art.irParts.zip irs).all fun (g, o) => g.toString == o
-    artsOf := artsOf.insert m art
-  return artsOf
+    if given.size > oleans.size || art.irParts.size > irs.size then return none
+    let mut readRoot? : Option String := none
+    let mut sawMatch := false
+    let pairs := (given.zip oleans) ++ (art.irParts.zip irs)
+    for (g, o) in pairs do
+      let gs := g.toString
+      if gs == o then
+        if sawMatch && readRoot?.isSome then return none
+        sawMatch := true
+      else
+        let prefixStr := packRoot ++ "/"
+        let some rel := o.dropPrefix? prefixStr | return none
+        let suffixStr := "/" ++ rel.toString
+        let some gRootSub := gs.dropSuffix? suffixStr | return none
+        let gRoot := gRootSub.toString
+        if gRoot.isEmpty then return none
+        let key := (gRoot, packRoot)
+        let same ← match sameDirCache[key]? with
+          | some b => pure b
+          | none =>
+            let b ← samePackDirectory (System.FilePath.mk gRoot) (System.FilePath.mk packRoot)
+            sameDirCache := sameDirCache.insert key b
+            pure b
+        unless same do return none
+        if sawMatch && readRoot? != some gRoot then return none
+        sawMatch := true
+        readRoot? := some gRoot
+    artsOf := artsOf.insert m (art, readRoot?)
+  return some artsOf
 
 /-- The modules and their names in the order of `ImportState.moduleNames`. -/
 def FastImportState.result (s : FastImportState) : Array Name × Array ImportedModule :=
   let modules := s.order.map (s.records[·]!)
   (modules.map (·.module), modules)
+
+@[noinline]
+unsafe def freeCompactedRegions (regions : List CompactedRegion) : IO Unit := do
+  for region in regions do
+    region.free
+
+@[noinline]
+def checkFastImportDiff (s : ImportState) (legacyModules : Array ImportedModule)
+    (res : Array Name × Array ImportedModule) : IO Unit := do
+  let (moduleNames, modules) := res
+  -- Only the modules are kept, not these arrays or the arrays of parts, so neither their
+  -- identity nor their capacity matters.
+  if let some d := unsafe PaperLean.graphDiff (s.moduleNames.toList, legacyModules.toList)
+      (moduleNames.toList, modules.toList) false then
+    throw <| IO.userError s!"PAPERLEAN_IMPORT=check: the imported modules differ from the legacy import: {d}"
 
 @[export lean_paperlean_import_modules]
 def importModulesImpl (imports : Array Import) (levelIdx : UInt8) (arts : NameMap ImportArtifacts)
@@ -831,7 +950,7 @@ def importModulesImpl (imports : Array Import) (levelIdx : UInt8) (arts : NameMa
     unless ← packAliasesUnambiguous do
       if ← importTimingEnabled then importTimingMark "modules.fallback (ambiguous pack root aliases)"
       return none
-    let some artsOf := packedArtifacts arts level | return none
+    let some artsOf ← packedArtifacts arts level | return none
     packBeginImport
     let ref ← IO.mkRef ({} : FastImportState)
     match ← (fastImportModules imports level arts isExported artsOf reuse ref).toBaseIO with
@@ -841,9 +960,9 @@ def importModulesImpl (imports : Array Import) (levelIdx : UInt8) (arts : NameMa
     | .error e =>
       discard <| packJoin false
       if ← importTimingEnabled then importTimingMark s!"modules.fallback ({e})"
-      -- Release what was read from files before `importModulesCore` reads them again.
-      for region in (← ref.get).read do
-        unsafe region.free
+      -- Drop all references to disk-loaded ModuleData before freeing their compacted regions.
+      let read ← ref.modifyGet fun s => (s.read, {})
+      unsafe freeCompactedRegions read
       return none
   let s ← do
     if mode == 1 then
@@ -851,15 +970,12 @@ def importModulesImpl (imports : Array Import) (levelIdx : UInt8) (arts : NameMa
     else if mode == 2 then
       let s ← core ()
       let legacyModules := s.moduleNames.filterMap (s.moduleNameMap[·]?)
-      if let some ((moduleNames, modules), read) ← fast s then
-        -- Only the modules are kept, not these arrays or the arrays of parts, so neither their
-        -- identity nor their capacity matters.
-        if let some d := unsafe PaperLean.graphDiff (s.moduleNames.toList, legacyModules.toList)
-            (moduleNames.toList, modules.toList) false then
-          throw <| IO.userError s!"PAPERLEAN_IMPORT=check: the imported modules differ from the legacy import: {d}"
-        -- the legacy import's regions are kept
-        for region in read do
-          unsafe region.free
+      if let some (res, read) ← fast s then
+        -- Drop `res` inside `checkFastImportDiff` before freeing the regions it points into.
+        try
+          checkFastImportDiff s legacyModules res
+        finally
+          unsafe freeCompactedRegions read
       pure s
     else if let some ((moduleNames, modules), _) ← fast none then
       pure { moduleNames, moduleNameMap := modules.foldl (fun m mod => m.insert mod.module mod) {} }

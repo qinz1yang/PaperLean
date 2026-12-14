@@ -184,11 +184,20 @@ def newSession (wsDir : FilePath) (enabled : Bool) : BaseIO (Option Session) := 
   let keptFile := keptFile wsDir
   let r ← (do
     IO.FS.createDirAll (wsDir / ".lake")
-    -- the file system's time now
-    let clock := wsDir / ".lake" / "paperlean-clock.paperlean"
-    if (← isSpecialFile clock) || (← isSpecialFile file) then return none
-    IO.FS.writeFile clock ""
-    let some id ← Lean.PaperLean.fileIdentity clock.toString | return none
+    -- the file system's time now, using an exclusively created temporary sibling so pre-existing
+    -- symlinks or hard links at a fixed clock path are never truncated or followed
+    if (← isSpecialFile file) then return none
+    let pid ← IO.Process.getPID
+    let mut clock? : Option FilePath := none
+    for _ in [:64] do
+      let candidate := wsDir / ".lake" / s!"paperlean-clock.tmp.{pid}-{← freshGeneration}"
+      if ← writeNewFile candidate (fun _ => pure ()) then
+        clock? := some candidate
+        break
+    let some clock := clock? | return none
+    let id? ← try Lean.PaperLean.fileIdentity clock.toString
+      finally discard <| (IO.FS.removeFile clock).toBaseIO
+    let some id := id? | return none
     let (mt, ct) := changeTimes id
     let (_, entries) ← match prefetched? with
       | some t => IO.wait t

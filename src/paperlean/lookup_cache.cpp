@@ -39,19 +39,25 @@ struct lookup_cache {
         for (unsigned i = 0; i < m_num_held; i++) lean_dec(m_held[i]);
         m_num_held = 0;
     }
-    static size_t slot(size_t kind, lean_object * t1, lean_object * t2, lean_object * n) {
-        size_t x = (reinterpret_cast<size_t>(n) >> 3) ^ (reinterpret_cast<size_t>(t1) >> 1) ^
-            (reinterpret_cast<size_t>(t2) << 7) ^ (kind << 56);
+    // Deterministic slot index from `(kind, held_id(t1), held_id(t2), lean_name_hash(n))` rather than raw
+    // pointer addresses: exact pointer identity is still checked on hit, while slot eviction patterns do not
+    // depend on ASLR or allocator heap layout across processes (preserving exact heartbeat determinism).
+    int held_id(lean_object * t) const {
+        if (lean_is_scalar(t)) return 0;
+        for (unsigned i = 0; i < m_num_held; i++)
+            if (m_held[i] == t) return static_cast<int>(i + 1);
+        return -1;
+    }
+    static size_t slot(size_t kind, int id1, int id2, lean_object * n) {
+        uint64_t x = lean_name_hash(n) ^ (static_cast<uint64_t>(id1) << 40) ^
+            (static_cast<uint64_t>(id2) << 48) ^ (static_cast<uint64_t>(kind) << 56);
         x ^= x >> 31;
         x *= 0x9E3779B97F4A7C15ull;
         x ^= x >> 29;
-        return x & (size - 1);
+        return static_cast<size_t>(x) & (size - 1);
     }
     bool held(lean_object * t) const {
-        if (lean_is_scalar(t)) return true;
-        for (unsigned i = 0; i < m_num_held; i++)
-            if (m_held[i] == t) return true;
-        return false;
+        return held_id(t) >= 0;
     }
     // makes the cache hold `t1` and `t2`, emptying it first if it holds too many tables
     void hold(lean_object * t1, lean_object * t2) {
@@ -91,7 +97,12 @@ bool cacheable(b_obj_arg t1, b_obj_arg t2, b_obj_arg n) {
 extern "C" LEAN_EXPORT lean_object * lean_paperlean_lookup_probe(uint8_t kind, lean_object * t1, lean_object * t2,
                                                                  lean_object * n) {
     if (!lean::cacheable(t1, t2, n)) return lean_box(0);
-    auto const & e = lean::get_lookup_cache().m_tab[lean::lookup_cache::slot(kind, t1, t2, n)];
+    lean::lookup_cache const & c = lean::get_lookup_cache();
+    int id1 = c.held_id(t1);
+    if (id1 < 0) return lean_box(0);
+    int id2 = c.held_id(t2);
+    if (id2 < 0) return lean_box(0);
+    auto const & e = c.m_tab[lean::lookup_cache::slot(kind, id1, id2, n)];
     if (e.n != n || e.t1 != t1 || e.t2 != t2 || e.kind != kind || !e.r) return lean_box(0);
     lean_inc(e.r);
     return e.r;
@@ -103,14 +114,26 @@ extern "C" LEAN_EXPORT lean_object * lean_paperlean_lookup_store(uint8_t kind, l
     if (!lean::cacheable(t1, t2, n)) return r;
     lean::lookup_cache & c = lean::get_lookup_cache();
     c.hold(t1, t2);
-    auto & e = c.m_tab[lean::lookup_cache::slot(kind, t1, t2, n)];
+    int id1 = c.held_id(t1);
+    int id2 = c.held_id(t2);
+    auto & e = c.m_tab[lean::lookup_cache::slot(kind, id1, id2, n)];
     if (e.r) lean_dec(e.r);
     // The cache wrapper is bookkeeping, not work of the lookup.
     lean::uncounted_heartbeats uncounted;
-    // `some r`
+    lean_object * cached_r = r;
+    if (kind == 0 && !lean_is_scalar(r)) {
+        // Clone the `Option.some` shell for the cache so the returned `Option ConstantInfo` stays
+        // exclusive (preserving upstream `m[n]?` RC-reuse behavior in callers like `findConstVal?`).
+        lean_object * cval = lean_ctor_get(r, 0);
+        lean_inc(cval);
+        cached_r = lean_alloc_ctor(1, 1, 0);
+        lean_ctor_set(cached_r, 0, cval);
+    } else {
+        lean_inc(cached_r);
+    }
+    // `some cached_r`
     lean_object * s = lean_alloc_ctor(1, 1, 0);
-    lean_inc(r);
-    lean_ctor_set(s, 0, r);
+    lean_ctor_set(s, 0, cached_r);
     e = {t1, t2, n, kind, s};
     return r;
 }
@@ -118,4 +141,8 @@ extern "C" LEAN_EXPORT lean_object * lean_paperlean_lookup_store(uint8_t kind, l
 /* Called when a compacted region is freed (`lean_compacted_region_free`). */
 extern "C" LEAN_EXPORT void lean_paperlean_lookup_cache_region_freed() {
     lean::g_regions_freed.fetch_add(1, std::memory_order_release);
+}
+
+extern "C" LEAN_EXPORT size_t lean_paperlean_regions_freed() {
+    return lean::g_regions_freed.load(std::memory_order_acquire);
 }

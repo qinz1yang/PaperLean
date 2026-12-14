@@ -23,7 +23,26 @@ static void check_uv(int result, const char * msg) {
     }
 }
 
+// PaperLean: set only by a `lean --paperlean-serve` server (`util/paperlean_server.cpp`) before it initializes.
+// libuv's default loop is then not created by `initialize_libuv`: creating it starts the io_uring submission queue
+// thread and opens the loop's descriptors, which a process that forks cannot have, so each forked child
+// creates it itself (`lean_paperlean_start_deferred_libuv_loop`) right after it has installed its request, before the
+// rest of `lean_main`. Nothing uses the loop before: `global_ev` is only reached from the `Std.Internal.UV`
+// primitives, which no initializer calls (`event_loop::lock` also starts the loop thread, lazily).
+static bool g_loop_deferred = false;
+
+extern "C" LEAN_EXPORT void lean_paperlean_defer_libuv_loop() {
+    g_loop_deferred = true;
+}
+
+extern "C" LEAN_EXPORT void lean_paperlean_start_deferred_libuv_loop() {
+    if (!g_loop_deferred) return;
+    g_loop_deferred = false;
+    global_ev.start();
+}
+
 void event_loop::start() {
+    if (g_loop_deferred) return;
     m_loop = uv_default_loop();
     check_uv(uv_mutex_init_recursive(&m_mutex), "Failed to initialize mutex");
     check_uv(uv_cond_init(&m_cond), "Failed to initialize condition variable");

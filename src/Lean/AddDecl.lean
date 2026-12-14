@@ -99,6 +99,131 @@ def warnIfUsesSorry (decl : Declaration) : CoreM Unit := do
 builtin_initialize
   registerTraceClass `addDecl
 
+/-!
+PaperLean (research prototype, kernel-check scheduling): today every declaration's kernel check waits for
+every earlier declaration's check (`BaseIO.mapTask _ env.checked`). With `PAPERLEAN_EARLY_KCHECK=N` (N > 0),
+a declaration that would queue behind an unresolved `env.checked` is also checked at once, in its own task
+(at most N at a time per process), against the latest checked environment of the module plus the not yet
+checked constants it may consult (`Environment.earlyCheckEnv?`). The serial task then commits the declaration
+without checking if that verdict is valid for its checked environment (`Environment.commitEarlyCheck?`), and
+otherwise runs today's code. `PAPERLEAN_EARLY_KCHECK` unset or 0: today's code path only.
+-/
+namespace PaperLean.KernelSchedule
+
+@[extern "lean_paperlean_is_batch_compile"]
+private opaque batchCompileModeNative : BaseIO Bool
+
+/-- Post-fork cached config: `(maxEarly, delayMs, logFile?)`. Loaded lazily on first use (never
+during server pre-fork init) so forked children honor their own argv and environment. Defaults to
+`maxEarly = 4, delayMs = 5` for batch compiles (`lean Foo.lean`) and `0` for `--server`/`--worker`/`--run`. -/
+builtin_initialize configRef : IO.Ref (Option (Nat × Nat × Option String)) ← IO.mkRef none
+
+def getConfig : BaseIO (Nat × Nat × Option String) := do
+  if let some cfg := ← configRef.get then
+    return cfg
+  let batch ← if PaperLean.nativeAvailable configRef then batchCompileModeNative else pure false
+  let maxEarly ← match ← IO.getEnv "PAPERLEAN_EARLY_KCHECK" with
+    | some s => pure (s.toNat?.getD 0)
+    | none => pure (if batch then 4 else 0)
+  let delayMs ← match ← IO.getEnv "PAPERLEAN_EARLY_KCHECK_DELAY_MS" with
+    | some s => pure (s.toNat?.getD 5)
+    | none => pure 5
+  let logFile? ← IO.getEnv "PAPERLEAN_EARLY_KCHECK_LOG"
+  let cfg := (maxEarly, delayMs, logFile?)
+  configRef.set (some cfg)
+  return cfg
+
+/-- Number of early checks running, and the gates of those waiting for a slot (FIFO). -/
+builtin_initialize slotsRef : IO.Ref (Nat × Array (IO.Promise Unit)) ← IO.mkRef (0, #[])
+
+/-- A task that resolves when the caller may run (at most `maxEarly` at a time); `release` afterwards. -/
+def acquire (maxEarly : Nat) : BaseIO (Task Unit) := do
+  let gate ← IO.Promise.new
+  let admitted ← slotsRef.modifyGet fun (n, waiting) =>
+    if n < maxEarly then (true, (n + 1, waiting)) else (false, (n, waiting.push gate))
+  if admitted then
+    return .pure ()
+  else
+    return gate.result?.map (sync := true) fun _ => ()
+
+def release : BaseIO Unit := do
+  let next? ← slotsRef.modifyGet fun (n, waiting) =>
+    if h : 0 < waiting.size then (some waiting[0], (n, waiting.eraseIdx 0)) else (none, (n - 1, waiting))
+  if let some next := next? then
+    next.resolve ()
+
+/-- `IO.monoMsNow` when a serial check task last started (chain progress). -/
+builtin_initialize progressRef : IO.Ref Nat ← IO.mkRef 0
+
+/-- The latest checked kernel environment seen, with its main module. -/
+builtin_initialize latestRef : IO.Ref (Option (Name × Kernel.Environment)) ← IO.mkRef none
+
+def noteChecked (mod : Name) (kenv : Kernel.Environment) : BaseIO Unit :=
+  latestRef.set (some (mod, kenv))
+
+def logEvent (logFile? : Option String) (ev : String) (decl : Declaration) : BaseIO Unit := do
+  if let some f := logFile? then
+    let line := s!"{ev} {decl.getTopLevelNames}\n"
+    discard <| (IO.FS.withFile f .append fun h => h.putStr line).toBaseIO
+
+end PaperLean.KernelSchedule
+
+/--
+PaperLean: starts an early kernel check of `decl` if enabled and the serial chain is
+backlogged (`env.checked` unresolved). The calling thread's heartbeat count is left unchanged.
+The early check's task starts with a fresh kernel heartbeat count and calls the kernel exactly as
+`Environment.addDeclCore` does (same limits, same cancellation token).
+-/
+private def startEarlyCheck? (env : Environment) (decl : Declaration) (opts : Options)
+    (cancelTk : IO.CancelToken) :
+    BaseIO (Option (IO.Ref Bool × Task (Option Environment.EarlyCheck))) := do
+  if debug.skipKernelTC.get opts || diagnostics.get opts || profiler.get opts ||
+      trace.profiler.get opts then
+    return none
+  let hb ← IO.getNumHeartbeats
+  let (cap, delayMs, logFile?) ← PaperLean.KernelSchedule.getConfig
+  if cap == 0 then
+    IO.setNumHeartbeats hb
+    return none
+  let mod := env.mainModule
+  let res ← if ← IO.hasFinished env.checked then
+      PaperLean.KernelSchedule.noteChecked mod env.checked.get
+      pure none
+    else
+      let maxHb := (Core.getMaxHeartbeats opts).toUSize
+      let maxRd := (maxRecDepth.get opts).toUSize
+      -- claimed by whichever of the early task and the serial task starts first
+      let claimed ← IO.mkRef false
+      let gate ← PaperLean.KernelSchedule.acquire cap
+      let t ← BaseIO.bindTask (sync := true) gate fun _ => BaseIO.asTask (prio := .default) do
+        -- wait until the serial chain has been stuck for `delayMs` (it may reach this declaration first)
+        if delayMs > 0 then
+          let stuck := (← IO.monoMsNow) - (← PaperLean.KernelSchedule.progressRef.get)
+          if stuck < delayMs then
+            IO.sleep (delayMs - stuck).toUInt32
+        let r ← if ← claimed.modifyGet fun c => (!c, true) then
+            -- the latest checked environment at the time the check starts
+            let r? := match ← PaperLean.KernelSchedule.latestRef.get with
+              | some (m, k) => if m == mod then some k else none
+              | none => none
+            match env.earlyCheckEnv? r? decl with
+            | none => PaperLean.KernelSchedule.logEvent logFile? "early-noenv" decl; pure none
+            | some ec =>
+              match Kernel.Environment.addDeclCore ec.env maxHb maxRd decl (some cancelTk) with
+              | .ok _ =>
+                PaperLean.KernelSchedule.logEvent logFile?
+                  s!"early-accepted delta={ec.delta.size} borrowed={ec.borrowed.size}" decl
+                pure (some ec)
+              | .error _ => PaperLean.KernelSchedule.logEvent logFile? "early-rejected" decl; pure none
+          else
+            PaperLean.KernelSchedule.logEvent logFile? "early-skipped" decl
+            pure none
+        PaperLean.KernelSchedule.release
+        return r
+      pure (some (claimed, t))
+  IO.setNumHeartbeats hb
+  return res
+
 /--
 Records that `declName` is about to be added as a declaration of kind `kind` that is exported as a
 different kind; see `getOriginalConstKind?`. `addDecl` does this by itself, so this function is
@@ -175,16 +300,26 @@ def recordOriginalConstKind (env : Environment) (declName : Name) (kind : Consta
     (exportedInfo?.any (fun i => i matches .defnInfo _))
   setEnv mainEnv
 
-  let doAddAndCommit := do
+  let doAddAndCommit (early? : Option (IO.Ref Bool × Task (Option Environment.EarlyCheck))) := do
+    -- PaperLean: chain progress, for the delay of early checks (counting no heartbeats)
+    let hb0 ← IO.getNumHeartbeats
+    let (cap, _, _) ← PaperLean.KernelSchedule.getConfig
+    if cap > 0 then
+      PaperLean.KernelSchedule.progressRef.set (← IO.monoMsNow)
+    IO.setNumHeartbeats hb0
     setEnv async.asyncEnv
     try
-      doAdd
+      doAdd early?
     finally
       async.commitCheckEnv (← getEnv)
+      -- PaperLean: the latest checked environment, for later early checks
+      if early?.isSome then
+        PaperLean.KernelSchedule.noteChecked env.mainModule (← getEnv).checked.get
 
   if Elab.async.get (← getOptions) then
     let cancelTk ← IO.CancelToken.new
-    let checkAct ← Core.wrapAsyncAsSnapshot (cancelTk? := cancelTk) fun _ => doAddAndCommit
+    let early? ← startEarlyCheck? env decl (← getOptions) cancelTk
+    let checkAct ← Core.wrapAsyncAsSnapshot (cancelTk? := cancelTk) fun _ => doAddAndCommit early?
     let t ← BaseIO.mapTask checkAct env.checked
     -- Do not display reporting range; most uses of `addDecl` are for registering auxiliary decls
     -- users should not worry about and other callers can add a separate task with ranges
@@ -192,14 +327,31 @@ def recordOriginalConstKind (env : Environment) (declName : Name) (kind : Consta
     Core.logSnapshotTask { stx? := none, reportingRange := .skip, task := t, cancelTk? := cancelTk }
   else
     try
-      doAddAndCommit
+      doAddAndCommit none
     finally
       setEnv mainEnv
 where
-  doAdd := do
+  doAdd (early? : Option (IO.Ref Bool × Task (Option Environment.EarlyCheck)) := none) := do
     profileitM Exception "type checking" (← getOptions) do
       withTraceNode `Kernel (fun _ => return m!"typechecking declarations {decl.getTopLevelNames}") do
         warnIfUsesSorry decl
+        -- PaperLean: an early check's verdict, if it accepted and holds here; otherwise today's check
+        if let some (claimed, early) := early? then
+          let hb ← IO.getNumHeartbeats
+          let curEnv ← getEnv
+          -- an early check that has not started yet never will: then check here, as today
+          let notStarted ← claimed.modifyGet fun c => (!c, true)
+          let env? ← if notStarted then pure none else
+            match ← IO.wait early with
+            | some ec => pure (curEnv.commitEarlyCheck? decl ec)
+            | none => pure none
+          let (_, _, logFile?) ← PaperLean.KernelSchedule.getConfig
+          PaperLean.KernelSchedule.logEvent logFile? (if notStarted then "serial-notstarted" else
+            if env?.isSome then "commit-early" else "serial-fallback") decl
+          IO.setNumHeartbeats hb
+          if let some env := env? then
+            setEnv env
+            return
         try
           let env ← (← getEnv).addDeclAux (← getOptions) decl (← read).cancelTk?
             |> ofExceptKernelException

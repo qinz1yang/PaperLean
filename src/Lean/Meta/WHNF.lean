@@ -548,16 +548,15 @@ def projectCore? (e : Expr) (i : Nat) : MetaM (Option Expr) := do
 
 set_option compiler.ignoreBorrowAnnotation true in
 @[extern "lean_paperlean_whnf_proj"]
-private opaque whnfProjNative (e : Expr) (i : Nat) : MetaM (Expr ⊕ Expr)
+private opaque whnfProjNative (e : Expr) (i : Nat) : MetaM (Option Expr)
 
 /--
-PaperLean: `.inl (← whnf e)`, or `.inr f` where `some f` is `projectCore? (← whnf e) i`, when `whnf e`
-ends by unfolding a definition into a constructor application that it does not cache: then only the
-field `f` of the definition's value is instantiated (`whnfProjImp`, which the stage0 `lean` that
-interprets stage1's code does not have).
+PaperLean: `projectCore? (← whnf e) i`, returning `some f` directly without instantiating sibling
+fields when `whnf e` ends by unfolding a definition into a constructor application that it does not
+cache (`whnfProjImp`, which the stage0 `lean` that interprets stage1's code does not have).
 -/
-private def whnfProj (e : Expr) (i : Nat) : MetaM (Expr ⊕ Expr) :=
-  if PaperLean.nativeAvailable e then whnfProjNative e i else .inl <$> whnf e
+private def whnfProj (e : Expr) (i : Nat) : MetaM (Option Expr) :=
+  if PaperLean.nativeAvailable e then whnfProjNative e i else do projectCore? (← whnf e) i
 
 def project? (e : Expr) (i : Nat) : MetaM (Option Expr) := do
   projectCore? (← whnf e) i
@@ -658,7 +657,7 @@ private partial def _root_.Lean.PaperLean.betaRev (f : Expr) (revArgs : Array Ex
     go f 0
 
 /-- PaperLean: `whnfProj` at the transparency of `whnfAtMostI`. -/
-private def whnfProjAtMostI (e : Expr) (i : Nat) : MetaM (Expr ⊕ Expr) := do
+private def whnfProjAtMostI (e : Expr) (i : Nat) : MetaM (Option Expr) := do
   match (← getTransparency) with
   | .all | .default | .implicit => withTransparency .instances <| whnfProj e i
   | _ => whnfProj e i
@@ -729,15 +728,18 @@ where
           match (← projectCore? c i) with
           | some e => go e
           | none => return e
-        let kProj (r : Expr ⊕ Expr) := match r with
-          | .inl c => k c
-          | .inr f => go f
         match (← getConfig).proj with
         | .no => return e
         | .yes => k (← go c)
-        | .yesWithDelta => kProj (← whnfProj c i)
+        | .yesWithDelta =>
+          match (← whnfProj c i) with
+          | some e => go e
+          | none => return e
         -- Remark: If the current transparency setting is `reducible`, we should not increase it to `instances`
-        | .yesWithDeltaI => kProj (← whnfProjAtMostI c i)
+        | .yesWithDeltaI =>
+          match (← whnfProjAtMostI c i) with
+          | some e => go e
+          | none => return e
       | _ => unreachable!
 
 /--
@@ -1167,47 +1169,31 @@ private def checkProjOracle (r f : Expr) (i : Nat) : MetaM Unit := do
     unless ok do IO.Process.exit 77
 
 /--
-PaperLean: `unfoldDefault fInfo us e` (`e` an application of `fInfo`) when its result is an
-application of a constructor, with all of its fields, that `whnf` leaves as it is: then `.inr` of its
-field `i` if `whnf` does not cache the application, where only that field of the value is
-instantiated, which gives the same expression. `none`, with no effect, for other results.
+PaperLean: check whether `unfoldDefault fInfo us e` (`e` an application of `fInfo`) unfolds into a
+saturated constructor application eligible for direct field projection. Counts no heartbeats.
+Returns `some (value, n, argIdx)` where `argIdx = cval.numParams + i` if eligible, else `none`.
 -/
-private def unfoldDefaultProj? (fInfo : ConstantInfo) (us : List Level) (e : Expr) (i : Nat) :
-    MetaM (Option (Option Expr ⊕ Expr)) := do
-  let .defnInfo { value, .. } := fInfo | return none
+private def projFastPathTarget? (fInfo : ConstantInfo) (e : Expr) (i : Nat) :
+    MetaM (Option (Expr × Nat × Nat)) := do
+  let hb0 ← IO.getNumHeartbeats
+  let bail : MetaM (Option (Expr × Nat × Nat)) := do
+    PaperLean.setHeartbeats hb0
+    return none
+  let .defnInfo { value, .. } := fInfo | bail
   let n := e.getAppNumArgs
-  let some b := betaBody? value n | return none
-  let .const ctor _ := b.getAppFn | return none
-  let some (.ctorInfo cval) := (← getEnv).find? ctor | return none
+  let some b := betaBody? value n | bail
+  let .const ctor _ := b.getAppFn | bail
+  let some (.ctorInfo cval) := (← getEnv).find? ctor | bail
   unless i < cval.numFields && b.getAppNumArgs == cval.numParams + cval.numFields &&
       ctor != ``Nat.succ do
-    return none
+    return ← bail
   -- (`whnfCore` of the application looks for a matcher, `whnfImp` raises the recursion depth)
-  if (← getMatcherInfo? ctor).isSome then return none
+  if (← getMatcherInfo? ctor).isSome then return ← bail
   let max ← MonadRecDepth.getMaxRecDepth
-  if max != 0 && (← MonadRecDepth.getRecDepth) == max then return none
-  recordUnfold fInfo.name
-  -- Reuse an existing full-value memo. On a miss instantiate only the selected raw field; populating
-  -- the full-value memo would traverse all the fields this fast path is meant to avoid.
-  let rawField := b.getArg! (cval.numParams + i)
-  let memo := (← getThe Core.State).cache.instLevelValue.find? fInfo.name
-  let field? := match memo with
-    | some (us', val) =>
-      if us == us' then (betaBody? val n).map (·.getArg! (cval.numParams + i))
-      else some (rawField.instantiateLevelParams fInfo.levelParams us)
-    | none => some (rawField.instantiateLevelParams fInfo.levelParams us)
-  -- (`unfoldDefault`'s check of a class field, which leaves a constructor application as it is)
-  if (← getOptionFlags).reducibleClassField && (← getTransparency) matches .reducible then
-    discard <| isProjInst fInfo.name
-  let revArgs := e.getAppRevArgs
-  if let some field := field? then
-    let f := PaperLean.exprInstantiate field revArgs
-    if (← read).customCanUnfoldPredicate?.isSome || f.hasFVar || f.hasExprMVar then
-      if projOracle then
-        checkProjOracle ((← instantiateValueLevelParams fInfo us).betaRev revArgs) f i
-      return some (.inr f)
-  -- The fallback and the oracle still instantiate and memoize the complete value as before.
-  return some (.inl (PaperLean.betaRev (← instantiateValueLevelParams fInfo us) revArgs))
+  if max != 0 && (← MonadRecDepth.getRecDepth) == max then return ← bail
+  let res := some (value, n, cval.numParams + i)
+  PaperLean.setHeartbeats hb0
+  return res
 
 /-- PaperLean: `unfoldDefault fInfo us e` for a definition with as many universe parameters as `us`,
 beta-reducing with `PaperLean.betaRev`. -/
@@ -1221,45 +1207,79 @@ private def unfoldDefaultNative (fInfo : ConstantInfo) (us : List Level) (e : Ex
   let some r ← withReducibleAndInstances <| reduceProj? e.getAppFn | return some e
   return mkAppN r e.getAppArgs |>.headBeta
 
-/-- PaperLean: `unfoldDefinition? e`, or the field `i` of its result as `unfoldDefaultProj?` gives it. -/
-private def unfoldDefinitionProj? (e : Expr) (i : Nat) : MetaM (Option Expr ⊕ Expr) := do
-  -- (the steps of `unfoldDefinition?` for an application)
-  let .app f _ := e | return .inl (← unfoldDefinition? e)
-  let .const fn us := f.getAppFn | return .inl (← unfoldDefinition? e)
-  let some fInfo ← getUnfoldableConst? fn | return .inl (← unfoldProjInstWhenInstances? e)
-  if fInfo.levelParams.length != us.length then return .inl none
-  if (← getOptionFlags).smartUnfolding then
-    if let some (.defnInfo _) := (← getEnv).find? (skipRealize := true) (mkSmartUnfoldingNameFor fn) then
-      return .inl (← unfoldDefinition? e)
-    if (← getMatcherInfo? fn).isSome then return .inl none
-  if let some r ← unfoldDefaultProj? fInfo us e i then return r
-  return .inl (← unfoldDefaultNative fInfo us e)
-
 set_option compiler.ignoreBorrowAnnotation true in
 /-- PaperLean: `whnfProj`, which takes the steps of `whnfImp e` itself through applications that
-`whnf` does not cache (with tracing, `whnf`'s trace shows the steps). -/
+`whnf` does not cache and returns `projectCore?` directly (avoiding wrapper allocations on both
+the fast path and the fallback path; with tracing, `whnf`'s trace shows the steps). -/
 @[export lean_paperlean_whnf_proj]
-private partial def whnfProjImp (e : Expr) (i : Nat) : MetaM (Expr ⊕ Expr) := do
+private partial def whnfProjImp (e : Expr) (i : Nat) : MetaM (Option Expr) := do
   -- unrestricted: tracing only (the result is `whnf e`'s either way)
-  if (← getOptionsUnrestricted).hasTrace then return .inl (← whnf e)
+  if (← getOptionsUnrestricted).hasTrace then return (← projectCore? (← whnf e) i)
   match e with
   | .mdata _ b => whnfProjImp b i
   | .mvar mvarId =>
     match (← getExprMVarAssignment? mvarId) with
     | some v => whnfProjImp v i
-    | none => return .inl (← whnf e)
+    | none => projectCore? (← whnf e) i
   | .app .. =>
-    if (← useWHNFCache e) then return .inl (← whnf e)
+    if (← useWHNFCache e) then return (← projectCore? (← whnf e) i)
     -- `whnfImp e`, which caches nothing
     withIncRecDepth do
       checkSystem "whnf"
       let e' ← whnfCore e
-      if let some v ← reduceNat? e' then return .inl v
-      match (← unfoldDefinitionProj? e' i) with
-      | .inl (some e'') => whnfProjImp e'' i
-      | .inl none => return .inl e'
-      | .inr f => return .inr f
-  | _ => return .inl (← whnf e)
+      if let some v ← reduceNat? e' then return (← projectCore? v i)
+      -- (the steps of `unfoldDefinition?` for an application, inlined to avoid wrapper allocations)
+      match e' with
+      | .app f _ =>
+        match f.getAppFn with
+        | .const fn us =>
+          match (← getUnfoldableConst? fn) with
+          | some fInfo =>
+            if fInfo.levelParams.length != us.length then return (← projectCore? e' i)
+            if (← getOptionFlags).smartUnfolding then
+              if let some (.defnInfo _) := (← getEnv).find? (skipRealize := true) (mkSmartUnfoldingNameFor fn) then
+                match (← unfoldDefinition? e') with
+                | some e'' => return (← whnfProjImp e'' i)
+                | none => return (← projectCore? e' i)
+              if (← getMatcherInfo? fn).isSome then return (← projectCore? e' i)
+            if let some (value, n, argIdx) ← projFastPathTarget? fInfo e' i then
+              recordUnfold fInfo.name
+              -- Populate `Core.State.cache.instLevelValue` just as upstream `unfoldDefault` does
+              -- when the definition has universe parameters, so repeated projections reuse the
+              -- memoized value instead of re-instantiating `rawField` on every call.
+              let val ← if fInfo.levelParams.isEmpty then pure value else instantiateValueLevelParams fInfo us
+              -- (`unfoldDefault`'s check of a class field, which leaves a constructor application as it is)
+              if (← getOptionFlags).reducibleClassField && (← getTransparency) matches .reducible then
+                discard <| isProjInst fInfo.name
+              let revArgs := e'.getAppRevArgs
+              let hbPreField ← IO.getNumHeartbeats
+              if let some body := betaBody? val n then
+                let field := body.getArg! argIdx
+                let f := PaperLean.exprInstantiate field revArgs
+                if (← read).customCanUnfoldPredicate?.isSome || f.hasFVar || f.hasExprMVar then
+                  if projOracle then
+                    checkProjOracle (val.betaRev revArgs) f i
+                  return some f
+                -- Closed field falls back to full `betaRev` so `whnf` can cache the application;
+                -- restore heartbeats so the discarded speculative `f` is not double-counted.
+                PaperLean.setHeartbeats hbPreField
+              return (← whnfProjImp (PaperLean.betaRev val revArgs) i)
+            match (← unfoldDefaultNative fInfo us e') with
+            | some e'' => whnfProjImp e'' i
+            | none => projectCore? e' i
+          | none =>
+            match (← unfoldProjInstWhenInstances? e') with
+            | some e'' => whnfProjImp e'' i
+            | none => projectCore? e' i
+        | _ =>
+          match (← unfoldDefinition? e') with
+          | some e'' => whnfProjImp e'' i
+          | none => projectCore? e' i
+      | _ =>
+        match (← unfoldDefinition? e') with
+        | some e'' => whnfProjImp e'' i
+        | none => projectCore? e' i
+  | _ => projectCore? (← whnf e) i
 
 /-- If `e` is a projection function that satisfies `p`, then reduce it -/
 def reduceProjOf? (e : Expr) (p : Name → Bool) : MetaM (Option Expr) := do

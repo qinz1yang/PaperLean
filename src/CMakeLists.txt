@@ -864,7 +864,7 @@ set_target_properties(
   leaninitialize
   PROPERTIES ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib/temp OUTPUT_NAME leaninitialize
 )
-add_library(leanshell STATIC util/shell.cpp)
+add_library(leanshell STATIC util/shell.cpp util/paperlean_server.cpp)
 set_target_properties(leanshell PROPERTIES ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib/temp OUTPUT_NAME leanshell)
 if(CMAKE_SYSTEM_NAME MATCHES "Windows")
   string(APPEND CMAKE_EXE_LINKER_FLAGS " -Wl,--whole-archive -lleanmanifest -Wl,--no-whole-archive")
@@ -1325,7 +1325,7 @@ add_custom_target(
 set(LEAN_HEADER_CONSUMERS initialize leanshell make_stdlib)
 if(NOT STAGE GREATER 1)
   # Later stages reuse the previous stage's C++ artifacts instead of compiling them
-  list(APPEND LEAN_HEADER_CONSUMERS leanrt leanrt_initial-exec util kernel library constructions)
+  list(APPEND LEAN_HEADER_CONSUMERS leanrt leanrt_initial-exec util kernel library constructions paperlean)
 endif()
 foreach(T ${LEAN_HEADER_CONSUMERS})
   add_dependencies(${T} lean-headers)

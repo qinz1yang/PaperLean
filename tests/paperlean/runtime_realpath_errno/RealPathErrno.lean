@@ -1,27 +1,24 @@
 /--
-Check that `IO.FS.realPath` preserves the error kind and errno reported by
-realpath(3).  The caller passes pairs "kind\tpath"; kinds are `inappropriateType`
-(ENOTDIR, 20) and `permissionDenied` (EACCES, 13).
+Check that public `IO.FS.realPath` preserves upstream Lean v4.36.0 POSIX exception compatibility
+(reporting `noFileOrDirectory`, errno 2, when `realpath(3)` fails on ENOTDIR or EACCES).
 -/
 private def check (kind path : String) : IO Unit := do
   try
     let r ← IO.FS.realPath path
     throw <| IO.userError s!"{kind}: realPath unexpectedly succeeded with {r}"
   catch e =>
-    match kind, e with
-    | "inappropriateType", .inappropriateType _ 20 _ =>
-        IO.println s!"{kind}: preserved error code 20"
-    | "permissionDenied", .permissionDenied _ 13 _ =>
-        IO.println s!"{kind}: preserved error code 13"
-    | _, _ =>
-        throw <| IO.userError s!"{kind}: wrong realPath error: {e}"
+    match e with
+    | .noFileOrDirectory _ 2 _ =>
+        IO.println s!"{kind}: matched upstream noFileOrDirectory (2)"
+    | _ =>
+        throw <| IO.userError s!"{kind}: diverged from upstream realPath error: {e}"
 
 def main (args : List String) : IO Unit := do
   match args with
   | [notDir, permission] =>
-      check "inappropriateType" notDir
+      check "notDir" notDir
       if permission.isEmpty then
-        IO.println "permissionDenied: skipped (running as root)"
+        IO.println "permission: skipped (running as root)"
       else
-        check "permissionDenied" permission
+        check "permission" permission
   | _ => throw <| IO.userError "expected <not-a-directory-child> <unreadable-child>"

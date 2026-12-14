@@ -17,9 +17,13 @@ import Lake.PaperLean.Update
 import Lake.PaperLean.BuildData
 import Lake.PaperLean.HashCache
 import Lake.PaperLean.ReuseSummary
+import Lake.PaperLean.Heartbeats
 import Lean.PaperLean.System
 import Lean.PaperLean.OLeanPack
+import Lean.PaperLean.NativeLibs
+import Lean.Data.Json.Printer
 import Lake.PaperLean.MidBuild
+import Lake.PaperLean.Server
 
 /-!
 The `paperlean` command (`lake paperlean`, run by the toolchain's `bin/paperlean`, which the front end
@@ -43,16 +47,25 @@ commands:
                             keeping the others' data; with --all, or if it is named, also a pack of
                             the root package. The packs and libraries are kept in a cache that all
                             workspaces share, and made again only for packages whose files changed
-  build [--rebuild-deps] [--prepare[=names]] [lake arguments]
+  build [--rebuild-deps] [--prepare[=names]] [--serve] [--official-heartbeats[=report|recheck|rebuild|exact]]
+        [--official-heartbeats-report FILE] [lake arguments]
                             check the dependencies, report whether prepared data is used, then run
                             `lake build`; with --prepare, pack the root package's modules that
-                            changed afterwards (named dependencies are prepared again in full)
+                            changed afterwards (named dependencies are prepared again in full);
+                            with --serve (or PAPERLEAN_LEAN_SERVE=1, off by default), serve compiles
+                            from opt-in fork servers; with --official-heartbeats, flag declarations
+                            near maxHeartbeats and re-check flagged modules with official Lean
   cache get [arguments]     download built dependencies, then prepare them
   update [names]            update the dependencies if a PaperLean for the Lean version they then
                             need is available, then prepare them; nothing changes otherwise
   status [--verify]         show the prepared data and whether Lean uses it; with --verify, also
                             read the packs and the import image whole to check that they are as
                             written
+  env [-0 | --json] [--strict] [--] [command [args...]]
+                            with no command, print validated prepared-data variables (exit 0 valid,
+                            1 missing/stale, 2 error; empty stdout on 1/2); with a command, run it
+                            with Lake's environment plus validated prepared data (warning and plain
+                            environment if stale, or exit 1 with --strict)
   clean [names]             delete prepared data: all of it, or that of the named packages and of
                             the prepared packages that depend on them
   clean --cache [--unused-for DAYS]
@@ -119,7 +132,10 @@ def dataUse (ws : Workspace) : IO String := do
     match d.mismatch? with
     | some why => return s!"not used: {why}; run `paperlean prepare`"
     | none =>
-      if d.isEmpty then return "none prepared: run `paperlean prepare`"
+      if d.isEmpty then
+        if !d.cache.isEmpty && ws.packages.all (·.baseName == ws.root.baseName) then
+          return "no dependencies to prepare"
+        return "none prepared: run `paperlean prepare`"
       let packs := d.packFiles (dataDir ws.dir)
       let ignored ← packs.filterMapM fun p => do
         let why ← Lean.PaperLean.OLeanPack.whyIgnored p.toString
@@ -129,11 +145,16 @@ def dataUse (ws : Workspace) : IO String := do
       let image ← do
         if !(← importImageUsable (dataDir ws.dir) d.image?) then pure false
         else imageMatchesPacks (dataDir ws.dir) d.image? (String.intercalate ":" (packs.map (·.toString)).toList)
-      let damaged := native.size < d.native.size || (d.image?.isSome && !image)
+      let nativeBad := native.size < d.native.size
+      let imageBad := d.image?.isSome && !image
+      let badNote :=
+        if nativeBad && imageBad then "; import image and native data are missing or unusable; run `paperlean prepare`"
+        else if imageBad then "; import image is missing or unusable; run `paperlean prepare`"
+        else if nativeBad then "; native data is missing or unusable; run `paperlean prepare`"
+        else ""
       let some first := ignored[0]?
         | return s!"used: {packs.size} pack(s){if image then ", an import image" else ""}\
-            {if native.isEmpty then "" else s!", {native.size} native libraries"}\
-            {if damaged then "; native data is missing or unusable; run `paperlean prepare`" else ""}"
+            {if native.isEmpty then "" else s!", {native.size} native libraries"}{badNote}"
       let more := if ignored.size > 1 then s!" (and {ignored.size - 1} more)" else ""
       if ignored.size == packs.size then return s!"not used: {first}{more}; run `paperlean prepare`"
       return s!"used in part: {packs.size - ignored.size} of {packs.size} pack(s), but not {first}{more}; \
@@ -238,6 +259,17 @@ def statusFindings (ws : Workspace) (d : PreparedData) (l : PreparedNative) : IO
     others := ← l.others.filterM exist
     outdated := ← l.outdated.filterM exist }
 
+/-- Whether a dependency's binding resolves to the same canonical `leanLibDir` as the workspace's
+current dependency (catches symlink retargeting or dangling symlinks). -/
+def bindingMatchesPkg (binding : FilePath) (pkg : Package) : IO Bool := do
+  let .ok pkgReal ← (IO.FS.realPath pkg.leanLibDir).toBaseIO | return false
+  let .ok roots ← (Lean.PaperLean.OLeanPack.roots binding.toString).toBaseIO | return false
+  if roots.isEmpty then return false
+  roots.anyM fun r => do
+    match ← (IO.FS.realPath (FilePath.mk r)).toBaseIO with
+    | .ok rootReal => return rootReal == pkgReal
+    | .error _ => return false
+
 /-- What `paperlean status` says of the data of the dependency package `p` of `d`: whether Lean reads its
 pack and how many of its modules changed since they were bound, and whether its native library is in
 the cache. -/
@@ -247,7 +279,16 @@ def packStatus (ws : Workspace) (d : PreparedData) (p : PreparedPackage) : IO St
   let name := (p.pack.splitOn "/").getLast!
   let why ← Lean.PaperLean.OLeanPack.whyIgnored binding.toString
   let pack ← if !why.isEmpty then pure s!"its pack {name} is not used ({why}); run `paperlean prepare`" else
-    match ← (Lean.PaperLean.OLeanPack.staleness binding.toString).toBaseIO with
+    let pkgMatch ← match ws.packages.find? (pkgKey · == p.pkg) with
+      | some pkg => bindingMatchesPkg binding pkg
+      | none => pure true
+    if !pkgMatch then
+      pure s!"its pack {name} targets a different directory (package root changed since packing); run `paperlean prepare`"
+    else
+    let stalenessRes ← match ws.packages.find? (pkgKey · == p.pkg) with
+      | some pkg => (packStaleness pkg #[binding]).toBaseIO
+      | none => (Lean.PaperLean.OLeanPack.staleness binding.toString).toBaseIO
+    match stalenessRes with
     | .ok (s, t) => pure s!"pack {name} of the cache ({t} modules\
         {if s > 0 then s!", {s} changed since and read from disk" else ""})"
     | .error e => pure s!"its pack {name} is not used ({e}); run `paperlean prepare`"
@@ -264,6 +305,221 @@ def packStatus (ws : Workspace) (d : PreparedData) (p : PreparedPackage) : IO St
     | none => pure ""
   return pack ++ native
 
+inductive EnvFormat where
+  | lines | nul | json
+  deriving BEq
+
+inductive PreparedEnvStatus where
+  | valid (vars : Array (String × String))
+  | stale (why : String)
+  | error (why : String)
+
+/-- Validates the workspace's prepared data without mutating it or taking exclusive locks: checks
+`env.json`, build/version match, dependency coverage, pack usability and binding staleness, root
+pack staleness, import image receipt and pack match, and native library usability. Returns absolute
+variable values plus a deterministic `PAPERLEAN_DATA_ID` digest. -/
+def validatePreparedEnv (ws : Workspace) : IO PreparedEnvStatus := do
+  let wsDir ← if ws.dir.isAbsolute then pure ws.dir else pure ((← IO.currentDir) / ws.dir)
+  let dir := dataDir wsDir
+  let text? ← preparedDataText wsDir
+  let envText := match text? with
+    | some (.ok t) => t
+    | _ => ""
+  match parsePreparedData wsDir text? with
+  | none => return .stale "no prepared data; run `paperlean prepare`"
+  | some (.error e) => return .error e
+  | some (.ok d) =>
+    if let some why := d.mismatch? then
+      return .stale s!"{why}; run `paperlean prepare`"
+    if d.isEmpty then
+      return .stale "no prepared data; run `paperlean prepare`"
+    let wsDeps := dependencies ws
+    for pkg in wsDeps do
+      let key := pkgKey pkg
+      match d.deps.find? (·.pkg == key) with
+      | none =>
+        if ← hasCurrentPackableModule pkg then
+          return .stale s!"package {pkg.prettyName} is not prepared; run `paperlean prepare`"
+      | some p =>
+        if p.binding.isEmpty && (← hasCurrentPackableModule pkg) then
+          return .stale s!"package {pkg.prettyName} now has built modules; run `paperlean prepare`"
+    for p in d.deps do
+      unless wsDeps.any (pkgKey · == p.pkg) do
+        return .stale s!"prepared package {p.pkg} is no longer a workspace dependency; run `paperlean prepare`"
+    let packs := d.packFiles dir
+    for p in packs do
+      let why ← Lean.PaperLean.OLeanPack.whyIgnored p.toString
+      if !why.isEmpty then
+        return .stale s!"{p}: {why}; run `paperlean prepare`"
+    let mut depChecks : Array (PreparedPackage × Package × FilePath) := #[]
+    for p in d.deps do
+      if p.binding.isEmpty then continue
+      let binding := dir / p.binding
+      let some pkg := wsDeps.find? (pkgKey · == p.pkg)
+        | return .stale s!"prepared package {p.pkg} is no longer a workspace dependency; run `paperlean prepare`"
+      unless ← bindingMatchesPkg binding pkg do
+        return .stale s!"{pkg.prettyName}: package directory target changed; run `paperlean prepare`"
+      depChecks := depChecks.push (p, pkg, binding)
+    let tcTask? ← match d.toolchain? with
+      | some t =>
+        let tcPack := (d.cache : FilePath) / t
+        some <$> IO.asTask (prio := .dedicated) (dirPackStaleness ws.lakeEnv.lean.leanLibDir #[tcPack])
+      | none => pure none
+    let mut depTasks : Array (PreparedPackage × Task (Except IO.Error (Nat × Nat))) := #[]
+    for (p, pkg, binding) in depChecks do
+      let task ← IO.asTask (prio := .dedicated) (packStaleness pkg #[binding])
+      depTasks := depTasks.push (p, task)
+    let rootTask? ← match rootPacks d with
+      | (some base, delta?) =>
+        let rpacks := (delta?.toArray.push base).map fun (p : String) => dir / p
+        some <$> IO.asTask (prio := .dedicated) (packStaleness ws.root rpacks)
+      | (none, _) => pure none
+    let mut firstStale? : Option String := none
+    if let some task := tcTask? then
+      match ← IO.wait task with
+      | .error e =>
+        firstStale? := firstStale? <|> some s!"Lean's library: {e}; run `paperlean prepare`"
+      | .ok (s, t) =>
+        if s > 0 || t == 0 then
+          firstStale? := firstStale? <|> some s!"Lean's library: {s} of {t} packed modules changed; run `paperlean prepare`"
+    for (p, task) in depTasks do
+      match ← IO.wait task with
+      | .error e =>
+        firstStale? := firstStale? <|> some s!"{p.pkg}: {e}; run `paperlean prepare`"
+      | .ok (s, t) =>
+        if s > 0 || t == 0 then
+          firstStale? := firstStale? <|> some s!"{p.pkg}: {s} of {t} packed modules changed; run `paperlean prepare`"
+    if let some task := rootTask? then
+      match ← IO.wait task with
+      | .error e =>
+        firstStale? := firstStale? <|> some s!"{ws.root.prettyName}: {e}; run `paperlean prepare`"
+      | .ok (s, t) =>
+        if s > 0 || t == 0 then
+          firstStale? := firstStale? <|> some s!"{ws.root.prettyName}: {s} of {t} root modules changed; run `paperlean prepare`"
+    if let some why := firstStale? then
+      return .stale why
+    let packsStr := ":".intercalate (packs.map (·.toString)).toList
+    if d.image?.isSome then
+      let imgOk ← importImageUsable dir d.image?
+      let matchOk ← if imgOk then imageMatchesPacks dir d.image? packsStr else pure false
+      unless imgOk && matchOk do
+        return .stale "import image is missing or out of date; run `paperlean prepare`"
+    let mut verifiedManifests : Array String := #[]
+    for l in d.libs do
+      if l.modules > 0 && !l.failed then
+        unless ← nativeEntryUsable d.cache l do
+          return .stale s!"native library of {l.pkg} is missing or unusable; run `paperlean prepare`"
+        verifiedManifests := verifiedManifests.push l.manifest
+    if d.native != verifiedManifests then
+      return .stale "native libraries are missing or out of date; run `paperlean prepare`"
+    let baseVars := d.vars dir
+    if baseVars.isEmpty then
+      return .stale "no prepared data; run `paperlean prepare`"
+    let vars := baseVars.push (dataMarker, dir.toString)
+    let realDir := (← (IO.FS.realPath dir).toBaseIO).toOption.getD dir
+    let mut fpParts : Array String := #["paperlean-data-id-v1", dir.toString, realDir.toString, envText]
+    let idFiles := packs ++ d.image?.toArray.map (fun (f : String) => dir / f) ++
+      d.native.map fun (f : String) => (d.cache : FilePath) / f
+    for f in idFiles do
+      let idStr := match ← Lean.PaperLean.fileIdentity f.toString with
+        | some b => Lean.PaperLean.identityText b
+        | none => "missing"
+      fpParts := fpParts.push s!"{f.toString}={idStr}"
+    let dataId := Lean.PaperLean.OLeanPack.hashBytes ("\n".intercalate fpParts.toList).toUTF8
+    return .valid (vars.push (dataIdVar, dataId))
+
+/-- Runs `paperlean env`: prints validated prepared-data variables or executes a command with Lake's
+environment plus those variables. -/
+def envCmd (ws : Workspace) (args : List String) : IO UInt32 := do
+  let mut fmt? : Option EnvFormat := none
+  let mut strict := false
+  let mut rest := args
+  let mut cmd? : Option (String × List String) := none
+  while !rest.isEmpty && cmd?.isNone do
+    match rest with
+    | "-0" :: r =>
+      if fmt?.any (· != .nul) then
+        IO.eprintln "paperlean: -0 and --json cannot be used together"
+        return 2
+      fmt? := some .nul; rest := r
+    | "--json" :: r =>
+      if fmt?.any (· != .json) then
+        IO.eprintln "paperlean: -0 and --json cannot be used together"
+        return 2
+      fmt? := some .json; rest := r
+    | "--strict" :: r =>
+      strict := true; rest := r
+    | "--" :: r =>
+      match r with
+      | c :: ca => cmd? := some (c, ca); rest := []
+      | [] =>
+        IO.eprintln "paperlean: missing command after '--'"
+        return 2
+    | arg :: r =>
+      if arg.startsWith "-" then
+        IO.eprintln s!"paperlean: unknown option '{arg}' for 'env'"
+        return 2
+      cmd? := some (arg, r); rest := []
+    | [] => pure ()
+  match cmd? with
+  | none =>
+    let fmt := fmt?.getD .lines
+    match ← validatePreparedEnv ws with
+    | .valid vars =>
+      match fmt with
+      | .lines =>
+        for (k, v) in vars do
+          IO.println s!"{k}={v}"
+      | .nul =>
+        let mut out := ByteArray.empty
+        for (k, v) in vars do
+          out := out ++ s!"{k}={v}".toUTF8
+          out := out.push 0
+        let stdout ← IO.getStdout
+        stdout.write out
+        stdout.flush
+      | .json =>
+        let obj := Json.mkObj (vars.toList.map fun (k, v) => (k, Json.str v))
+        IO.println obj.compress
+      return 0
+    | .stale why =>
+      IO.eprintln s!"paperlean: {why}"
+      return 1
+    | .error why =>
+      IO.eprintln s!"paperlean: {why}"
+      return 2
+  | some (cmd, cmdArgs) =>
+    if fmt?.isSome then
+      IO.eprintln "paperlean: -0 and --json cannot be used with a command"
+      return 2
+    let managed := dataVars ++ #[dataMarker, dataIdVar]
+    let baseEnv := ws.augmentedEnvVars.filter fun (k, _) => !managed.contains k
+    let spawnCmd (env : Array (String × Option String)) : IO UInt32 := do
+      try
+        let child ← IO.Process.spawn { cmd, args := cmdArgs.toArray, env }
+        child.wait
+      catch e =>
+        IO.eprintln s!"paperlean: cannot run '{cmd}': {e}"
+        return 127
+    match ← validatePreparedEnv ws with
+    | .valid vars =>
+      let overlay := managed.map fun k => (k, (vars.find? (·.1 == k)).map (·.2))
+      spawnCmd (baseEnv ++ overlay)
+    | .stale why =>
+      if strict then
+        IO.eprintln s!"paperlean: {why}"
+        return 1
+      IO.eprintln s!"paperlean: warning: {why}; running with plain lake environment"
+      let clear := managed.map fun k => (k, none)
+      spawnCmd (baseEnv ++ clear)
+    | .error why =>
+      if strict then
+        IO.eprintln s!"paperlean: {why}"
+        return 2
+      IO.eprintln s!"paperlean: warning: {why}; running with plain lake environment"
+      let clear := managed.map fun k => (k, none)
+      spawnCmd (baseEnv ++ clear)
+
 def status (ws : Workspace) (verify := false) : IO UInt32 := do
   IO.println s!"PaperLean {Lean.PaperLean.version}, build {Lean.PaperLean.build} \
     (Lean {Lean.versionString}, {Lean.githash})"
@@ -276,8 +532,15 @@ def status (ws : Workspace) (verify := false) : IO UInt32 := do
       | some p => IO.println s!"  package {pkg.prettyName}: prepared: {← packStatus ws d p}"
       | none => IO.println s!"  package {pkg.prettyName}: not prepared"
     if let some t := d.toolchain? then
-      let why ← Lean.PaperLean.OLeanPack.whyIgnored ((d.cache : FilePath) / t).toString
-      IO.println s!"  Lean's library: {if why.isEmpty then "packed" else s!"its pack is not used ({why})"}"
+      let tcPack := (d.cache : FilePath) / t
+      let why ← Lean.PaperLean.OLeanPack.whyIgnored tcPack.toString
+      if !why.isEmpty then
+        IO.println s!"  Lean's library: its pack is not used ({why})"
+      else
+        match ← (dirPackStaleness ws.lakeEnv.lean.leanLibDir #[tcPack]).toBaseIO with
+        | .ok (0, _) => IO.println "  Lean's library: packed"
+        | .ok (s, tot) => IO.println s!"  Lean's library: packed ({tot} modules, {s} changed since and read from disk)"
+        | .error e => IO.println s!"  Lean's library: its pack is not used ({e})"
     let unavailable ← d.libs.filterM fun l => do
       return l.modules > 0 && !(← nativeEntryUsable d.cache l)
     for line in ← currentSummary ws d.libs d.summary do
@@ -355,8 +618,14 @@ def clean (ws : Workspace) (names : List String) : LoggerIO UInt32 := do
     | .ok pkg => pkgs := pkgs.push pkg
     | .error e => IO.eprintln s!"paperlean: {e}. Nothing was deleted."; return 1
   if pkgs.isEmpty then
+    let hbDir := Heartbeats.heartbeatsDir ws.dir
+    let hasHb ← hbDir.pathExists
     let .ok md ← dir.symlinkMetadata.toBaseIO | do
-      IO.println "There is no prepared data."
+      if hasHb then
+        removePath hbDir
+        IO.println s!"Deleted heartbeat records in {hbDir}."
+      else
+        IO.println "There is no prepared data."
       return 0
     withDataLock dir do
       -- (a symbolic link in its place, as to a larger disk, stays for the next `prepare`)
@@ -364,6 +633,7 @@ def clean (ws : Workspace) (names : List String) : LoggerIO UInt32 := do
         for e in ← dir.readDir do removePath e.path
       else
         removePath dir
+      if hasHb then removePath hbDir
     IO.println s!"Deleted the prepared data in {dir}."
     return 0
   unless ← dir.isDir do
@@ -527,12 +797,15 @@ def install : IO UInt32 := do
       | _ => ""
     pure (if (paperleanVersionOf? tc).isSome then tc else "")
   let file := bin / "paperlean"
-  let tmp := bin / s!"paperlean.tmp.{← IO.Process.getPID}"
-  IO.FS.writeFile tmp (frontEnd toolchain)
-  IO.setAccessRights tmp {
-    user := { read := true, write := true, execution := true }
-    group := { read := true, execution := true }, other := { read := true, execution := true } }
-  IO.FS.rename tmp file
+  let tmp ← writeSibling file (← IO.Process.getPID) fun h => h.putStr (frontEnd toolchain)
+  try
+    IO.setAccessRights tmp {
+      user := { read := true, write := true, execution := true }
+      group := { read := true, execution := true }, other := { read := true, execution := true } }
+    IO.FS.rename tmp file
+  catch err =>
+    discard <| (IO.FS.removeFile tmp).toBaseIO
+    throw err
   IO.println s!"Installed the paperlean command as {file}.\nA project keeps its Lean toolchain, which \
     `lake build` uses; in a project, `paperlean build` builds it with the PaperLean toolchain for its \
     Lean version."
@@ -678,67 +951,155 @@ def spawnPlainLake (ws : Workspace) (args : Array String) : IO UInt32 := do
 
 /-- Runs `lake build args` for `paperlean build` as `runLake` does, but in this process if `buildIn`
 can; its exit code. -/
-def runBuild (ws : Workspace) (args : List String) (buildIn : BuildIn) : IO UInt32 :=
+def runBuild (ws : Workspace) (args : List String) (buildIn : BuildIn) (serve : Bool := false) : IO UInt32 :=
   withWarnings ws fun warnings => withReuseSummary ws do
     -- the mid-build preparation's entry points for the build in this process (`MidBuild.install`;
     -- upstream Lake calls them through `MidBuildHook`, and plain `lake` never installs them)
     MidBuild.install
-    if let some code ← withLakeVars ws warnings (buildIn ws args) then
-      return code
-    spawnLake ws (#["build"] ++ args.toArray) #[] warnings
+    -- opt-in fork servers (off by default unless `--serve` or `PAPERLEAN_LEAN_SERVE=1`), ended with the build
+    Server.beginServing serve
+    try
+      if let some code ← withLakeVars ws warnings (buildIn ws args) then
+        return code
+      spawnLake ws (#["build"] ++ args.toArray) #[] warnings
+    finally
+      Server.stopAll
 
 def build (ws : Workspace) (args : List String) (buildIn : BuildIn) : LoggerIO UInt32 := do
-  let rebuild := args.contains "--rebuild-deps"
-  -- `--prepare[=names]`: the root package by default
+  let mut rebuild := false
+  let mut serve := false
   let mut refreshRoot := false
   let mut prepareDeps : Array Package := #[]
-  if let some a := args.find? fun a => a == "--prepare" || a.startsWith "--prepare=" then
-    let names := ((a.drop "--prepare=".length).toString.splitOn ",").filter (!·.isEmpty)
-    if names.isEmpty then refreshRoot := true
-    for n in names do
-      match findPackage ws n with
-      | .ok pkg =>
-        if pkg.baseName == ws.root.baseName then refreshRoot := true
-        else unless prepareDeps.any (·.baseName == pkg.baseName) do prepareDeps := prepareDeps.push pkg
-      | .error e => IO.eprintln s!"paperlean: {e}. Nothing was built."; return 1
-  let args := args.filter fun a => a != "--rebuild-deps" &&
-    a != "--prepare" && !a.startsWith "--prepare="
-  let (mismatches, notes) ← dependencyMismatches ws
-  if !mismatches.isEmpty && !rebuild then
-    IO.eprintln s!"paperlean: the dependencies do not match PaperLean {Lean.PaperLean.version}, which is \
-      built on Lean {upstreamVersion}:\n{"\n".intercalate (mismatches.map ("  " ++ ·)).toList}\n\
-      Building now would rebuild them from source. Instead, either\n\
-      - run `paperlean update`, which moves the dependencies to versions for one Lean version,\n\
-      - revert the dependency to a version for Lean {upstreamVersion},\n\
-      - build with official Lean (`lake build`), or\n\
-      - run `paperlean build --rebuild-deps` to build anyway, rebuilding them with PaperLean.\n\
-      Nothing was built."
+  let mut officialHb? : Option Heartbeats.CheckMode := none
+  let mut officialHbReport? : Option FilePath := none
+  let mut lakeArgs : Array String := #[]
+  let mut rest := args
+  while !rest.isEmpty do
+    match rest with
+    | "--rebuild-deps" :: r =>
+      rebuild := true; rest := r
+    | "--serve" :: r =>
+      serve := true; rest := r
+    | "--official-heartbeats" :: r =>
+      officialHb? := some .report; rest := r
+    | "--official-heartbeats-report" :: path :: r =>
+      if path.isEmpty || path.startsWith "-" then
+        IO.eprintln s!"paperlean: --official-heartbeats-report requires a file path (got '{path}'). Nothing was built."
+        return 1
+      officialHbReport? := some (FilePath.mk path); rest := r
+    | "--official-heartbeats-report" :: [] =>
+      IO.eprintln "paperlean: --official-heartbeats-report requires a file path. Nothing was built."
+      return 1
+    | a :: r =>
+      if a == "--prepare" || a.startsWith "--prepare=" then
+        let names := ((a.drop "--prepare=".length).toString.splitOn ",").filter (!·.isEmpty)
+        if names.isEmpty then refreshRoot := true
+        for n in names do
+          match findPackage ws n with
+          | .ok pkg =>
+            if pkg.baseName == ws.root.baseName then refreshRoot := true
+            else unless prepareDeps.any (·.baseName == pkg.baseName) do prepareDeps := prepareDeps.push pkg
+          | .error e => IO.eprintln s!"paperlean: {e}. Nothing was built."; return 1
+      else if let some mode := a.dropPrefix? "--official-heartbeats=" then
+        match mode.toString with
+        | "report" => officialHb? := some .report
+        | "recheck" => officialHb? := some .recheck
+        | "rebuild" => officialHb? := some .rebuild
+        | "exact" => officialHb? := some .exact
+        | other =>
+          IO.eprintln s!"paperlean: unknown --official-heartbeats mode '{other}' (expected report, recheck, rebuild, or exact). Nothing was built."
+          return 1
+      else if let some path := a.dropPrefix? "--official-heartbeats-report=" then
+        let pathStr := path.toString
+        if pathStr.isEmpty || pathStr.startsWith "-" then
+          IO.eprintln s!"paperlean: --official-heartbeats-report requires a file path (got '{pathStr}'). Nothing was built."
+          return 1
+        officialHbReport? := some (FilePath.mk pathStr)
+      else
+        lakeArgs := lakeArgs.push a
+      rest := r
+    | [] => pure ()
+  if officialHbReport?.isSome && officialHb?.isNone then
+    IO.eprintln "paperlean: --official-heartbeats-report requires --official-heartbeats. Nothing was built."
     return 1
-  for n in notes do IO.println s!"Note: {n}."
-  let code ← withDataInUse (dataDir ws.dir) fun
-    | some why => do
-      IO.println s!"PaperLean prepared data: not used: {why}; building as `lake build` does."
-      spawnPlainLake ws (#["build"] ++ args.toArray)
-    | none => do
-      IO.println s!"PaperLean prepared data: {← dataUse ws}"
-      -- (counted while the build runs, and said after it)
-      let stale ← staleNote ws
-      -- the packs of builds that were interrupted, which only a build that packs would remove
-      BuildData.removeEnded ws.dir
-      let code ← runBuild ws args buildIn
-      let note ← IO.wait stale
-      unless note.isEmpty do IO.println s!"PaperLean prepared data: {note}"
-      return code
-  -- what was built is packed even if the build failed in part
-  let mut result := code
-  if !prepareDeps.isEmpty then
-    IO.println s!"Preparing {", ".intercalate (prepareDeps.map (·.prettyName)).toList} again..."
-    let c ← prepare ws { packages := some prepareDeps }
-    if result == 0 then result := c
-  if refreshRoot then
-    let c ← refresh ws
-    if result == 0 then result := c
-  return result
+  let args := lakeArgs.toList
+  let prevHbReq ← IO.getEnv "PAPERLEAN_HEARTBEATS_REQUIRED"
+  if officialHb?.isSome then
+    Lean.PaperLean.setEnv "PAPERLEAN_HEARTBEATS_REQUIRED" (some "1")
+  try
+    let (mismatches, notes) ← dependencyMismatches ws
+    if !mismatches.isEmpty && !rebuild then
+      IO.eprintln s!"paperlean: the dependencies do not match PaperLean {Lean.PaperLean.version}, which is \
+        built on Lean {upstreamVersion}:\n{"\n".intercalate (mismatches.map ("  " ++ ·)).toList}\n\
+        Building now would rebuild them from source. Instead, either\n\
+        - run `paperlean update`, which moves the dependencies to versions for one Lean version,\n\
+        - revert the dependency to a version for Lean {upstreamVersion},\n\
+        - build with official Lean (`lake build`), or\n\
+        - run `paperlean build --rebuild-deps` to build anyway, rebuilding them with PaperLean.\n\
+        Nothing was built."
+      return 1
+    for n in notes do IO.println s!"Note: {n}."
+    let code ← withDataInUse (dataDir ws.dir) fun
+      | some why => do
+        IO.println s!"PaperLean prepared data: not used: {why}; building as `lake build` does."
+        spawnPlainLake ws (#["build"] ++ args.toArray)
+      | none => do
+        IO.println s!"PaperLean prepared data: {← dataUse ws}"
+        -- (counted while the build runs, and said after it)
+        let stale ← staleNote ws
+        -- the packs of builds that were interrupted, which only a build that packs would remove
+        BuildData.removeEnded ws.dir
+        let code ← runBuild ws args buildIn serve
+        let note ← IO.wait stale
+        unless note.isEmpty do IO.println s!"PaperLean prepared data: {note}"
+        return code
+    -- what was built is packed even if the build failed in part
+    let mut result := code
+    if !prepareDeps.isEmpty then
+      IO.println s!"Preparing {", ".intercalate (prepareDeps.map (·.prettyName)).toList} again..."
+      let c ← prepare ws { packages := some prepareDeps }
+      if result == 0 then result := c
+    if refreshRoot then
+      let c ← refresh ws
+      if result == 0 then result := c
+    if let some hbMode := officialHb? then
+      if result == 0 then
+        if hbMode == .rebuild then
+          let unknowns ← Heartbeats.unknownModules ws
+          if !unknowns.isEmpty then
+            IO.println s!"paperlean official-heartbeats: rebuilding {unknowns.size} module(s) without heartbeat records..."
+            for mod in unknowns do
+              removePath mod.traceFile
+              removePath mod.oleanFile
+            let mut rebuildTargets : Array String := #[]
+            for mod in unknowns do
+              let nm := mod.name.toString
+              unless rebuildTargets.contains nm do rebuildTargets := rebuildTargets.push nm
+            for a in args do
+              unless rebuildTargets.contains a do rebuildTargets := rebuildTargets.push a
+            if args.isEmpty then
+              for t in ws.root.defaultTargets do
+                let nm := t.toString
+                unless rebuildTargets.contains nm do rebuildTargets := rebuildTargets.push nm
+            let rebuildArgs := rebuildTargets.toList
+            Lean.PaperLean.setEnv "PAPERLEAN_NO_ARTIFACT_CACHE" (some "1")
+            let rc ← try
+              withDataInUse (dataDir ws.dir) fun
+                | some _ => spawnPlainLake ws (#["build"] ++ rebuildArgs.toArray)
+                | none => runBuild ws rebuildArgs buildIn serve
+            finally
+              Lean.PaperLean.setEnv "PAPERLEAN_NO_ARTIFACT_CACHE" none
+            if rc != 0 then return rc
+        let c ← try
+          Heartbeats.checkWorkspace ws hbMode officialHbReport?
+        catch e =>
+          IO.eprintln s!"paperlean: {e}"
+          pure 1
+        if result == 0 then result := c
+    return result
+  finally
+    if officialHb?.isSome then
+      Lean.PaperLean.setEnv "PAPERLEAN_HEARTBEATS_REQUIRED" prevHbReq
 
 def cacheGet (ws : Workspace) (args : List String) : LoggerIO UInt32 := do
   let cachePkgs := cachePackages ws
@@ -784,15 +1145,23 @@ public def cli (config : LoadConfig) (args : List String) (buildIn : BuildIn := 
     return 0
   | ["install"] => install
   | cmd :: rest =>
-    let known := ["prepare", "build", "cache", "status", "clean", "update"]
+    let known := ["prepare", "build", "cache", "status", "env", "clean", "update"]
     unless known.contains cmd do
       IO.eprintln s!"paperlean: unknown command '{cmd}'\n{usage}"
       return 1
     -- (the others write packs in this process)
-    if cmd == "status" || cmd == "build" && !(rest.any fun a => a == "--prepare" || a.startsWith "--prepare=") then
+    if cmd == "status" || cmd == "env" || cmd == "build" && !(rest.any fun a => a == "--prepare" || a.startsWith "--prepare=") then
       usePreparedImports config.wsDir
     if cmd == "build" then HashCache.prefetch config.pkgDir
-    let ws ← loadWorkspace config
+    let ws ← if cmd == "env" then
+        let (ws?, log) ← (loadWorkspace config).captureLog
+        for e in log.entries do
+          IO.eprintln e.message
+        match ws? with
+        | some ws => pure ws
+        | none => return 2
+      else
+        loadWorkspace config
     match cmd, rest with
     | "prepare", rest =>
       let mut root := false
@@ -824,6 +1193,7 @@ public def cli (config : LoadConfig) (args : List String) (buildIn : BuildIn := 
     | "cache", "get" :: rest => cacheGet ws rest
     | "status", [] => status ws
     | "status", ["--verify"] => status ws (verify := true)
+    | "env", rest => envCmd ws rest
     | "clean", "--cache" :: rest =>
       let days? := match rest with
         | [] => some 0

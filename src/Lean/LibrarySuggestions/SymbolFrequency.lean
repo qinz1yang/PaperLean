@@ -42,6 +42,18 @@ def KeyedCache.cell (cache : KeyedCache κ α) (key : κ) (same : κ → κ → 
       if same key oldKey then return (cell, current)
     return (fresh, some (key, fresh))
 
+/-- PaperLean (M3): remove a cached entry matching `pred` and drain any in-flight computation
+before transient compacted regions are freed. -/
+def KeyedCache.evictIf (cache : KeyedCache κ α) (pred : κ → Bool) : BaseIO Unit := do
+  let evicted? ← cache.modifyGet fun current =>
+    match current with
+    | some (k, cell) => if pred k then (some cell, none) else (none, current)
+    | none => (none, none)
+  if let some cell := evicted? then
+    if let some task ← cell.get then
+      discard <| IO.wait task
+    cell.set none
+
 set_option genSizeOf false in
 /-- Determining relevance uses live premise filters, reducibility and Meta inference. These
 inputs belong to the caller's environment and options, even when imports have not changed. -/
@@ -64,6 +76,14 @@ builtin_initialize importedNamesRef : KeyedCache (Std.HashMap Name ConstantInfo)
 
 builtin_initialize importedRelevantConstantsRef : IndexCache (Array (Name × Array Name)) ← IO.mkRef none
 builtin_initialize symbolFrequencyMapRef : IndexCache (NameMap Nat) ← IO.mkRef none
+
+builtin_initialize
+  Lean.Environment.registerFreeRegionsHook fun env => do
+    importedNamesRef.evictIf fun map₁ => unsafe ptrEq map₁ env.constants.map₁
+    importedRelevantConstantsRef.evictIf fun ctx =>
+      unsafe (ptrEq ctx.env env || ptrEq ctx.env.constants.map₁ env.constants.map₁)
+    symbolFrequencyMapRef.evictIf fun ctx =>
+      unsafe (ptrEq ctx.env env || ptrEq ctx.env.constants.map₁ env.constants.map₁)
 
 /-- Exclude index preparation from heartbeat accounting, while retaining cancellation. -/
 def withUncountedHeartbeats (x : CoreM α) : CoreM α := do

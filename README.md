@@ -14,19 +14,19 @@ A proof that exhausts Lean’s heartbeat budget may pass in PaperLean. The guara
 
 ### Time and memory
 
-![Mathlib and KrullDimension.Field compilation time and memory](paperlean/performance.svg)
+![Mathlib and KrullDimension.Field compilation time and memory (historical Lean 4.35.0-rc3 / PaperLean 0.2.0–0.2.3 comparison)](paperlean/performance.svg)
 
 ### Disk usage
 
-![Whole Mathlib build directory and setup files](paperlean/disk.svg)
+![Whole Mathlib build directory and setup files (historical Lean 4.35.0-rc3 / PaperLean 0.2.2 comparison)](paperlean/disk.svg)
 
 > Setup files tell Lean where to find imported build artifacts. Lake repeats the paths of all transitive imports in each module’s setup. PaperLean puts the import graph in one shared index and gives each module a reference to it.
 
 ## How to use
 
 ```bash
-elan toolchain install qinz1yang/PaperLean:v0.2.5-lean4.36.0
-elan run qinz1yang/PaperLean:v0.2.5-lean4.36.0 paperlean install
+elan toolchain install qinz1yang/PaperLean:v0.2.6-lean4.36.0
+elan run qinz1yang/PaperLean:v0.2.6-lean4.36.0 paperlean install
 ```
 
 In a project on Lean `v4.36.0`:
@@ -37,7 +37,7 @@ paperlean prepare
 paperlean build
 ```
 
-`lake build` stays official Lean. `paperlean prepare` compiles the tactics, elaborators and linters of the dependencies to native code, and packs their built `.olean` files with prebuilt import states. The packs and native code are kept per package in a cache that all projects share (`~/.cache/paperlean`, or `PAPERLEAN_CACHE_DIR`), so a second project on the same Mathlib reuses them, and running `paperlean prepare` again redoes only the packages whose files changed; `paperlean clean --cache` deletes what no project uses. Every declaration of the project is still elaborated and checked by the kernel. This release is for Linux x86-64. Where normal code is not accelerated, `paperlean build` says so: a short summary at its end of what was not reused, why, and where.
+When invoked via the installed `paperlean` wrapper (leaving the project's `lean-toolchain` on official `v4.36.0`), `lake build` continues to run official Lean. If you invoke the PaperLean toolchain's own `lake build` directly, PaperLean's acceleration remains off unless enabled via `paperlean build` (or `PAPERLEAN_ACCELERATE=1`), though the fork's Lake binary is still used (including its config-import handling). `paperlean prepare` compiles the tactics, elaborators and linters of the dependencies to native code, and packs their built `.olean` files with prebuilt import states. The packs and native code are kept per package in a cache that all projects share (`~/.cache/paperlean`, or `PAPERLEAN_CACHE_DIR`), so a second project on the same Mathlib reuses them, and running `paperlean prepare` again redoes only the packages whose files changed; `paperlean clean --cache` deletes what no project uses. External tools can query or run under validated acceleration variables with `paperlean env`, and `paperlean build --official-heartbeats` flags and re-checks declarations near `maxHeartbeats` against official Lean. See [doc/paperlean.md](doc/paperlean.md) for the prepare contract, write paths, invalidation and fallback rules, concurrency limits, symlinked packages, and known limitations. Every declaration of the project is still elaborated and checked by the kernel. This release is for Linux x86-64. Where normal code is not accelerated, `paperlean build` says so: a short summary at its end of what was not reused, why, and where.
 
 ## Quadratic growth in Lean
 
@@ -56,7 +56,7 @@ As Mathlib and other Lean libraries grow, including those maintained by AI, thes
 - **Import** — olean packs, prebuilt simp and instance states, parallel header reading.
 - **Meta code** — tactics, elaborators and linters of dependencies run as native code.
 - **Setup** — a shared index replaces repeated transitive artifact paths in `paperlean build`.
-- **Build** — release toolchains use [PGO and, on Linux, BOLT](doc/dev/optimized-builds.md). A default source build uses neither.
+- **Build** — release toolchains use [PGO (with link-time CS-PGO) and, on Linux, BOLT](doc/dev/optimized-builds.md). A default source build uses neither. An opt-in Linux fork server (`lean --paperlean-serve`, or `paperlean build --serve` / `PAPERLEAN_LEAN_SERVE=1`, off by default) is also available for tools that run many compiles in one environment; see [doc/paperlean.md](doc/paperlean.md).
 
 ## License
 

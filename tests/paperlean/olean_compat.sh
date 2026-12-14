@@ -1,6 +1,6 @@
 # Official Lean must be able to use the candidate's public proof artifacts alone.
 OFFICIAL=${OFFICIAL_LEAN_TOOLCHAIN:-$HOME/.elan/toolchains/leanprover--lean4---v4.36.0}
-[ -x "$OFFICIAL/bin/lean" ] || fail "official Lean rc3 not found: $OFFICIAL"
+[ -x "$OFFICIAL/bin/lean" ] || fail "official Lean v4.36.0 not found: $OFFICIAL"
 mkdir -p "$TMP_DIR/producer/ProofCache" "$TMP_DIR/reader/ProofCache"
 cd "$TMP_DIR/producer"
 cat > lakefile.toml <<'TOML'

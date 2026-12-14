@@ -86,20 +86,33 @@ builtin_initialize reducibilityExtraExt : SimpleScopedEnvExtension (Name × Redu
     status
   else
     -- PaperLean: (for an imported name, the status through this thread's cache of lookups; not
-    -- shared by a closure, which would change the order of the specializations)
-    let imported? := (PaperLean.nativePath env).select
-      (PaperLean.cachedLookup 1 env.importedModuleIdxs (reducibilityCoreExt.getImportedEntries env) declName
-        fun _ => env.getModuleIdxFor? declName |>.map fun modIdx =>
+    -- shared by a closure, which would change the order of the specializations; scalar UInt8 avoids
+    -- allocating `Option.some` on a cache miss: 0 = not imported, 1..5 = ReducibilityStatus)
+    (PaperLean.nativePath env).select
+      (let entries := reducibilityCoreExt.getImportedEntries env
+       match PaperLean.cachedLookup (α := UInt8) 1 env.importedModuleIdxs entries declName
+          fun _ => match env.getModuleIdxFor? declName with
+            | some modIdx =>
+              match entries[modIdx]!.binSearch (declName, .semireducible) (fun a b => Name.quickLt a.1 b.1) with
+              | some (_, .reducible)         => 1
+              | some (_, .semireducible)     => 2
+              | some (_, .irreducible)       => 3
+              | some (_, .implicitReducible) => 4
+              | some (_, .instanceReducible) => 5
+              | none                         => 2
+            | none => 0 with
+        | 1 => .reducible
+        | 2 => .semireducible
+        | 3 => .irreducible
+        | 4 => .implicitReducible
+        | 5 => .instanceReducible
+        | _ => (reducibilityCoreExt.getState (asyncDecl := declName) env).find? declName |>.getD .semireducible)
+      (match env.getModuleIdxFor? declName with
+        | some modIdx =>
           match (reducibilityCoreExt.getModuleEntries env modIdx).binSearch (declName, .semireducible) (fun a b => Name.quickLt a.1 b.1) with
           | some (_, status) => status
-          | none => .semireducible)
-      (env.getModuleIdxFor? declName |>.map fun modIdx =>
-        match (reducibilityCoreExt.getModuleEntries env modIdx).binSearch (declName, .semireducible) (fun a b => Name.quickLt a.1 b.1) with
-        | some (_, status) => status
-        | none => .semireducible)
-    match imported? with
-    | some status => status
-    | none => (reducibilityCoreExt.getState (asyncDecl := declName) env).find? declName |>.getD .semireducible
+          | none => .semireducible
+        | none => (reducibilityCoreExt.getState (asyncDecl := declName) env).find? declName |>.getD .semireducible)
 
 private def setReducibilityStatusCore (env : Environment) (declName : Name) (status : ReducibilityStatus) (attrKind : AttributeKind) (currNamespace : Name) : Environment :=
   if attrKind matches .global then

@@ -1175,6 +1175,19 @@ private:
         }
     }
 public:
+    /* PaperLean: whether `f` is the function of a closure made by `mk_stub_closure` (fixed arguments: the environment,
+       the options, the declaration, then its own), for `lean_paperlean_is_interpreter_stub`. */
+    static bool is_stub(void * f) {
+        void * const stubs[] = {
+            reinterpret_cast<void *>(stub_1_aux), reinterpret_cast<void *>(stub_2_aux), reinterpret_cast<void *>(stub_3_aux),
+            reinterpret_cast<void *>(stub_4_aux), reinterpret_cast<void *>(stub_5_aux), reinterpret_cast<void *>(stub_6_aux),
+            reinterpret_cast<void *>(stub_7_aux), reinterpret_cast<void *>(stub_8_aux), reinterpret_cast<void *>(stub_9_aux),
+            reinterpret_cast<void *>(stub_10_aux), reinterpret_cast<void *>(stub_11_aux), reinterpret_cast<void *>(stub_12_aux),
+            reinterpret_cast<void *>(stub_13_aux), reinterpret_cast<void *>(stub_14_aux), reinterpret_cast<void *>(stub_15_aux),
+            reinterpret_cast<void *>(stub_16_aux), reinterpret_cast<void *>(stub_m_aux) };
+        for (void * s : stubs) if (s == f) return true;
+        return false;
+    }
     explicit interpreter(elab_environment const & env, options const & opts) : m_env(env), m_opts(opts) {
         m_prefer_native = opts.get_bool(*g_interpreter_prefer_native, LEAN_DEFAULT_INTERPRETER_PREFER_NATIVE);
     }
@@ -1338,6 +1351,11 @@ void exit_import_scope_interpreter() {
     import_interpreter_scope * s = g_import_interpreter_scope;
     s->m_interp.clear_evaluations();
     s->m_running = false;
+}
+
+/* PaperLean: `interpreter::is_stub` (`src/paperlean/graph_diff.cpp`, `lean_paperlean_graph_diff_modulo_stub_env`) */
+extern "C" LEAN_EXPORT uint8 lean_paperlean_is_interpreter_stub(void * f) {
+    return interpreter::is_stub(f);
 }
 
 /* withImportInterpreter {α : Type} (env : @& Environment) (opts : @& Options) (act : BaseIO α) : BaseIO α */

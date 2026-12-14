@@ -192,7 +192,7 @@ Keep debug images before stripping; stripping or signing changes bytes and needs
 hash and smoke check. Publishing/signing is a separate release operation.
 
 
-The compatibility test, `paperlean/olean_compat.sh`, gives official rc3 only
+The compatibility test, `paperlean/olean_compat.sh`, gives official v4.36.0 only
 the public `.olean` files from an accelerated build and checks a downstream
 proof. To investigate generated C, IR and native ABI differences, configure a
 stage with `-DPAPERLEAN_COMPARE_UPSTREAM_NATIVE=ON` and run

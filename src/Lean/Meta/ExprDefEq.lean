@@ -23,6 +23,11 @@ register_builtin_option backward.isDefEq.lazyWhnfCore : Bool := {
   descr    := "specifies transparency mode when normalizing constraints of the form `(f a).i =?= s`, if `true` only reducible definitions and instances are unfolded when reducing `f a`. Otherwise, the default setting is used"
 }
 
+register_builtin_option paperlean.defeqCache : Bool := {
+  defValue := true
+  descr    := "PaperLean: reuse permanent definitional equality results across top-level isExprDefEq calls under incrementally verified metavariable-free local contexts (override with PAPERLEAN_DEFEQ_CACHE=0/1)"
+}
+
 /--
 Controls how implicit arguments are handled in `isDefEq` during proof automation.
 
@@ -2463,6 +2468,38 @@ structure DefEqCacheKeyInfo where
   kind : DefEqCacheKind
   key  : DefEqCacheKey
 
+private unsafe def sameObjUnsafe {α : Type u} (a b : @& α) : Bool := ptrEq a b
+
+@[implemented_by sameObjUnsafe]
+private opaque sameObj {α : Type u} (a b : @& α) : Bool
+
+@[extern "lean_paperlean_defeq_cache_env"]
+private opaque defeqCacheEnvOverride : BaseIO UInt8
+
+@[extern "lean_paperlean_lctx_has_mvar"]
+private opaque lctxHasMVarNative (lctx : @& LocalContext) : Bool
+
+@[extern "lean_paperlean_defeq_probe"]
+private opaque defeqCrossProbe
+    (env : @& Environment) (opts : @& Options) (isClosed : Bool)
+    (lctx : @& LocalContext) (linst : @& LocalInstances)
+    (configKey modeFlags keyHash : UInt64)
+    (lhs rhs : @& Expr) (ngen : @& NameGenerator) : BaseIO LBool
+
+@[extern "lean_paperlean_defeq_store"]
+private opaque defeqCrossStore
+    (env : @& Environment) (opts : @& Options) (isClosed : Bool)
+    (lctx : @& LocalContext) (linst : @& LocalInstances)
+    (configKey modeFlags keyHash : UInt64)
+    (lhs rhs : @& Expr) (ngen : @& NameGenerator) (result : Bool) : BaseIO Unit
+
+private def defeqCrossEnabled (opts : Options) : BaseIO Bool := do
+  if !PaperLean.nativeAvailable opts then return false
+  match ← defeqCacheEnvOverride with
+  | 0 => return false
+  | 1 => return true
+  | _ => return paperlean.defeqCache.get opts
+
 private def mkCacheKey (t s : Expr) : MetaM DefEqCacheKeyInfo := do
   let kind ← getDefEqCacheKind t s
   let key ← mkDefEqCacheKey t s
@@ -2567,11 +2604,60 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
       trace[Meta.isDefEq.cache] "cache hit 'false' for {t} =?= {s}"
       return false
     | .undef =>
-      let result ← isExprDefEqExpensive t s
-      if numPostponed == (← getNumPostponed) then
-        trace[Meta.isDefEq.cache] "cache {result} for {t} =?= {s}"
-        cacheResult k result
-      return result
+      -- PaperLean 16(a): context-keyed cross-call reuse for `.permanent` defeq problems under
+      -- incrementally verified metavariable-free local contexts (guarded against dep-recording,
+      -- tracing, diagnostics, and any state/env/message/assignment side effects).
+      let coreCtx ← readThe Core.Context
+      let metaCtx ← read
+      let canCross ←
+        if k.kind matches .permanent then
+          if !coreCtx.isRecordingDeps && !coreCtx.options.hasTrace && !coreCtx.optionFlags.diag &&
+              !metaCtx.trackZetaDelta && metaCtx.zetaDeltaSet.isEmpty then
+            if ← defeqCrossEnabled coreCtx.options then
+              pure (!lctxHasMVarNative metaCtx.lctx)
+            else pure false
+          else pure false
+        else pure false
+      if canCross then
+        let coreSt0 ← getThe Core.State
+        let env0 := coreSt0.env
+        let isClosed := !k.key.lhs.hasFVar && !k.key.rhs.hasFVar
+        let modeFlags : UInt64 :=
+          (if metaCtx.inTypeClassResolution then (1 : UInt64) else 0) |||
+          (if env0.isExporting then (2 : UInt64) else 0) |||
+          (if metaCtx.univApprox then (4 : UInt64) else 0) |||
+          (metaCtx.synthPendingDepth.toUInt64 <<< 3)
+        let keyHash := hash k.key
+        match ← defeqCrossProbe env0 coreCtx.options isClosed metaCtx.lctx metaCtx.localInstances
+            k.key.configKey modeFlags keyHash k.key.lhs k.key.rhs coreSt0.ngen with
+        | .true =>
+          cacheResult k true
+          return true
+        | .false =>
+          cacheResult k false
+          return false
+        | .undef =>
+          let mctx0 ← getMCtx
+          let msgs0 := coreSt0.messages
+          let result ← isExprDefEqExpensive t s
+          if numPostponed == (← getNumPostponed) then
+            trace[Meta.isDefEq.cache] "cache {result} for {t} =?= {s}"
+            cacheResult k result
+            let coreSt1 ← getThe Core.State
+            let mctx1 ← getMCtx
+            if sameObj coreSt1.env env0 && sameObj coreSt1.messages msgs0 &&
+                sameObj mctx1.eAssignment mctx0.eAssignment &&
+                sameObj mctx1.lAssignment mctx0.lAssignment &&
+                sameObj mctx1.dAssignment mctx0.dAssignment then
+              defeqCrossStore env0 coreCtx.options isClosed metaCtx.lctx metaCtx.localInstances
+                k.key.configKey modeFlags keyHash k.key.lhs k.key.rhs coreSt1.ngen result
+          return result
+      else
+        let result ← isExprDefEqExpensive t s
+        if numPostponed == (← getNumPostponed) then
+          trace[Meta.isDefEq.cache] "cache {result} for {t} =?= {s}"
+          cacheResult k result
+        return result
 
 builtin_initialize
   registerTraceClass `Meta.isDefEq

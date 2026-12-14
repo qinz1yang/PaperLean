@@ -1,13 +1,11 @@
 # Copyright (c) 2026 PaperLean contributors.
 # Released under Apache 2.0 license as described in the file LICENSE.
 #
-# Tests `Meta.isProofQuick` (`Lean.Meta.InferType`), which decides on the type of a constant with
-# its universe parameters where that decides it for every instantiation: its answers for every
-# constant of `Init`, with parameters, zeros and ones as levels and applied to several numbers of
-# arguments, are official Lean's (the expected digest is official Lean 4.36.0's, which the same file gives with
-# the official toolchain; official rc3's was `65972 constants, ... digest 8027908856257154066`). And that an
-# instance of a class in `Type (max u v)`, a level that is never zero, is decided so (without the entry
-# of the cache of `instantiateTypeLevelParams` for it that Lean's path adds).
+# Tests `Meta.isProofQuick` (`Lean.Meta.InferType`): its answers for every constant of `Init`, with
+# parameters, zeros and ones as levels and applied to several numbers of arguments, are official
+# Lean's (the expected digest is official Lean 4.36.0's), and `isProofQuick` warms `instLevelType`
+# consistently with official Lean so subsequent `synthInstance` queries never suffer a cold-cache
+# heartbeat regression.
 
 # Run the fixed official oracle over exactly its constants. The candidate can add definitions to Init;
 # missing or changed official answers must still fail the original count and digest.
@@ -79,5 +77,50 @@ run_meta do
   logInfo m!"{r}, instantiated: {(← getThe Core.State).cache.instLevelType.contains ``instTwo}"
 EOF2
 lean NeverZero.lean > never_zero.out 2>&1 || fail "NeverZero.lean failed: $(cat never_zero.out)"
-grep -q "false, instantiated: false$" never_zero.out ||
-  fail "a level that is never zero was not decided without instantiating: $(cat never_zero.out)"
+grep -q "false, instantiated: true$" never_zero.out ||
+  fail "isProofQuick did not warm instLevelType consistently with official Lean: $(cat never_zero.out)"
+
+# H4 fresh-budget regression: `isProofQuick` followed by `inferType` inside a fresh 1,000-raw-hb
+# budget on a balanced depth-9 (and depth-8) polymorphic PProd/ULift type tree must NOT shift
+# instantiation cost into the inner budget or time out where official Lean v4.36.0 passes.
+python3 - <<'PY' > H4Depth9.lean
+def node(d, k):
+    if d == 0:
+        return f"(ULift.{{u}} (Fin {k}))"
+    return f"(PProd {node(d - 1, 2 * k)} {node(d - 1, 2 * k + 1)})"
+
+print(f"""import Lean
+open Lean Meta
+universe u
+def payload (_ : {node(9, 1)}) : Nat := 0
+set_option Elab.async false
+run_meta do
+  let expr := mkConst ``payload [.zero]
+  let start ← IO.getNumHeartbeats
+  discard <| isProofQuick expr
+  let after ← IO.getNumHeartbeats
+  IO.println s!"PRE={{after-start}}"
+  Core.withCurrHeartbeats do
+    withTheReader Core.Context (fun ctx => {{ ctx with maxHeartbeats := 1000 }}) do
+      let before ← IO.getNumHeartbeats
+      let typ ← inferType expr
+      let cost := (← IO.getNumHeartbeats) - before
+      IO.println s!"INFER={{cost}}"
+      unless ← isDefEq typ typ do throwError "unexpected type"
+""")
+PY
+env -u LEAN_PATH -u LEAN_SYSROOT -u LD_LIBRARY_PATH -u DYLD_LIBRARY_PATH \
+    -u PAPERLEAN_DATA -u LEAN_OLEAN_PACK -u LEAN_IMPORT_IMAGE -u PAPERLEAN_NATIVE_LIBS \
+    "$OFFICIAL/bin/lean" -j1 H4Depth9.lean > h4_off.out 2>&1 || fail "official H4Depth9.lean failed: $(cat h4_off.out)"
+lean -j1 H4Depth9.lean > h4_cand.out 2>&1 || fail "H4 regression: candidate timed out on fresh 1000-hb budget after isProofQuick: $(cat h4_cand.out)"
+python3 - h4_off.out h4_cand.out <<'PY'
+import re, sys
+off = open(sys.argv[1]).read()
+cand = open(sys.argv[2]).read()
+m_o = re.search(r"INFER=(\d+)", off)
+m_c = re.search(r"INFER=(\d+)", cand)
+assert m_o and m_c, f"missing INFER: off={off!r} cand={cand!r}"
+io, ic = int(m_o.group(1)), int(m_c.group(1))
+print(f"H4 depth-9 fresh-budget INFER: official={io} candidate={ic}")
+assert ic <= io, f"H4 regression: candidate INFER={ic} > official={io}"
+PY

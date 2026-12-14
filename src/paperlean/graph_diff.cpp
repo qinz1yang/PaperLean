@@ -50,6 +50,7 @@ static inline uint64_t mix64(uint64_t x) {
 // heap objects either have a reference count or have `m_cs_sz == 0`; a persistent compacted object
 // is recognizable by `m_rc == 0` and `m_cs_sz != 0`.
 extern "C" uint8_t lean_paperlean_in_pack_dense_area(lean_object * o);
+extern "C" uint8_t lean_paperlean_is_interpreter_stub(void * f);
 
 static inline bool is_heap_object(lean_object * o) {
 #ifdef LEAN_MIMALLOC
@@ -620,12 +621,75 @@ static lean_obj_res failure_message(std::deque<DiffFrame> const & stack, uint32_
     return mk_some_string(msg);
 }
 
+class PtrPairSet {
+    struct Entry {
+        lean_object * a = nullptr;
+        lean_object * b = nullptr;
+        Entry() = default;
+        Entry(lean_object * a_, lean_object * b_) : a(a_), b(b_) {}
+    };
+
+    std::vector<Entry> m_entries;
+    size_t             m_count = 0;
+
+    static uint64_t pair_hash(lean_object * a, lean_object * b) {
+        return mix64(pointer_table_hash(a) ^ (pointer_table_hash(b) * 0x9e3779b97f4a7c15ull));
+    }
+
+    void insert_no_grow(lean_object * a, lean_object * b) {
+        size_t mask = m_entries.size() - 1;
+        size_t i = static_cast<size_t>(pair_hash(a, b)) & mask;
+        while (m_entries[i].a != nullptr)
+            i = (i + 1) & mask;
+        m_entries[i] = Entry(a, b);
+        ++m_count;
+    }
+
+    void rehash(size_t new_capacity) {
+        std::vector<Entry> old(std::move(m_entries));
+        m_entries.assign(new_capacity, Entry());
+        m_count = 0;
+        for (Entry const & e : old) {
+            if (e.a != nullptr)
+                insert_no_grow(e.a, e.b);
+        }
+    }
+
+    void grow_if_needed() {
+        if ((m_count + 1) * 10 >= m_entries.size() * 7)
+            rehash(m_entries.size() * 2);
+    }
+
+public:
+    PtrPairSet() : m_entries(1024) {}
+
+    bool contains(lean_object * a, lean_object * b) const {
+        size_t mask = m_entries.size() - 1;
+        size_t i = static_cast<size_t>(pair_hash(a, b)) & mask;
+        while (m_entries[i].a != nullptr) {
+            if (m_entries[i].a == a && m_entries[i].b == b)
+                return true;
+            i = (i + 1) & mask;
+        }
+        return false;
+    }
+
+    void insert(lean_object * a, lean_object * b) {
+        grow_if_needed();
+        insert_no_grow(a, b);
+    }
+};
+
 class GraphDiffer {
     enum class PairResult { Skip, Traverse, Failed };
 
-    bool      m_strict;
-    PtrMap    m_a2b;
-    PtrMap    m_b2a;
+    bool       m_strict;
+    // `lean_paperlean_graph_diff_modulo_stub_env`: the environment and options that an interpreter closure captured
+    // (its fixed arguments 0 and 1) are not compared
+    bool       m_stub_env = false;
+    PtrMap     m_a2b;
+    PtrMap     m_b2a;
+    PtrPairSet m_dense_eq;
     std::deque<DiffFrame> m_stack;
 
     PairResult process_pair(lean_object * a, lean_object * b, std::string & why) {
@@ -646,6 +710,37 @@ class GraphDiffer {
         bool ha = is_heap_object(a);
         bool hb = is_heap_object(b);
 
+        // Non-heap (compacted-region) objects are immutable and point only to scalars or other
+        // compacted objects. They never participate in the heap-object sharing bijection `m_a2b` /
+        // `m_b2a`: identical pointers are equal, and a pack's dense-area byte copy is compared by
+        // content against its original (or another dense copy) and memoized in `m_dense_eq` so that
+        // seeing the same original pointer again elsewhere (e.g. from another pack or region) does
+        // not trigger a false bijection conflict.
+        if (!ha && !hb) {
+            if (a == b)
+                return PairResult::Skip;
+            // Not strict: empty arrays outside the heap (closed terms of different modules) are alike.
+            if (!m_strict && lean_is_array(a) && lean_is_array(b) &&
+                lean_array_size(a) == 0 && lean_array_size(b) == 0)
+                return PairResult::Skip;
+            if (lean_paperlean_in_pack_dense_area(a) || lean_paperlean_in_pack_dense_area(b)) {
+                if (m_dense_eq.contains(a, b))
+                    return PairResult::Skip;
+                if (!local_equal(a, b, m_strict, why))
+                    return PairResult::Failed;
+                m_dense_eq.insert(a, b);
+                return PairResult::Traverse;
+            }
+            why = "non-heap object identity differs (A=" + ptr_string(a)
+                + ", B=" + ptr_string(b) + ")";
+            return PairResult::Failed;
+        }
+        if (!ha || !hb) {
+            why = "non-heap object identity differs (A=" + ptr_string(a)
+                + ", B=" + ptr_string(b) + ")";
+            return PairResult::Failed;
+        }
+
         if (a == b) {
             lean_object * mapped = nullptr;
             if (m_a2b.find(a, &mapped)) {
@@ -664,9 +759,6 @@ class GraphDiffer {
                 why = "pointer is already matched with a different object";
                 return PairResult::Failed;
             }
-            // A compacted object only points to compacted objects, which must coincide as well.
-            if (!ha)
-                return PairResult::Skip;
             if (!check_ready(a, b, why))
                 return PairResult::Failed;
             m_a2b.insert(a, a);
@@ -692,26 +784,6 @@ class GraphDiffer {
             return PairResult::Failed;
         }
 
-        // Not strict: empty arrays outside the heap (closed terms of different modules) are alike.
-        if (!m_strict && !ha && !hb && !lean_is_scalar(a) && !lean_is_scalar(b) && lean_is_array(a) &&
-            lean_is_array(b) && lean_array_size(a) == 0 && lean_array_size(b) == 0)
-            return PairResult::Skip;
-        // A pack's dense area holds byte copies of region objects that import reads instead of the
-        // originals (`olean_pack.cpp`): such a copy and its original are compared by contents, as heap
-        // objects are, and their children in turn. Any other pair of distinct non-heap objects differs.
-        if (!ha && !hb && (lean_paperlean_in_pack_dense_area(a) || lean_paperlean_in_pack_dense_area(b))) {
-            if (!local_equal(a, b, m_strict, why))
-                return PairResult::Failed;
-            m_a2b.insert(a, b);
-            m_b2a.insert(b, a);
-            return PairResult::Traverse;
-        }
-        if (!ha || !hb) {
-            why = "non-heap object identity differs (A=" + ptr_string(a)
-                + ", B=" + ptr_string(b) + ")";
-            return PairResult::Failed;
-        }
-
         if (!check_ready(a, b, why))
             return PairResult::Failed;
         if (!local_equal(a, b, m_strict, why))
@@ -723,7 +795,7 @@ class GraphDiffer {
     }
 
 public:
-    explicit GraphDiffer(bool strict) : m_strict(strict) {}
+    explicit GraphDiffer(bool strict, bool stub_env = false) : m_strict(strict), m_stub_env(stub_env) {}
 
     lean_obj_res run(lean_object * a, lean_object * b) {
         std::string why;
@@ -746,6 +818,10 @@ public:
             }
             size_t idx = f.next;
             f.next = idx + 1;
+            // (`local_equal` found both closures with the same function, arity and fixed arguments)
+            if (m_stub_env && idx < 2 && lean_ptr_tag(fa) == LeanClosure &&
+                lean_paperlean_is_interpreter_stub(lean_closure_fun(fa)))
+                continue;
             lean_object * ca = child_at(fa, idx);
             lean_object * cb = child_at(fb, idx);
             uint32_t parent = static_cast<uint32_t>(m_stack.size() - 1);
@@ -771,6 +847,14 @@ public:
 
 extern "C" LEAN_EXPORT lean_obj_res lean_paperlean_graph_diff(b_lean_obj_arg a, b_lean_obj_arg b, uint8_t strict) {
     GraphDiffer differ(strict != 0);
+    return differ.run(a, b);
+}
+
+/* graphDiffModuloStubEnv: `graphDiff`, except that interpreter closures (`lean_paperlean_is_interpreter_stub`) are
+   compared without the environment and options they captured (the parser fold's check, `Lean.PaperLean.Import`). */
+extern "C" LEAN_EXPORT lean_obj_res lean_paperlean_graph_diff_modulo_stub_env(b_lean_obj_arg a, b_lean_obj_arg b,
+                                                                            uint8_t strict) {
+    GraphDiffer differ(strict != 0, true);
     return differ.run(a, b);
 }
 

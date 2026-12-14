@@ -98,6 +98,11 @@ def prepareTriggers (maxTolerance : Float := 3.0) : CoreM (NameMap (List (Name �
 builtin_initialize sineQuaNonTriggersRef : IndexCache (NameMap (List (Name × Float))) ←
   IO.mkRef none
 
+builtin_initialize
+  Lean.Environment.registerFreeRegionsHook fun env =>
+    sineQuaNonTriggersRef.evictIf fun ctx =>
+      unsafe (ptrEq ctx.env env || ptrEq ctx.env.constants.map₁ env.constants.map₁)
+
 /--
 The "sine qua non" triggers for imported constants in the current environment and options.
 -/
@@ -183,7 +188,7 @@ open SineQuaNon
 
 public def sineQuaNonSelector (depthFactor : Float := 1.5) : Selector := fun g config => do
   let constants ← g.getRelevantConstants
-  let suggestions ← sineQuaNonWithFilter constants config.maxSuggestions depthFactor 0.01 config.filter
+  let suggestions ← sineQuaNon constants config.maxSuggestions depthFactor
   return suggestions.take config.maxSuggestions
 
 end Lean.LibrarySuggestions

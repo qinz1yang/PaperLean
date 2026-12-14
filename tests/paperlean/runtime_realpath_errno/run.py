@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise realPath(3) failures that are not ENOENT.
-
-A regular file in the path yields ENOTDIR (20) and an unreadable directory
-yields EACCES (13).  On 0.2.3 every failure is hardcoded to noFileOrDirectory
-with errno 2.  The permission case is skipped when running as root, where
-chmod 000 is not enforced.
-"""
+"""Verify public IO.FS.realPath preserves upstream Lean v4.36.0 exception compatibility."""
 import argparse
 import os
 from pathlib import Path
@@ -39,7 +33,7 @@ def main() -> int:
     output = cp.stdout
     print(f"rc={cp.returncode}")
     print(output, end="")
-    return 0 if cp.returncode == 0 and "preserved error code 20" in output else 1
+    return 0 if cp.returncode == 0 and "matched upstream noFileOrDirectory (2)" in output else 1
 
 
 if __name__ == "__main__":

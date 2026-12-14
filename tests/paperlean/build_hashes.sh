@@ -43,8 +43,7 @@ run lake build
 for try in 1 2 3; do
   cat $LIB/A.olean.hash > "$TMP_DIR/hash" && cat "$TMP_DIR/hash" > $LIB/A.olean.hash
   run env PAPERLEAN_ACCELERATE=1 lake build
-  perl -e 'exit((stat $ARGV[0])[9] - (stat $ARGV[1])[10] > 2)' .lake/paperlean-clock.paperlean \
-    $LIB/A.olean.hash && break
+  perl -e 'exit(time() - (stat $ARGV[0])[10] > 2)' $LIB/A.olean.hash && break
 done
 ! grep -aq "Root/A.olean.hash" "$REC" 2> /dev/null || fail "a file written just before the build was recorded"
 sleep 3
@@ -129,3 +128,18 @@ grep -aq "Root/C.ilean.hash" "$REC" || fail "Root/C.ilean.hash was not recorded 
 echo garbage > "$REC"
 run env PAPERLEAN_ACCELERATE=1 PAPERLEAN_HASH_CACHE=0 lake build
 [ "$(cat "$REC")" = garbage ] || fail "PAPERLEAN_HASH_CACHE=0 wrote the record"
+
+# L3 regression: a pre-existing symlink or hard link at `.lake/paperlean-clock.paperlean` must NEVER
+# be truncated or altered by an accelerated build.
+printf 'keep-this-23-byte-file!' > "$TMP_DIR/l3_sym_target"
+ln -s "$TMP_DIR/l3_sym_target" .lake/paperlean-clock.paperlean
+run env PAPERLEAN_ACCELERATE=1 lake build
+[ "$(cat "$TMP_DIR/l3_sym_target")" = "keep-this-23-byte-file!" ] ||
+  fail "L3 regression: symlink target at paperlean-clock.paperlean was truncated or altered"
+rm -f .lake/paperlean-clock.paperlean
+printf 'keep-this-23-byte-file!' > "$TMP_DIR/l3_hard_target"
+ln "$TMP_DIR/l3_hard_target" .lake/paperlean-clock.paperlean
+run env PAPERLEAN_ACCELERATE=1 lake build
+[ "$(cat "$TMP_DIR/l3_hard_target")" = "keep-this-23-byte-file!" ] ||
+  fail "L3 regression: hardlink target at paperlean-clock.paperlean was truncated or altered"
+rm -f .lake/paperlean-clock.paperlean

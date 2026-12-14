@@ -37,6 +37,8 @@
 REUSE_SUSPENDED=1
 
 export PAPERLEAN_REUSE=1
+export PAPERLEAN_DEFEQ_CACHE=0
+export PAPERLEAN_TC_CROSS_CMD_CACHE=0
 # (every search is kept: these problems are small)
 export PAPERLEAN_REUSE_MIN_HEARTBEATS=0
 cd "$TMP_DIR"

@@ -89,6 +89,24 @@ public def createOf (chains : Array (Array String)) (roots : Array String) (out 
     (baseAddr : USize) (sync := true) : IO Nat :=
   writeCore chains roots #[] out.toString baseAddr sync false
 
+@[extern "lean_paperlean_pack_inventory"]
+opaque inventoryCore (packs : @& Array String) (root : @& String) : IO (Array String × Array String)
+
+/--
+Effective files in `packs` (or bindings, in precedence order such as delta before base) below
+`root`, split into `(fresh, stale)`: the first pack carrying a chain decides it, and a chain is
+fresh iff its root matches `root` and every file in the chain still matches disk. Fails closed if
+any pack cannot be read. Only the packs' indexes are read.
+-/
+public def inventory (packs : Array System.FilePath) (root : System.FilePath) :
+    IO (Array String × Array String) :=
+  inventoryCore (packs.map (·.toString)) (root.toString.dropEndWhile (· == '/')).toString
+
+/-- Relative paths below `dir` with packable extensions (`.olean`, `.olean.server`,
+`.olean.private`, `.ir.sig`, `.ir`). Fails closed on directory read errors. -/
+@[extern "lean_paperlean_walk_pack_files"]
+public opaque walkPackFiles (dir : @& String) : IO (Array String)
+
 @[extern "lean_paperlean_pack_fresh_files"]
 opaque freshFilesCore (packs : @& Array String) (root : @& String) : IO (Array String)
 
@@ -129,6 +147,10 @@ public opaque verify (pack : @& String) : IO String
 /-- The file next to the pack `pack` that records the pack's identity, which goes with the pack. -/
 @[extern "lean_paperlean_pack_identity_file"]
 public opaque identityFile (pack : @& String) : String
+
+/-- The resolved root directories of a pack or binding file. -/
+@[extern "lean_paperlean_pack_roots"]
+public opaque roots (pack : @& String) : IO (Array String)
 
 /-- Why Lean ignores the pack or binding `pack` as a whole, or `""` if it does not: what it finds in
 the binding, and in the pack's header and identity, the small part of a pack that it reads before it

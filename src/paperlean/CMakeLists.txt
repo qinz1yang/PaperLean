@@ -26,7 +26,9 @@ add_library(
   paperlean
   OBJECT
   fast_import.cpp
+  defeq_cache.cpp
   graph_diff.cpp
+  heartbeats.cpp
   olean_pack.cpp
   import_state.cpp
   inst_lparams.cpp

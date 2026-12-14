@@ -234,7 +234,6 @@ end Ilean
 def getModuleContainingDecl? (env : Environment) (declName : Name) : Option Name := do
   let some modIdx := env.getModuleIdxFor? declName
     | env.header.mainModule
-  -- not `allImportedModuleNames`, which builds the array of all module names
   env.header.modules[modIdx]?.map (·.module)
 
 /--

@@ -668,6 +668,71 @@ extern "C" LEAN_EXPORT void lean_mark_persistent(object * o) {
     }
 }
 
+// PaperLean: `lean_mark_persistent`, but only for the objects that this thread alone references (single-threaded,
+// `m_rc > 0`): it neither marks nor enters multi-threaded or persistent objects, which other threads may be using
+// concurrently. Afterwards no single-threaded object is reachable from `o`, so it can be handed to another thread
+// without `lean_mark_mt`. For the result of a background import fold (`Lean.PaperLean.Import`,
+// `startInitDependentFolds`) of an environment that is made persistent anyway.
+static obj_res mark_fresh_persistent_fn(obj_arg o);
+extern "C" LEAN_EXPORT void lean_paperlean_mark_fresh_persistent_core(object * o) {
+    buffer<object*> todo;
+    auto push = [&](object * c) { if (c && !lean_is_scalar(c) && lean_is_st(c)) todo.push_back(c); };
+    push(o);
+    while (!todo.empty()) {
+        object * o = todo.back();
+        todo.pop_back();
+        if (!lean_is_st(o)) continue;   // (reached twice)
+        lean_internal_set_rc(o, 0);
+        uint8_t tag = lean_ptr_tag(o);
+        if (tag <= LeanMaxCtorTag) {
+            object ** it  = lean_ctor_obj_cptr(o);
+            object ** end = it + lean_ctor_num_objs(o);
+            for (; it != end; ++it) push(*it);
+        } else {
+            switch (tag) {
+            case LeanScalarArray: case LeanString: case LeanMPZ:
+                break;
+            case LeanExternal: {
+                object * fn = lean_alloc_closure((void*)mark_fresh_persistent_fn, 1, 0);
+                lean_to_external(o)->m_class->m_foreach(lean_to_external(o)->m_data, fn);
+                lean_dec(fn);
+                break;
+            }
+            case LeanTask: push(lean_task_get(o)); break;
+            case LeanPromise: push((lean_object *)lean_to_promise(o)->m_result); break;
+            case LeanClosure: {
+                object ** it  = lean_closure_arg_cptr(o);
+                object ** end = it + lean_closure_num_fixed(o);
+                for (; it != end; ++it) push(*it);
+                break;
+            }
+            case LeanArray: {
+                object ** it  = lean_array_cptr(o);
+                object ** end = it + lean_array_size(o);
+                for (; it != end; ++it) push(*it);
+                break;
+            }
+            case LeanThunk:
+                push(lean_to_thunk(o)->m_closure);
+                push(lean_to_thunk(o)->m_value);
+                break;
+            case LeanRef: push(lean_to_ref(o)->m_value); break;
+            default: lean_unreachable(); break;
+            }
+        }
+    }
+}
+static obj_res mark_fresh_persistent_fn(obj_arg o) {
+    // (as `mark_persistent_fn`)
+    lean_paperlean_mark_fresh_persistent_core(o);
+    return lean_box(0);
+}
+/* markFreshPersistent {α : Type} (a : α) : BaseIO α */
+extern "C" LEAN_EXPORT obj_res lean_paperlean_mark_fresh_persistent(obj_arg a) {
+    lean_paperlean_mark_fresh_persistent_core(a);
+    return a;
+}
+
 // =======================================
 // Mark MT
 
@@ -686,17 +751,109 @@ static inline bool is_unshared(object * o) {
     return rc > 0 || rc <= LEAN_RC_STUCK_ST;
 }
 
+/* PaperLean: freezing shared pure data (batch compiles only, with frozen-bytes cap).
+
+   `lean_mark_mt` makes every object reachable from `o` that one thread still owns thread-shared, so
+   that each later `inc`/`dec` of it is an atomic read-modify-write. With the switch
+   `lean_set_freeze_shared_data` on (enabled only post-fork for batch compiles in `util/shell.cpp`,
+   never for `--server`/`--worker` or `--run` unless forced), `lean_mark_mt` freezes
+   (`LEAN_RC_STICKY`) newly shared pure data (constructors, arrays, strings, scalar arrays, bignums
+   whose object fields are scalars, persistent/frozen objects, or pure data frozen by this call)
+   up to `g_freeze_max_bytes` (default 256 MiB, capped at `max_memory / 8` under `-M`). Once the
+   cap is reached, remaining objects keep ordinary live MT counts so bounded-memory programs (e.g.
+   `lean -M 2048` spawning tasks over large arrays) never abort.
+   sync with tests/elab/rc_model.lean (`freezeRc`, `childFrozen`) */
+static std::atomic<bool> g_freeze_shared_data(false);
+static std::atomic<bool> g_paperlean_batch_compile(false);
+static std::atomic<size_t> g_freeze_max_bytes(256ULL * 1024 * 1024);
+static std::atomic<size_t> g_frozen_bytes(0);
+
+extern "C" LEAN_EXPORT void lean_set_batch_compile(uint8_t on) {
+    g_paperlean_batch_compile.store(on != 0, std::memory_order_relaxed);
+}
+
+extern "C" LEAN_EXPORT uint8_t lean_paperlean_is_batch_compile() {
+    return g_paperlean_batch_compile.load(std::memory_order_relaxed) ? 1 : 0;
+}
+
+extern "C" LEAN_EXPORT void lean_set_freeze_shared_data(uint8_t on) {
+    g_frozen_bytes.store(0, std::memory_order_relaxed);
+    g_freeze_shared_data.store(on != 0, std::memory_order_relaxed);
+}
+
+extern "C" LEAN_EXPORT void lean_set_freeze_shared_max_bytes(size_t max_bytes) {
+    g_freeze_max_bytes.store(max_bytes, std::memory_order_relaxed);
+}
+
+extern "C" LEAN_EXPORT uint8_t lean_get_freeze_shared_data() {
+    return g_freeze_shared_data.load(std::memory_order_relaxed);
+}
+
+extern "C" LEAN_EXPORT size_t lean_get_frozen_shared_bytes() {
+    return g_frozen_bytes.load(std::memory_order_relaxed);
+}
+
+static constexpr uintptr_t LEAN_MARK_MT_POST = 2;
+
+static inline bool mark_mt_child_frozen(object * c) {
+    if (lean_is_scalar(c)) return true;
+    if (!may_have_rc(c)) return true;
+    int rc = lean_internal_get_rc(c);
+    return rc == 0 || (rc < 0 && lean_is_never_freed(c));
+}
+
+static bool mark_mt_is_pure(object * o) {
+    uint8_t tag = lean_ptr_tag(o);
+    if (tag <= LeanMaxCtorTag) {
+        object ** it  = lean_ctor_obj_cptr(o);
+        object ** end = it + lean_ctor_num_objs(o);
+        for (; it != end; ++it) if (!mark_mt_child_frozen(*it)) return false;
+        return true;
+    }
+    switch (tag) {
+    case LeanScalarArray:
+    case LeanString:
+    case LeanMPZ:
+        return true;
+    case LeanArray: {
+        object ** it  = lean_array_cptr(o);
+        object ** end = it + lean_array_size(o);
+        for (; it != end; ++it) if (!mark_mt_child_frozen(*it)) return false;
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
 extern "C" LEAN_EXPORT void lean_mark_mt(object * o) {
 #ifndef LEAN_MULTI_THREAD
     return;
 #endif
     if (lean_is_scalar(o) || !is_unshared(o)) return;
 
+    bool freeze = g_freeze_shared_data.load(std::memory_order_relaxed);
+    size_t const max_bytes = freeze ? g_freeze_max_bytes.load(std::memory_order_relaxed) : 0;
+    size_t const base_frozen = freeze ? g_frozen_bytes.load(std::memory_order_relaxed) : 0;
+    if (freeze && base_frozen >= max_bytes) freeze = false;
+    size_t local_frozen = 0;
+
     buffer<object*> todo;
     todo.push_back(o);
     while (!todo.empty()) {
         object * o = todo.back();
         todo.pop_back();
+        if (((uintptr_t)o & 3) == LEAN_MARK_MT_POST) {
+            o = (object *)((uintptr_t)o & ~LEAN_MARK_MT_POST);
+            if (lean_internal_get_rc(o) < 0 && !lean_is_never_freed(o) && mark_mt_is_pure(o)) {
+                size_t sz = lean_object_byte_size(o);
+                if (base_frozen + local_frozen + sz <= max_bytes) {
+                    lean_internal_set_rc(o, LEAN_RC_STICKY);
+                    local_frozen += sz;
+                }
+            }
+            continue;
+        }
         if (!lean_is_scalar(o) && may_have_rc(o) && is_unshared(o)) {
             // A count that overflowed, or is too large for the live thread-shared range, freezes at
             // `LEAN_RC_STICKY`, where no later `lean_mark_mt` takes it for an unshared one.
@@ -705,6 +862,7 @@ extern "C" LEAN_EXPORT void lean_mark_mt(object * o) {
             lean_internal_set_rc(o, rc < 0 || -rc <= LEAN_RC_STICKY_DROP ? LEAN_RC_STICKY : -rc);
             uint8_t tag = lean_ptr_tag(o);
             if (tag <= LeanMaxCtorTag) {
+                if (freeze) todo.push_back((object *)((uintptr_t)o | LEAN_MARK_MT_POST));
                 object ** it  = lean_ctor_obj_cptr(o);
                 object ** end = it + lean_ctor_num_objs(o);
                 for (; it != end; ++it) todo.push_back(*it);
@@ -713,6 +871,13 @@ extern "C" LEAN_EXPORT void lean_mark_mt(object * o) {
                 case LeanScalarArray:
                 case LeanString:
                 case LeanMPZ:
+                    if (freeze && lean_internal_get_rc(o) < 0 && !lean_is_never_freed(o)) {
+                        size_t sz = lean_object_byte_size(o);
+                        if (base_frozen + local_frozen + sz <= max_bytes) {
+                            lean_internal_set_rc(o, LEAN_RC_STICKY);
+                            local_frozen += sz;
+                        }
+                    }
                     break;
                 case LeanExternal: {
                     object * fn = lean_alloc_closure((void*)mark_mt_fn, 1, 0);
@@ -733,6 +898,7 @@ extern "C" LEAN_EXPORT void lean_mark_mt(object * o) {
                     break;
                 }
                 case LeanArray: {
+                    if (freeze) todo.push_back((object *)((uintptr_t)o | LEAN_MARK_MT_POST));
                     object ** it  = lean_array_cptr(o);
                     object ** end = it + lean_array_size(o);
                     for (; it != end; ++it) todo.push_back(*it);
@@ -751,6 +917,9 @@ extern "C" LEAN_EXPORT void lean_mark_mt(object * o) {
                 }
             }
         }
+    }
+    if (local_frozen > 0) {
+        g_frozen_bytes.fetch_add(local_frozen, std::memory_order_relaxed);
     }
 }
 

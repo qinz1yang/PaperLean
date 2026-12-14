@@ -4,6 +4,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 */
 #include <vector>
 #include "kernel/expr.h"
+#include "paperlean/fast_import.h"
 
 // Whether `instantiateMVars` (`library/instantiate_mvars.cpp`) leaves an expression and the
 // metavariable context as they are: when no metavariable that it reaches is assigned, no level
@@ -108,5 +109,8 @@ public:
 
 /* mvarsInstantiated (mctx : @& MetavarContext) (e : @& Expr) : Bool */
 extern "C" LEAN_EXPORT uint8_t lean_paperlean_mvars_instantiated(lean::b_obj_arg mctx, lean::b_obj_arg e) {
+    // The probe's temporary `Option` wrappers from `lean_get_*_assignment` are immediately freed and
+    // must not add heartbeats when the probe returns `false` and `instantiateMVars` runs in full.
+    lean::uncounted_heartbeats uncounted;
     return lean::mvars_instantiated_fn(mctx)(lean::expr(e, true));
 }

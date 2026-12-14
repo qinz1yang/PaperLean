@@ -646,6 +646,47 @@ static pid_t fork_process() {
     }
     return pid;
 }
+#elif defined(__GLIBC__)
+// PaperLean: spawn with vfork(). The child below only closes, redirects, changes directory and
+// session, and execs or _exits, on data prepared before the call (it allocates nothing and writes
+// nothing the parent reads afterwards), so it may share the parent's memory until exec. fork()
+// instead copies the page tables of the whole parent and write-protects all of its private memory:
+// in a large multi-threaded parent (Lake, ~1 GB, 60+ threads, one spawn per compile) that costs the
+// copy itself, stalls of every thread that faults meanwhile (`mmap_lock`), and a copy-on-write fault
+// afterwards for every page any thread writes again. All signals are blocked across the call, so no
+// handler of the parent runs on the shared stack in the child; the child resets every handled
+// signal to its default action (exec would do the same) before it restores the mask, as glibc's
+// posix_spawn does (`vfork_restore_signals`).
+#define LEAN_SPAWN_VFORK 1
+struct vfork_signals {
+    sigset_t m_old;
+    bool m_active;
+    explicit vfork_signals(bool active) : m_active(active) {
+        if (!m_active) return;
+        sigset_t all;
+        sigfillset(&all);
+        pthread_sigmask(SIG_SETMASK, &all, &m_old);
+    }
+    ~vfork_signals() {
+        if (!m_active) return;
+        int err = errno;
+        pthread_sigmask(SIG_SETMASK, &m_old, nullptr);
+        errno = err;
+    }
+};
+// In the child only (vfork without CLONE_SIGHAND: the child has its own handler table).
+static void vfork_restore_signals(sigset_t const & old) {
+    for (int sig = 1; sig < _NSIG; ++sig) {
+        struct sigaction sa;
+        if (sigaction(sig, nullptr, &sa) != 0) continue;
+        if (sa.sa_handler == SIG_IGN || sa.sa_handler == SIG_DFL) continue;
+        sa.sa_handler = SIG_DFL;
+        sa.sa_flags = 0;
+        sigemptyset(&sa.sa_mask);
+        sigaction(sig, &sa, nullptr);
+    }
+    sigprocmask(SIG_SETMASK, &old, nullptr);
+}
 #else
 static pid_t fork_process() { return fork(); }
 #endif
@@ -897,7 +938,14 @@ static obj_res spawn(string_ref const & proc_name, array_ref<string_ref> const &
                       source(stderr_mode, stderr_pipe ? stderr_pipe->m_write_fd : -1) };
     int parent_fds[] = { parent_stdin_fd, parent_stdout_fd, parent_stderr_fd };
 
+#ifdef LEAN_SPAWN_VFORK
+    // PaperLean: use fork() when `do_setsid` is requested so a single-threaded caller can
+    // concurrently kill a child in the pre-setsid window without being blocked in vfork().
+    vfork_signals blocked(!do_setsid);
+    pid_t pid = do_setsid ? fork() : vfork();
+#else
     pid_t pid = fork_process();
+#endif
     if (pid == 0) {
         for (int fd : parent_fds) if (fd >= 0) close(fd);
         for (int i = 0; i != 3; ++i) {
@@ -919,6 +967,9 @@ static obj_res spawn(string_ref const & proc_name, array_ref<string_ref> const &
         for (char ** p = envp; *p; ++p) {
             if (strncmp(*p, "PATH=", 5) == 0) { path = *p + 5; break; }
         }
+#ifdef LEAN_SPAWN_VFORK
+        if (!do_setsid) vfork_restore_signals(blocked.m_old);
+#endif
         child_exec(argv, sh_argv, envp, path);
 #else
         // Other libcs have different PATH and ENOEXEC rules. Preserve the host's

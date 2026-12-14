@@ -241,19 +241,33 @@ where
 def rootString (dir : FilePath) : String :=
   (dir.toString.dropEndWhile (· == '/')).toString
 
-/-- A stamp of the files of `chains`: their names, sizes and modification times; and their total
-size. -/
+/-- The byte size recorded in bytes 16..24 of a `fileIdentity` (little-endian `UInt64`). -/
+def identitySize (id : ByteArray) : Nat := Id.run do
+  let mut n : Nat := 0
+  for i in [0:8] do
+    n := n + id[16 + i]!.toNat * (1 <<< (8 * i))
+  return n
+
+/-- A stamp of the files of `chains`: their names and full file identities (device, inode, size,
+mtime, ctime) so metadata changes such as `chmod` yield a fresh toolchain pack cleanly; and their
+total size. -/
 def stamp (chains : Array (Array String)) : IO (UInt64 × Nat) := do
   let mut h : UInt64 := 11
   let mut size := 0
   for chain in chains do
     for f in chain do
-      let m ← FilePath.metadata f
       h := mixHash h (hash f)
-      h := mixHash h m.byteSize
-      h := mixHash h (hash m.modified.sec)
-      h := mixHash h m.modified.nsec.toUInt64
-      size := size + m.byteSize.toNat
+      match ← Lean.PaperLean.fileIdentity f with
+      | some id =>
+        h := mixHash h (hash id)
+        if id.size ≥ 24 then
+          size := size + identitySize id
+      | none =>
+        let m ← FilePath.metadata f
+        h := mixHash h m.byteSize
+        h := mixHash h (hash m.modified.sec)
+        h := mixHash h m.modified.nsec.toUInt64
+        size := size + m.byteSize.toNat
   return (h, size)
 
 /-- The number of packs of other toolchains (or of earlier states of a toolchain) kept. -/

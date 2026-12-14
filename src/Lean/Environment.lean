@@ -1041,18 +1041,167 @@ through the result.
     env.findAsyncCore? n (skipRealize := skipRealize) |>.map (·.toConstantVal)
 
 /-- Like `findAsync?`, but blocks until the constant's info is fully available.  -/
--- PaperLean: (not inlined: its body calls PaperLean's code)
-@[noinline] def find? (env : Environment) (n : Name) (skipRealize := false) : Option ConstantInfo := do
-  if let some c := findImported? (env.base.get env) n then
-    return c
-  recordConst n skipRealize <|
-    env.findAsyncCore? n (skipRealize := skipRealize) |>.map (·.toConstantInfo)
+-- PaperLean: (not inlined: its body calls PaperLean's code; return `r` directly to avoid
+-- re-allocating `Option.some` on a shared cached result)
+@[noinline] def find? (env : Environment) (n : Name) (skipRealize := false) : Option ConstantInfo :=
+  match findImported? (env.base.get env) n with
+  | r@(some _) => r
+  | none =>
+    recordConst n skipRealize <|
+      env.findAsyncCore? n (skipRealize := skipRealize) |>.map (·.toConstantInfo)
 
 /-- Checks if, in the public scope (`Environment.isExporting`), the given name refers to a
 definition with a visible body, i.e. `ConstantInfo.hasValue`. Recall that outside the module
 system, this is any definition. -/
 def hasExposedBody (env : Environment) (n : Name) : Bool :=
   env.setExporting true |>.find? n |>.any (·.hasValue)
+
+/-!
+PaperLean (research prototype, kernel-check scheduling; see `Lean.addDecl`): an early kernel check of a
+declaration runs against a checked kernel environment `r` of the module plus the infos of the not yet checked
+local constants the check may consult; the commit, in the serial order of `checked`, uses its verdict only if
+the checked environment holds the same infos for every constant the check may have consulted.
+-/
+
+/-- Constants the kernel looks up by a fixed name, without the name occurring in an expression. -/
+private def earlyCheckBuiltinNames : Array Name :=
+  #[`Nat, `Nat.zero, `Nat.succ, `Nat.add, `Nat.sub, `Nat.mul, `Nat.div, `Nat.mod, `Nat.gcd, `Nat.beq,
+    `Nat.ble, `Nat.land, `Nat.lor, `Nat.xor, `Nat.shiftLeft, `Nat.shiftRight, `Nat.pow, `Nat.log2, `Bool,
+    `Bool.true, `Bool.false, `Char, `Char.ofNat, `String, `String.ofList, `String.mk, `List, `List.nil,
+    `List.cons, `Quot, `Quot.mk, `Quot.lift, `Quot.ind, `eagerReduce, `Eq, `Eq.refl, `Lean.reduceBool,
+    `Lean.reduceNat]
+
+/-- What an early kernel check ran against: the environment `env` (= `base` plus `delta`); `delta`, the
+infos of local constants that were not in the checked environment `base`; `borrowed`, the local constants of
+`base` reached from `decl` and `delta` (the check may have consulted them and, through them, only constants of
+`base` added before them). -/
+structure EarlyCheck where
+  env      : Kernel.Environment
+  base     : Kernel.Environment
+  delta    : Array ConstantInfo
+  borrowed : Array ConstantInfo
+
+private def infoNames : ConstantInfo → List Name
+  | .defnInfo v   => v.all
+  | .thmInfo v    => v.all
+  | .opaqueInfo v => v.all
+  | .inductInfo v => v.all ++ v.ctors
+  | .ctorInfo v   => [v.induct]
+  | .recInfo v    => v.all ++ v.rules.map (·.ctor)
+  | _             => []
+
+private unsafe def earlyCheckEnvUnsafe (env : Environment) (r : Kernel.Environment)
+    (decl : Declaration) : Option EarlyCheck := Id.run do
+  let envP := env.setExporting false
+  let own := decl.getNames
+  let mut exprs : Array Expr := #[]
+  let mut names : Array Name := #[]
+  match decl with
+  | .thmDecl v => exprs := #[v.type, v.value]; names := v.all.toArray
+  | .defnDecl v => exprs := #[v.type, v.value]; names := v.all.toArray
+  | .mutualDefnDecl vs =>
+    for v in vs do
+      exprs := exprs.push v.type |>.push v.value
+      names := names ++ v.all.toArray
+  | .opaqueDecl v => exprs := #[v.type, v.value]; names := v.all.toArray
+  | .axiomDecl v => exprs := #[v.type]
+  | _ => return none
+  let mut visited : PtrSet Expr := mkPtrSet
+  let mut seen : NameSet := {}
+  let mut kenv := r
+  let mut delta : Array ConstantInfo := #[]
+  let mut borrowed : Array ConstantInfo := #[]
+  repeat
+    if let some e := exprs.back? then
+      exprs := exprs.pop
+      unless visited.contains e do
+        visited := visited.insert e
+        match e with
+        | .const n _ => names := names.push n
+        | .proj s _ b => names := names.push s; exprs := exprs.push b
+        | .app f a => exprs := exprs.push f |>.push a
+        | .lam _ t b _ => exprs := exprs.push t |>.push b
+        | .forallE _ t b _ => exprs := exprs.push t |>.push b
+        | .letE _ t v b _ => exprs := exprs.push t |>.push v |>.push b
+        | .mdata _ b => exprs := exprs.push b
+        | _ => pure ()
+    else if let some n := names.back? then
+      names := names.pop
+      unless seen.contains n || own.contains n do
+        seen := seen.insert n
+        if let some info := r.find? n then
+          -- checked already (or imported): `r` is closed under the constants its constants refer to
+          if (findImported? r n).isNone then
+            borrowed := borrowed.push info
+        else
+          -- not checked yet: its info as this branch sees it (never blocking on realizations)
+          let some info := envP.find? n (skipRealize := true) | return none
+          kenv := kenv.add info
+          delta := delta.push info
+          exprs := exprs.push info.type
+          if let some v := info.value? (allowOpaque := true) then
+            exprs := exprs.push v
+          if let .recInfo v := info then
+            for rule in v.rules do
+              exprs := exprs.push rule.rhs
+          names := names ++ (infoNames info).toArray
+    else
+      break
+  return some { env := kenv, base := r, delta, borrowed }
+
+@[implemented_by earlyCheckEnvUnsafe]
+private opaque earlyCheckEnvImpl (env : Environment) (r : Kernel.Environment) (decl : Declaration) :
+  Option EarlyCheck
+
+/--
+PaperLean (research prototype): the kernel environment for an early check of `decl` (an axiom, definition,
+theorem or opaque), from the checked kernel environment `r?` of this module (default: the imports), plus the
+infos, as this environment branch sees them, of every local constant not in it that the kernel may consult
+when checking `decl` (reachable through constant and projection names from `decl`, transitively through the
+expressions and names of their infos). `none` if one of them is not known here (including realizations not
+yet brought into this branch). Blocks on the infos of asynchronous constants; calls no kernel function.
+-/
+def earlyCheckEnv? (env : Environment) (r? : Option Kernel.Environment) (decl : Declaration) :
+    Option EarlyCheck :=
+  earlyCheckEnvImpl env (r?.getD env.base.private) decl
+
+private unsafe def sameInfoUnsafe (a b : Option ConstantInfo) : Bool :=
+  match a, b with
+  | none, none => true
+  | some a, some b => ptrEq a b
+  | _, _ => false
+
+@[implemented_by sameInfoUnsafe]
+private opaque sameInfo (a b : Option ConstantInfo) : Bool
+
+/--
+PaperLean (research prototype): whether the verdict "accepted" of an early kernel check against `ec` is the
+verdict of the kernel check of `decl` against `kenv`: the kernel then consults, for the same names, the same
+infos (borrowed and builtin ones: the same objects, so also the same constants behind them; the others: equal
+infos, whose names were followed in turn), the declaration's names are new, the `Quot` flags agree and kernel
+diagnostics are off (with them on, the check records into the environment).
+-/
+def earlyCheckValid (kenv : Kernel.Environment) (decl : Declaration) (ec : EarlyCheck) : Bool :=
+  !kenv.diagnostics.enabled && kenv.quotInit == ec.env.quotInit &&
+  decl.getNames.all (fun n => (kenv.find? n).isNone) &&
+  earlyCheckBuiltinNames.all (fun n => sameInfo (kenv.find? n) (ec.env.find? n)) &&
+  ec.borrowed.all (fun i => sameInfo (kenv.find? i.name) (some i)) &&
+  ec.delta.all (fun i => match kenv.find? i.name with
+    | some i' => sameInfo (some i') (some i) || i' == i
+    | none => false)
+
+/--
+PaperLean (research prototype): adds `decl` without checking, if an early kernel check accepted it against
+`ec` and that verdict holds against this environment's checked kernel environment (`earlyCheckValid`); the
+result is the environment the checked addition gives (both are the kernel's `add (constant_info d)`).
+-/
+def commitEarlyCheck? (env : Environment) (decl : Declaration) (ec : EarlyCheck) : Option Environment :=
+  if earlyCheckValid env.checked.get decl ec then
+    match env.addDeclCore 0 0 decl none (doCheck := false) with
+    | .ok env' => some env'
+    | .error _ => none
+  else
+    none
 
 def getModuleIdxFor? (env : Environment) (declName : Name) : Option ModuleIdx :=
   -- async constants are always from the current module
@@ -1799,6 +1948,9 @@ different environment branches are reconciled.
     (asyncMode := ext.asyncMode) (log : WriteLog := .missing) : Environment :=
   modifyState (asyncMode := asyncMode) (log := log) ext env fun _ => s
 
+private def isReservedNameUncounted (env : Environment) (n : Name) (_ : Unit) : Bool :=
+  isPrivateName n || env.isReservedName n
+
 -- `unsafe` fails to infer `Nonempty` here
 private unsafe def getStateUnsafeCore {σ : Type} [Inhabited σ] (ext : EnvExtension σ)
     (env : Environment) (asyncMode := ext.asyncMode) (asyncDecl : Name := .anonymous)
@@ -1848,9 +2000,16 @@ private unsafe def getStateUnsafeCore {σ : Type} [Inhabited σ] (ext : EnvExten
         return ext.getStateImpl exts.get
       -- NOTE: if `exts?` is `none`, we should *not* try the following, more expensive branches that
       -- will just come to the same conclusion
-    else if let some c := env.allRealizations.get.find? asyncDecl then
-      if let some exts := c.exts? then
-        return ext.getStateImpl exts.get
+    -- PaperLean: wait for `allRealizations` only for a reserved or private name (covering both
+    -- `findAsyncConst?` reserved names and private `realizeConst` keys such as `MatchEqs` splitters),
+    -- using `PaperLean.uncounted` so reserved-name predicates do not add heartbeats.
+    else if (if PaperLean.nativeAvailable env then
+        PaperLean.uncounted isReservedNameUncounted env asyncDecl ()
+      else
+        isPrivateName asyncDecl || env.isReservedName asyncDecl) then
+      if let some c := env.allRealizations.get.find? asyncDecl then
+        if let some exts := c.exts? then
+          return ext.getStateImpl exts.get
     -- fallback; we could enforce that `asyncDecl` and its extension state always exist but the
     -- upside of doing is unclear and it is not true in e.g. the compiler. One alternative would be
     -- to add a `getState?` that does not panic in such cases.
@@ -2099,14 +2258,20 @@ def getModuleEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtens
   -- safety: as in `getStateUnsafe`
   unsafe (ext.toEnvExtension.getStateImpl exts).importedEntries[m]!
 
-/-- PaperLean: the entries of all imported modules, of which `getModuleEntries` takes one. -/
-def getImportedEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
+/-- PaperLean: the entries of all imported modules, of which `getModuleEntries` takes one.
+Reads `importedEntries` directly without constructing `Inhabited (PersistentEnvExtensionState α σ)`
+on the hot path. -/
+def getImportedEntries {α β σ : Type} (ext : PersistentEnvExtension α β σ)
     (env : Environment) (level := OLeanLevel.exported) : Array (Array α) :=
-  let exts := match level with
+  let exts : Array EnvExtensionState := match level with
     | .exported => env.base.private.extensions
     | _         => env.serverBaseExts
   -- safety: as in `getStateUnsafe`
-  unsafe (ext.toEnvExtension.getStateImpl exts).importedEntries
+  unsafe
+    if h : ext.toEnvExtension.idx < exts.size then
+      (unsafeCast exts[ext.toEnvExtension.idx] : PersistentEnvExtensionState α σ).importedEntries
+    else
+      panic! EnvExtension.invalidExtMsg
 
 /-- Retrieves additional IR extension state for the interpreter. -/
 def getModuleIREntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
@@ -2255,27 +2420,25 @@ def saveModuleData (fname : System.FilePath) (mod : Name) (data : ModuleData) : 
 def readModuleData (fname : @& System.FilePath) : IO (ModuleData × CompactedRegion) :=
   unsafe CompactedRegion.read fname #[]
 
+/-- PaperLean (M3): process-global caches that retain `Environment` or imported constant maps
+register cleanup hooks here so `Environment.freeRegions` drops matching entries and drains any
+in-flight worker tasks before unmapping transient compacted regions. -/
+private builtin_initialize freeRegionsHooks : IO.Ref (Array (Environment → BaseIO Unit)) ←
+  IO.mkRef #[]
+
+/-- Register a hook invoked by `Environment.freeRegions` before unmapping compacted regions. -/
+def Environment.registerFreeRegionsHook (h : Environment → BaseIO Unit) : IO Unit :=
+  freeRegionsHooks.modify (·.push h)
+
 /--
   Free compacted regions of imports. No live references to imported objects may exist at the time of invocation; in
   particular, `env` should be the last reference to any `Environment` derived from these imports. -/
 @[noinline, export lean_environment_free_regions]
-unsafe def Environment.freeRegions (env : Environment) : IO Unit :=
-  /-
-    NOTE: This assumes `env` is not inferred as a borrowed parameter, and is freed after extracting the `header` field.
-    Otherwise, we would encounter undefined behavior when the constant map in `env`, which may reference objects in
-    compacted regions, is freed after the regions.
-
-    In the currently produced IR, we indeed see:
-    ```
-      def Lean.Environment.freeRegions (x_1 : obj) (x_2 : obj) : obj :=
-        let x_3 : obj := proj[3] x_1;
-        inc x_3;
-        dec x_1;
-        ...
-    ```
-
-    TODO: statically check for this. -/
-  env.header.regions.forM CompactedRegion.free
+unsafe def Environment.freeRegions (env : Environment) : IO Unit := do
+  let hooks ← freeRegionsHooks.get
+  for h in hooks do h env
+  let regions := env.header.regions
+  regions.forM CompactedRegion.free
 
 def OLeanLevel.adjustFileName (base : System.FilePath) : OLeanLevel → System.FilePath
   | .exported => base
@@ -2990,13 +3153,47 @@ specializations these reuse, so that those keep the code and the names of offici
 
 /-- `finalizePersistentExtensions` with PaperLean's hooks; `persistent` is as in `finalizeImportFast`. -/
 private partial def finalizePersistentExtensionsFast (env : Environment) (mods : Array ModuleData) (opts : Options) (persistent : Bool) : IO Environment := do
-  PaperLean.prefetchImportedStates env opts 0 persistent; try loop 0 env finally PaperLean.dropPrefetchedStates env
+  PaperLean.prefetchImportedStates env opts 0 persistent
+  -- PaperLean: the extensions registered before this import runs any `[init]` declaration
+  let numBefore := (← persistentEnvExtensionsRef.get).size
+  -- (`0` except in the test mode that starts the parser fold too early)
+  let late ← PaperLean.startInitDependentFolds env opts persistent true
+  try loop env numBefore 0 env late none finally PaperLean.dropPrefetchedStates env
 where
-  loop (i : Nat) (env : Environment) : IO Environment := do
+  /-- PaperLean: `env₀` is the environment the finalization started with; `late` is the result of
+  `PaperLean.startInitDependentFolds` (`0` before it ran); `deferred` the index of the parser extension while its state
+  is still built in the background, which is set before the first extension registered by this import (index
+  `numBefore` or more), or at the end. -/
+  loop (env₀ : Environment) (numBefore : Nat) (i : Nat) (env : Environment) (late : UInt8) (deferred : Option Nat) :
+      IO Environment := do
     -- Recall that the size of the array stored `persistentEnvExtensionRef` may increase when we import user-defined environment extensions.
     let pExtDescrs ← persistentEnvExtensionsRef.get
+    if let some j := deferred then
+      unless i < pExtDescrs.size && i < numBefore do
+        return ← loop env₀ numBefore i (← takeDeferred j env) late none
     if h : i < pExtDescrs.size then
       let extDescr := pExtDescrs[i]
+      if late == 2 && deferred.isNone && i < numBefore && extDescr.name == `Lean.Parser.parserExtension then
+        return ← loop env₀ numBefore (i + 1) env late (some i)
+      let env ← try step extDescr env catch e => do
+        -- the deferred extension's error first: the import stopped there
+        if let some j := deferred then discard <| takeDeferred j env
+        throw e
+      let late ← if late == 0 && extDescr.name == `Lean.regularInitAttr then
+        PaperLean.startInitDependentFolds env₀ opts persistent false
+      else pure late
+      loop env₀ numBefore (i + 1) env late deferred
+    else
+      return env
+  /-- PaperLean: sets the deferred state of extension `j` (`loop`). -/
+  takeDeferred (j : Nat) (env : Environment) : IO Environment := do
+    let pExtDescrs ← persistentEnvExtensionsRef.get
+    let some extDescr := pExtDescrs[j]? | return env
+    let s := extDescr.toEnvExtension.getState (asyncMode := .sync) env
+    let newState ← PaperLean.importedExtensionState extDescr.name s.importedEntries env opts fun _ => extDescr.addImportedFn s.importedEntries { env := env, opts := opts }
+    return extDescr.toEnvExtension.setState (asyncMode := .sync) (log := .unlogged) env { s with state := newState }
+  step (extDescr : PersistentEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState) (env : Environment) :
+      IO Environment := do
       -- Use `sync` to avoid `async` checks; there is only one environment branch at this point
       -- anyway.
       let s := extDescr.toEnvExtension.getState (asyncMode := .sync) env
@@ -3019,8 +3216,6 @@ where
         env := env.setCheckedSync { env.base.private with extensions := (← PaperLean.setImportedEntriesHook env.base.private.extensions mods prevSize persistent fun _ => setImportedEntries env.base.private.extensions mods prevSize) }; PaperLean.prefetchImportedStates env opts prevSize persistent
         -- See comment at `updateEnvAttributesRef`
         env ← updateEnvAttributes env
-      loop (i + 1) env
-    else
       return env
 
 @[export lean_paperlean_finalize_import]

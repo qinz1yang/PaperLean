@@ -11,6 +11,7 @@ public import Lean.Elab.Binders
 public import Lean.Elab.Command.Scope
 public import Lean.Elab.SetOption
 import Lean.Elab.DeprecatedSyntax
+import Lean.PaperLean.Heartbeats
 import Lean.PaperLean.SectionVars
 public import Lean.Linter.PersistentLintLog
 public meta import Lean.Parser.Command
@@ -270,6 +271,27 @@ instance : MonadQuotation CommandElabM where
   getContext          := do (← read).quotContext?.getDM getMainModule
   withFreshMacroScope := Command.withFreshMacroScope
 
+private def findDeclId? (stx : Syntax) (fuel : Nat := 4) : Option Name :=
+  match fuel with
+  | 0 => none
+  | fuel' + 1 =>
+    match stx with
+    | .node _ k args =>
+      if k == `Lean.Parser.Command.declId then
+        match args[0]? with
+        | some (Syntax.ident _ _ val _) => some val
+        | _ => none
+      else
+        args.findSome? fun child => findDeclId? child fuel'
+    | _ => none
+
+private def declLabelOfRef (currNs : Name) (ref : Syntax) (line : Nat) : String :=
+  match findDeclId? ref with
+  | some id =>
+    let full := if currNs.isAnonymous then id else currNs ++ id
+    full.toString
+  | none => s!"<line:{line}>"
+
 private def runCore (x : CoreM α) : CommandElabM α := do
   let s ← get
   let ctx ← read
@@ -302,6 +324,14 @@ private def runCore (x : CoreM α) : CommandElabM α := do
     snapshotTasks := s.snapshotTasks
   }
   let (ea, coreS) ← liftM x
+  if ← PaperLean.heartbeatsEnabled then
+    let stop ← IO.getNumHeartbeats
+    let startPosRaw := ctx.ref.getPos?.getD 0
+    let pos := ctx.fileMap.toPosition startPosRaw
+    let endPos := ctx.fileMap.toPosition (ctx.ref.getTailPos?.getD startPosRaw)
+    let label := declLabelOfRef scope.currNamespace ctx.ref pos.line
+    PaperLean.recordHeartbeat label pos.line.toUInt32 pos.column.toUInt32 endPos.line.toUInt32
+      endPos.column.toUInt32 heartbeats.toUInt64 stop.toUInt64 coreCtx.maxHeartbeats.toUInt64
   modify fun s => { s with
     env                      := coreS.env
     nextMacroScope           := coreS.nextMacroScope

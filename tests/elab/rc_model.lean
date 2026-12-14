@@ -673,3 +673,118 @@ Sharing a count too large for the live thread-shared range freezes it at the sam
 where negating it lands, among the overflowed single-threaded counts.
 -/
 example : markMtRc Int32.maxValue = LEAN_RC_STICKY := by native_decide
+
+/-! ## Freezing shared pure data (PaperLean)
+
+With the runtime switch {lit}`lean_set_freeze_shared_data` on (a batch compile; never {lit}`--server`
+or {lit}`--worker`), {lit}`lean_mark_mt` visits each object it made thread-shared a second time, after
+all of its children, and freezes it at {name}`LEAN_RC_STICKY` if it is pure data:
+```
+        if (lean_internal_get_rc(o) < 0 && !lean_is_never_freed(o) && mark_mt_is_pure(o))
+            lean_internal_set_rc(o, LEAN_RC_STICKY);
+```
+That second visit is only scheduled when the switch is on. Which objects are pure is not modelled
+beyond the test on each child's count; {lit}`pure` stands for {lit}`mark_mt_is_pure(o)`.
+-/
+
+/-- The count the second visit of {lit}`lean_mark_mt` leaves on an object it shared. -/
+abbrev freezeRc (freeze pure : Bool) (rc : Int32) : Int32 :=
+  if freeze && pure && isMt rc && !isNeverFreed rc then LEAN_RC_STICKY else rc
+
+/-- With the switch off, {lit}`lean_mark_mt` leaves exactly the counts it always did. -/
+theorem freezeRc_off (pure : Bool) (rc : Int32) : freezeRc false pure rc = rc := by
+  simp [freezeRc]
+
+/-- An object that is not pure data keeps the live count {name}`markMtRc` gave it. -/
+theorem freezeRc_impure (freeze : Bool) (rc : Int32) : freezeRc freeze false rc = rc := by
+  simp [freezeRc]
+
+/--
+With the switch on, sharing a pure object freezes it, whatever its count was: a live count from
+{name}`markMtRc` and an overflowed one alike end at {name}`LEAN_RC_STICKY`.
+-/
+theorem freezeRc_markMtRc (rc : Int32) (h : isUnshared rc) :
+    freezeRc true true (markMtRc rc) = LEAN_RC_STICKY := by
+  simp only [freezeRc, markMtRc, isUnshared, isMt, isNeverFreed, isPersistent, isDropStopped,
+    LEAN_RC_STUCK_ST_eq] at h ⊢
+  split <;> (try split) <;> (try split) <;> bv_decide
+
+/-- A frozen object is still shared, so a later {lit}`lean_mark_mt` leaves it and its children alone. -/
+theorem freezeRc_shared (freeze pure : Bool) (rc : Int32) :
+    !isUnshared (freezeRc freeze pure (markMtRc rc)) := by
+  have h := markMtRc_shared rc
+  simp only [freezeRc, isUnshared, LEAN_RC_STUCK_ST_eq] at h ⊢
+  split <;> bv_decide
+
+/--
+A frozen count never moves: no increment and no drop changes it, every atomic path is closed to it
+({lit}`lean_is_unstuck_mt` fails, and {lit}`lean_dec_ref_cold` returns before its
+{lit}`atomic_fetch_add`), and it is in the never-freed range.
+-/
+theorem frozen_is_pinned (n : USize) :
+    incRefN LEAN_RC_STICKY n = LEAN_RC_STICKY ∧ decRef LEAN_RC_STICKY = some LEAN_RC_STICKY ∧
+      !isUnstuckMt LEAN_RC_STICKY ∧ isNeverFreed LEAN_RC_STICKY := by
+  have hid : incRefHugeMt LEAN_RC_STICKY n = LEAN_RC_STICKY :=
+    incRefHugeMt_id LEAN_RC_STICKY n (by bv_decide)
+  have hd := decRef_spec LEAN_RC_STICKY
+  refine ⟨?_, ?_, by decide, by decide⟩
+  · rw [incRefN_eq, incRefHugeN, hid]
+    cases System.Platform.numBits_eq <;> bv_decide
+  · simp only [isDropStopped] at hd
+    grind
+
+/-- Whatever the threads then do, a frozen object is never freed and its count stays put. -/
+theorem run_frozen (ops : List Op) : run (some LEAN_RC_STICKY) ops = some LEAN_RC_STICKY := by
+  induction ops with
+  | nil => rfl
+  | cons op ops ih =>
+    cases op with
+    | inc n =>
+      show run (some (incRefN LEAN_RC_STICKY n)) ops = some LEAN_RC_STICKY
+      rw [(frozen_is_pinned n).1]; exact ih
+    | dec =>
+      show run (decRef LEAN_RC_STICKY) ops = some LEAN_RC_STICKY
+      rw [(frozen_is_pinned 0).2.1]; exact ih
+
+/--
+{lit}`mark_mt_child_frozen`, for a child with a count: it lets its parent count as pure data only if
+it is never freed and not owned by one thread, so persistent, or frozen (or stuck) shared.
+```
+    int rc = lean_internal_get_rc(c);
+    return rc == 0 || (rc < 0 && lean_is_never_freed(c));
+```
+-/
+abbrev childFrozen (rc : Int32) : Bool := rc == 0 || (isMt rc && isNeverFreed rc)
+
+/--
+Everything a frozen object points to is never freed either, so freezing never leaves a pointer to
+freed memory behind, and a frozen object never holds the last reference to anything whose deletion
+has an effect.
+-/
+theorem childFrozen_never_freed (rc : Int32) (h : childFrozen rc) : isNeverFreed rc && !isSt rc := by
+  simp only [childFrozen, isMt, isNeverFreed, isPersistent, isDropStopped, isSt] at h ⊢
+  bv_decide
+
+/-- A child frozen earlier in the same walk counts as pure data for its parent. -/
+theorem childFrozen_of_freezeRc (rc : Int32) (h : isUnshared rc) :
+    childFrozen (freezeRc true true (markMtRc rc)) := by
+  rw [freezeRc_markMtRc rc h]; decide
+
+/-- A live shared child (reached earlier, or shared while the switch was off) keeps its parent live. -/
+theorem childFrozen_live (rc : Int32) (h : isMt rc) (h' : !isNeverFreed rc) : !childFrozen rc := by
+  simp only [childFrozen, isMt, isNeverFreed, isPersistent, isDropStopped] at h h' ⊢
+  bv_decide
+
+/--
+A pure object shared with three references, which threads then take five more of and drop eight
+times: frozen, it stays; with the switch off, or if it is not pure, the eighth drop frees it.
+-/
+example : run (some (freezeRc true true (markMtRc 3)))
+    [.inc 5, .dec, .dec, .dec, .dec, .dec, .dec, .dec, .dec] = some LEAN_RC_STICKY := by
+  native_decide
+example : run (some (freezeRc false true (markMtRc 3)))
+    [.inc 5, .dec, .dec, .dec, .dec, .dec, .dec, .dec, .dec] = none := by
+  native_decide
+example : run (some (freezeRc true false (markMtRc 3)))
+    [.inc 5, .dec, .dec, .dec, .dec, .dec, .dec, .dec, .dec] = none := by
+  native_decide

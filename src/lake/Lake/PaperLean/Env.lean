@@ -297,7 +297,7 @@ public def writeNewFile (file : FilePath) (write : IO.FS.Handle → IO Unit) : I
     throw err
   return true
 
-partial def writeSibling (file : FilePath) (pid : UInt32) (write : IO.FS.Handle → IO Unit) :
+public partial def writeSibling (file : FilePath) (pid : UInt32) (write : IO.FS.Handle → IO Unit) :
     IO FilePath := do
   let tmp := file.addExtension s!"tmp.{pid}-{← freshGeneration}"
   if ← writeNewFile tmp write then return tmp
@@ -353,6 +353,10 @@ public def accelerated : BaseIO Bool :=
 /-- Set with `dataVars` to the data directory whose data they are, so that processes started
 later, which inherit them, can tell them from variables the user set. -/
 public def dataMarker : String := "PAPERLEAN_DATA"
+
+/-- Identity digest of the active prepared data, exposed by `paperlean env` so tools can key
+their caches on it. -/
+public def dataIdVar : String := "PAPERLEAN_DATA_ID"
 
 /-- Whether the user set any of `dataVars` (not prepared data); then prepared data is not used, so
 that explicit and prepared values do not mix (an image describes its own pack). -/

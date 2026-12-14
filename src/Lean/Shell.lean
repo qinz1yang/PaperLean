@@ -546,20 +546,33 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
       pure `_stdin
   -- PaperLean: the frontend that may reuse results (`Lean.PaperLean.Speculation.noteCommandLine`)
   PaperLean.Speculation.noteCommandLine
-  let env? ← Elab.runFrontend contents opts.leanOpts fileName mainModuleName
+  -- PaperLean: with `-c` (and not `--run`), generate C code on another thread from the final
+  -- environment while `runFrontendCore` writes `.olean` and `.ilean` (only without errors and
+  -- without profiler options). Files are written in the same order and any generation error is
+  -- thrown at the same point.
+  let cTask ← IO.mkRef (none : Option (Task (Except IO.Error String)))
+  let emitCData (env : Environment) : IO String :=
+    Compiler.LCNF.emitC mainModuleName |>.toIO' { fileName, fileMap := default } { env }
+  let beforeOutputs? : Option (Environment → IO Unit) :=
+    if opts.cFileName?.isSome && !opts.run then
+      some fun env => do cTask.set (some (← IO.asTask (emitCData env)))
+    else none
+  let env? ← Elab.runFrontendCore contents opts.leanOpts fileName mainModuleName
     opts.trustLevel opts.oleanFileName? opts.ileanFileName? opts.jsonOutput opts.errorOnKinds
     #[] opts.printStats setup?
     (incrSaveFileName? := opts.incrSaveFileName?)
     (incrLoadFileName? := opts.incrLoadFileName?)
     (incrHeaderSaveFileName? := opts.incrHeaderSaveFileName?)
+    (beforeOutputs? := beforeOutputs?)
   if let some env := env? then
     if opts.run then
       return ← runMain env opts.leanOpts args
     if let some c := opts.cFileName? then
       writeFileAtomically c fun out => do
         profileitIO "C code generation" opts.leanOpts do
-          let data ← Compiler.LCNF.emitC mainModuleName
-            |>.toIO' { fileName, fileMap := default } { env }
+          let data ← match ← cTask.get with
+            | some t => IO.ofExcept (← IO.wait t)
+            | none => emitCData env
           out.write data.toUTF8
     if let some bc := opts.bcFileName? then
       initLLVM
