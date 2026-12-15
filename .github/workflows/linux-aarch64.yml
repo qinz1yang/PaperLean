@@ -71,6 +71,13 @@ jobs:
           df -h /
           nproc
           free -g
+          # pack_input.sh imports 40 times in one process and peaks at 15-17 GB; the runner has 16 GB and 2 GB of
+          # swap, and running out of memory ends the whole job (exit 143)
+          sudo fallocate -l 16G /paperlean.swap
+          sudo chmod 600 /paperlean.swap
+          sudo mkswap /paperlean.swap
+          sudo swapon /paperlean.swap
+          free -g
           sudo apt-get update -q
           sudo apt-get install -y -q zstd patchelf binutils file
           sudo mkdir -p "$R"
@@ -300,6 +307,9 @@ jobs:
       # them as native inputs it cannot pin), with official v4.36.0 for the compatibility tests, and without
       # lint.py (it needs the commit's git metadata) and the three tests whose C fixtures need the toolchain's
       # own compiler environment.
+      # pack_input.sh runs alone after the others, for its memory. The import threads are set to 8, the cap on a
+      # machine with 8 or more cores: import_folds.sh expects a fold on a background thread, and on the runner's
+      # 4 cores the default cap of min(8, cores) leaves none for it.
       - name: Test PaperLean
         continue-on-error: true
         timeout-minutes: 90
@@ -307,9 +317,14 @@ jobs:
           cd "$B/stage2"
           unset CC CXX
           export OFFICIAL_LEAN_TOOLCHAIN=$R/official
+          export PAPERLEAN_IMPORT_THREADS=8
           umask 022
-          ctest -j"$N" -R '^paperlean/' -E '^paperlean/(v023_output_cancel|v023_proof_budget|v023_uv_abi)\.sh$' \
-            --output-on-failure --timeout 3600
+          rc=0
+          ctest -j"$N" -R '^paperlean/' \
+            -E '^paperlean/(v023_output_cancel|v023_proof_budget|v023_uv_abi|pack_input)\.sh$' \
+            --output-on-failure --timeout 3600 || rc=$?
+          ctest -j1 -R '^paperlean/pack_input\.sh$' --output-on-failure --timeout 3600 || rc=$?
+          exit "$rc"
       - name: Test Lean
         continue-on-error: true
         timeout-minutes: 90
