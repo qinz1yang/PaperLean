@@ -8,6 +8,7 @@ module
 prelude
 import all Lean.LibrarySuggestions.SymbolFrequency
 public import Lean.LibrarySuggestions.Basic
+import Lean.PaperLean.Base
 
 /-!
 # Sine Qua Non premise selection
@@ -95,19 +96,24 @@ def prepareTriggers (maxTolerance : Float := 3.0) : CoreM (NameMap (List (Name �
     map.insert trigger (sorted.toList.map fun (_, name, tolerance) => (name, tolerance))
 
 /-- A global `IO.Ref` containing the "sine qua non" triggers. This is initialized on first use. -/
-builtin_initialize sineQuaNonTriggersRef : IndexCache (NameMap (List (Name × Float))) ←
+builtin_initialize sineQuaNonTriggersRef : SharedCache (NameMap (List (Name × Float))) ←
   IO.mkRef none
 
-builtin_initialize
-  Lean.Environment.registerFreeRegionsHook fun env =>
-    sineQuaNonTriggersRef.evictIf fun ctx =>
-      unsafe (ptrEq ctx.env env || ptrEq ctx.env.constants.map₁ env.constants.map₁)
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_sine_qua_non_trigger_map"]
+opaque sineQuaNonTriggerMapHookOwned : CoreM (NameMap (List (Name × Float)))
+
+@[noinline] def sineQuaNonTriggerMapHook (ctx : @& Core.Context) (s : @& IO.Ref Core.State) :
+    EIO Exception (NameMap (List (Name × Float))) :=
+  sineQuaNonTriggerMapHookOwned ctx s
 
 /--
-The "sine qua non" triggers for imported constants in the current environment and options.
+The "sine qua non" triggers for imported constants. This is computed and cached on first use,
+assuming the imported environment remains fixed for the lifetime of the process.
 -/
-def sineQuaNonTriggerMap : CoreM (NameMap (List (Name × Float))) :=
-  sineQuaNonTriggersRef.getOrCompute prepareTriggers
+def sineQuaNonTriggerMap : CoreM (NameMap (List (Name × Float))) := fun ctx s =>
+  (PaperLean.nativePath ctx).select (sineQuaNonTriggerMapHook ctx s)
+    ((sineQuaNonTriggersRef.getOrCompute <| withUncountedHeartbeats prepareTriggers) ctx s)
 
 public def sineQuaNonTheorems (trigger : Name) : CoreM (List (Name × Float)) := do
   let map ← sineQuaNonTriggerMap
@@ -132,6 +138,62 @@ We select theorems in a priority order, where the priority is `1.5 ^ (trigger de
 
 The `1.5` factor could be tuned.
 -/
+public partial def sineQuaNon (names : NameSet) (maxSuggestions : Nat) (depthFactor := 1.5) (frequencyWeight : Float := 0.01) :
+    MetaM (Array Suggestion) := do
+  let denyList := triggerDenyListExt.getState (← getEnv)
+  let targets := names \ denyList
+  let r ← go denyList targets
+    (Std.TreeSet.ofList (← targets.toList.mapM (fun n => return (← frequencyScore n, n)))) #[] {}
+  return r.map (fun (n, f) => { name := n, score := 1 / f })
+where go (denyList : NameSet)(pastTriggers : NameSet) (triggerQueue : Std.TreeSet (Float × Name) compare)
+    (acceptedTheorems : Array (Name × Float)) (queuedTheorems : Std.TreeSet (Float × Name) compare) : MetaM (Array (Name × Float)) := do
+  if acceptedTheorems.size ≥ maxSuggestions then return acceptedTheorems else
+  -- Is there a companion to `min?` that gives the minimum element along with the rest of the set?
+  match triggerQueue.min? with
+  | some (tf, t) => do
+    let qf? := queuedTheorems.min?.map (·.1)
+    if match qf? with | none => true | some qf => tf < qf then
+      trace[sineQuaNon] m!"\
+        acceptedTheorems: {acceptedTheorems}\n\
+        pastTriggers: {pastTriggers.toList}\n\
+        triggerQueue: {triggerQueue.toList}\n\
+        queuedTheorems: {queuedTheorems.toList}"
+      let theorems ← sineQuaNonTheorems t
+      return ← go denyList pastTriggers (triggerQueue.erase (tf, t)) acceptedTheorems
+        (theorems.foldl (init := queuedTheorems) fun acc (p, pf) => acc.insert (pf * tf, p))
+  | none => pure ()
+  match queuedTheorems.min? with
+  | none => return acceptedTheorems
+  | some (qf, q) =>
+    let ci ← getConstInfo q
+    let (pastTriggers', triggersQueue') ← (← ci.type.relevantConstants).foldlM (init := (pastTriggers, triggerQueue))
+      fun ⟨pastTriggers', triggersQueue'⟩ n => do
+        if pastTriggers'.contains n || denyList.contains n then
+          pure ⟨pastTriggers', triggersQueue'⟩
+        else
+          pure <| ⟨pastTriggers'.insert n, triggersQueue'.insert (qf * depthFactor * (← frequencyScore n frequencyWeight), n)⟩
+    go denyList pastTriggers' triggersQueue' (acceptedTheorems.push (q, qf)) (queuedTheorems.erase (qf, q))
+
+/-! PaperLean context-keyed cache and filtered/deduplicating implementation (placed after upstream
+`sineQuaNon` so official specializations like `sineQuaNon.go.spec_6` and `spec_8` keep their exact
+names, signatures, and cache entries). -/
+
+builtin_initialize sineQuaNonTriggersIndexRef : IndexCache (NameMap (List (Name × Float))) ←
+  IO.mkRef none
+
+builtin_initialize
+  Lean.Environment.registerFreeRegionsHook fun env => do
+    sineQuaNonTriggersIndexRef.evictIf fun ctx =>
+      unsafe (ptrEq ctx.env env || ptrEq ctx.env.constants.map₁ env.constants.map₁)
+    sineQuaNonTriggersRef.set none
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_sine_qua_non_trigger_map]
+def sineQuaNonTriggerMapPaperLean : CoreM (NameMap (List (Name × Float))) := do
+  let map ← sineQuaNonTriggersIndexRef.getOrCompute prepareTriggers
+  sineQuaNonTriggersRef.set (some (.pure (some map)))
+  return map
+
 partial def sineQuaNonWithFilter (names : NameSet) (maxSuggestions : Nat)
     (depthFactor frequencyWeight : Float) (accept : Name → MetaM Bool) :
     MetaM (Array Suggestion) := do
@@ -140,11 +202,10 @@ partial def sineQuaNonWithFilter (names : NameSet) (maxSuggestions : Nat)
   let r ← go denyList targets
     (Std.TreeSet.ofList (← targets.toList.mapM (fun n => return (← frequencyScore n frequencyWeight, n)))) #[] {} {}
   return r.map (fun (n, f) => { name := n, score := 1 / f })
-where go (denyList : NameSet)(pastTriggers : NameSet) (triggerQueue : Std.TreeSet (Float × Name) compare)
+where go (denyList : NameSet) (pastTriggers : NameSet) (triggerQueue : Std.TreeSet (Float × Name) compare)
     (acceptedTheorems : Array (Name × Float)) (queuedTheorems : Std.TreeSet (Float × Name) compare)
     (seenTheorems : NameSet) : MetaM (Array (Name × Float)) := do
   if acceptedTheorems.size ≥ maxSuggestions then return acceptedTheorems else
-  -- Is there a companion to `min?` that gives the minimum element along with the rest of the set?
   match triggerQueue.min? with
   | some (tf, t) => do
     let qf? := queuedTheorems.min?.map (·.1)
@@ -177,8 +238,9 @@ where go (denyList : NameSet)(pastTriggers : NameSet) (triggerQueue : Std.TreeSe
     let acceptedTheorems := if ← accept q then acceptedTheorems.push (q, qf) else acceptedTheorems
     go denyList pastTriggers' triggersQueue' acceptedTheorems queuedTheorems seenTheorems
 
-/-- Select distinct theorem names in priority order. -/
-public def sineQuaNon (names : NameSet) (maxSuggestions : Nat) (depthFactor := 1.5)
+/-- PaperLean-specific deduplicating variant that also weights initial triggers by
+`frequencyWeight`. Kept separate from public `sineQuaNon`, which preserves upstream Lean behavior. -/
+def sineQuaNonPaperLean (names : NameSet) (maxSuggestions : Nat) (depthFactor := 1.5)
     (frequencyWeight : Float := 0.01) : MetaM (Array Suggestion) :=
   sineQuaNonWithFilter names maxSuggestions depthFactor frequencyWeight (fun _ => pure true)
 

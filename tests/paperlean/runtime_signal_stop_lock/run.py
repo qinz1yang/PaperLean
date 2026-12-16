@@ -10,6 +10,7 @@ so other platforms skip this test rather than run a chance-dependent loop.
 import argparse
 import os
 from pathlib import Path
+import platform
 import resource
 import subprocess
 import sys
@@ -47,7 +48,10 @@ def main() -> int:
     if not cc:
         raise SystemExit("no C compiler found for the signal preload")
     lib = out / "libstopbarrier.so"
-    subprocess.run([*cc, "-shared", "-fPIC", "-nostdlib", "-O2",
+    barrier_flags = ["-shared", "-fPIC", "-nostdlib", "-O2"]
+    if platform.machine().lower() in ("aarch64", "arm64"):
+        barrier_flags.append("-mno-outline-atomics")
+    subprocess.run([*cc, *barrier_flags,
                     str(src / "signal_stop_barrier.c"), "-o", str(lib)], check=True)
     link_extra = [str(lib)]
     preload = env.get("LD_PRELOAD")

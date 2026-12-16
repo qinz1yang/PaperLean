@@ -12,6 +12,7 @@ import Init.Data.Format.Macro
 import Init.Data.Range.Polymorphic.Stream
 import Init.Task
 import Lean.Syntax
+import Lean.PaperLean.Base
 
 public section
 
@@ -74,21 +75,31 @@ partial def InfoTree.findInfo? (p : Info → Bool) (t : InfoTree) : Option Info 
       ts.findSome? (findInfo? p)
   | _ => none
 
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_info_tree_substitute"]
+private opaque substitutePaperLeanOwned (tree : InfoTree) (assignment : PersistentHashMap MVarId InfoTree) : InfoTree
+
+@[noinline] private def substitutePaperLean (tree : InfoTree) (assignment : @& PersistentHashMap MVarId InfoTree) : InfoTree :=
+  substitutePaperLeanOwned tree assignment
+
 /-- Instantiate the holes on the given `tree` with the assignment table.
 (analogous to instantiating the metavariables in an expression) -/
 partial def InfoTree.substitute (tree : InfoTree) (assignment : PersistentHashMap MVarId InfoTree) : InfoTree :=
-  if assignment.isEmpty then tree else go tree
-where
-  go : InfoTree → InfoTree
-    | node i c => node i <| c.map go
-    | context i t => context i (go t)
-    | hole id => match assignment.find? id with
-      | none => hole id
-      | some tree => go tree
+  (PaperLean.nativePath assignment).select (substitutePaperLean tree assignment) <|
+  match tree with
+  | node i c => node i <| c.map (substitute · assignment)
+  | context i t => context i (substitute t assignment)
+  | hole id  => match assignment.find? id with
+    | none      => hole id
+    | some tree => substitute tree assignment
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_info_state_substitute_lazy"]
+private opaque substituteLazyPaperLean (s : InfoState) : Task InfoState
 
 /-- Applies `s.lazyAssignment` to `s.trees`, asynchronously. -/
 def InfoState.substituteLazy (s : InfoState) : Task InfoState :=
-  if s.lazyAssignment.isEmpty then .pure s else
+  (PaperLean.nativePath s).select (substituteLazyPaperLean s) <|
   Task.mapList (tasks := s.lazyAssignment.toList.map (·.2)) fun _ => { s with
     trees := s.trees.map (·.substitute <| s.lazyAssignment.map (·.get))
     lazyAssignment := {}
@@ -221,3 +232,25 @@ partial def InfoTree.addTrailing? (trailing : Substring.Raw) : Elab.InfoTree →
 /-- Adds the given trailing substring to all adjacent syntax in the info tree. -/
 def InfoTree.addTrailing (trailing : Substring.Raw) (t : Elab.InfoTree) : Elab.InfoTree :=
   t.addTrailing? trailing |>.getD t
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_info_tree_substitute]
+private partial def substitutePaperLeanImpl (tree : InfoTree)
+    (assignment : PersistentHashMap MVarId InfoTree) : InfoTree :=
+  if assignment.isEmpty then tree else go tree
+where
+  go : InfoTree → InfoTree
+    | .node i c => .node i <| c.map go
+    | .context i t => .context i (go t)
+    | .hole id => match assignment.find? id with
+      | none => .hole id
+      | some tree => go tree
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_info_state_substitute_lazy]
+private def substituteLazyPaperLeanImpl (s : InfoState) : Task InfoState :=
+  if s.lazyAssignment.isEmpty then .pure s else
+  Task.mapList (tasks := s.lazyAssignment.toList.map (·.2)) fun _ => { s with
+    trees := s.trees.map (·.substitute <| s.lazyAssignment.map (·.get))
+    lazyAssignment := {}
+  }

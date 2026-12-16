@@ -91,11 +91,6 @@ structure KeyedDeclsAttribute (γ : Type) where
 
 namespace KeyedDeclsAttribute
 
-/-- PaperLean: the pending builtin entries of each `KeyedDeclsAttribute`, keyed by the index of the
-attribute's environment extension.  They are kept in this global registry rather than in the
-structure so that the layout of `KeyedDeclsAttribute` stays exactly upstream's. -/
-private builtin_initialize builtinEntriesRegistry : IO.Ref (SMap Nat NonScalar) ← IO.mkRef {}
-
 private def Table.insert (table : Table γ) (v : AttributeEntry γ) : Table γ :=
   match table.find? v.key with
   | some vs => SMap.insert table v.key (v::vs)
@@ -108,37 +103,19 @@ def ExtensionState.insert (s : ExtensionState γ) (v : AttributeEntry γ) :  Ext
   erased     := s.erased.erase v.declName
 }
 
-/-- PaperLean: the environment-extension index under which `init` stores an attribute's pending
-list. -/
-private def extensionIdx (attr : KeyedDeclsAttribute γ) : Nat :=
-  attr.ext.ext.toEnvExtension.idx
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_keyed_decls_add_builtin"]
+private opaque addBuiltinPaperLeanOwned {γ} (attr : KeyedDeclsAttribute γ) (key : Key)
+    (declName : Name) (value : γ) : IO Unit
 
-/-- PaperLean: record the pending list of an attribute whose extension has just been registered. -/
-private unsafe def registerBuiltinEntries (idx : Nat)
-    (entriesRef : IO.Ref (List (AttributeEntry γ))) : IO Unit :=
-  builtinEntriesRegistry.modify fun registry => registry.insert idx (unsafeCast entriesRef)
-
-/-- PaperLean: while builtin registrations are deferred (`PaperLean.builtinRegistrationsDeferred`:
-only while the `lean` executable initializes Lean's own library), cons a builtin entry onto its
-attribute's pending list, which `PaperLean.flushBuiltinRegistrations` folds into `tableRef` in
-registration order before any other code runs. A `modify` of `tableRef`, a persistent reference,
-marks and copies the whole table, which made registering Lean's builtin entries quadratic. An
-attribute without a pending list (not created by `init`) is updated directly. -/
-private unsafe def addPendingBuiltin (attr : KeyedDeclsAttribute γ) (entry : AttributeEntry γ) : IO Unit := do
-  match (← builtinEntriesRegistry.get).find? (extensionIdx attr) with
-  | some entriesRef =>
-    let entriesRef : IO.Ref (List (AttributeEntry γ)) := unsafeCast entriesRef
-    entriesRef.modify fun entries => entry :: entries
-  | none => attr.tableRef.modify fun m => m.insert entry
+@[noinline] private def addBuiltinPaperLean {γ} (attr : @& KeyedDeclsAttribute γ) (key : Key)
+    (declName : Name) (value : γ) : IO Unit :=
+  addBuiltinPaperLeanOwned attr key declName value
 
 -- PaperLean: (not inlined: its body calls PaperLean's code)
-@[noinline] def addBuiltin (attr : KeyedDeclsAttribute γ) (key : Key) (declName : Name) (value : γ) : IO Unit := do
-  PaperLean.Speculation.checkBuiltinRegistration declName (← initializing)
-  let entry : AttributeEntry γ := { key, declName, value, isBuiltin := true }
-  if (← PaperLean.builtinRegistrationsDeferred) then
-    unsafe addPendingBuiltin attr entry
-  else
-    attr.tableRef.modify fun m => m.insert entry
+@[noinline] def addBuiltin (attr : KeyedDeclsAttribute γ) (key : Key) (declName : Name) (value : γ) : IO Unit :=
+  (PaperLean.nativePath declName).select (addBuiltinPaperLean attr key declName value) <|
+  attr.tableRef.modify fun m => m.insert { key, declName, value, isBuiltin := true }
 
 def mkStateOfTable (table : Table γ) : ExtensionState γ := {
   table
@@ -150,22 +127,18 @@ def ExtensionState.erase (s : ExtensionState γ) (attrName : Name) (declName : N
     throwError "Cannot erase attribute `{attrName}`: `{.ofConstName declName}` does not have this attribute"
   return { s with erased := s.erased.insert declName, declNames := s.declNames.erase declName }
 
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_keyed_decls_init"]
+private opaque initPaperLeanOwned {γ} (df : Def γ) (attrDeclName : Name) : IO (KeyedDeclsAttribute γ)
+
 /-- safety: requires that `mkConst df.valueTypeName _` and `γ` are definitionally equal. -/
 -- PaperLean: (not inlined: its body calls PaperLean's code)
-@[noinline] protected unsafe def init {γ} (df : Def γ) (attrDeclName : Name := by exact decl_name%) : IO (KeyedDeclsAttribute γ) := do
+@[noinline] protected unsafe def init {γ} (df : Def γ) (attrDeclName : Name := by exact decl_name%) : IO (KeyedDeclsAttribute γ) :=
+  (PaperLean.nativePath attrDeclName).select (initPaperLeanOwned df attrDeclName) do
   let tableRef ← IO.mkRef ({} : Table γ)
-  -- PaperLean: the builtin entries registered while registrations are deferred (`addBuiltin`), and
-  -- their fold into `tableRef` in registration order (the inserts `addBuiltin` would have done)
-  let builtinEntriesRef ← IO.mkRef ([] : List (AttributeEntry γ))
-  let flushBuiltinEntries : IO Unit := do
-    let entries ← builtinEntriesRef.swap []
-    unless entries.isEmpty do
-      tableRef.modify fun table => entries.reverse.foldl (init := table) Table.insert
   let ext : Extension γ ← registerScopedEnvExtension {
     name         := attrDeclName
-    mkInitial    := do
-      flushBuiltinEntries
-      return mkStateOfTable (← tableRef.get)
+    mkInitial    := return mkStateOfTable (← tableRef.get)
     ofOLeanEntry := fun _ entry => do
       let ctx ← read
       match ctx.env.evalConstCheck γ ctx.opts df.valueTypeName entry.declName with
@@ -174,8 +147,6 @@ def ExtensionState.erase (s : ExtensionState γ) (attrName : Name) (declName : N
     addEntry     := fun s e => s.insert e
     toOLeanEntry := (·.toOLeanEntry)
   }
-  registerBuiltinEntries ext.ext.toEnvExtension.idx builtinEntriesRef
-  PaperLean.builtinRegistrationFlushes.modify (·.push flushBuiltinEntries)
   unless df.builtinName.isAnonymous do
     registerBuiltinAttribute {
       ref   := attrDeclName
@@ -221,6 +192,7 @@ def ExtensionState.erase (s : ExtensionState γ) (attrName : Name) (declName : N
   }
   pure { defn := df, tableRef := tableRef, ext := ext }
 
+set_option compiler.ignoreBorrowAnnotation true in
 /-- PaperLean: `getEntries` while this thread records environment accesses (below). -/
 @[extern "lean_paperlean_get_entries_recorded"]
 private opaque getEntriesRecordedOwned {γ} (attr : KeyedDeclsAttribute γ) (env : Environment)
@@ -277,6 +249,7 @@ private unsafe def _root_.Lean.PaperLean.getEntriesRecordedCore {γ} (attr : Key
 
 -- (counting no heartbeats; at one type: the `extern` above has no parameter for the type, an `export`
 -- would)
+set_option compiler.ignoreBorrowAnnotation true in
 @[export lean_paperlean_get_entries_recorded]
 private unsafe def getEntriesRecordedImpl (attr : KeyedDeclsAttribute NonScalar) (env : Environment)
     (key : Name) : List (AttributeEntry NonScalar) :=
@@ -285,6 +258,104 @@ private unsafe def getEntriesRecordedImpl (attr : KeyedDeclsAttribute NonScalar)
 /-- Retrieve values tagged with `[attr key]` or `[builtinAttr key]`. -/
 def getValues {γ} (attr : KeyedDeclsAttribute γ) (env : Environment) (key : Name) : List γ :=
   (getEntries attr env key).map AttributeEntry.value
+
+/-! PaperLean deferred builtin registration (placed after all upstream declarations so upstream
+`KeyedDeclsAttribute.init` specializations, lambdas, and closed terms stay identical to official). -/
+
+private builtin_initialize builtinEntriesRegistry : IO.Ref (SMap Nat NonScalar) ← IO.mkRef {}
+
+private def extensionIdx (attr : KeyedDeclsAttribute γ) : Nat :=
+  attr.ext.ext.toEnvExtension.idx
+
+private unsafe def registerBuiltinEntries (idx : Nat)
+    (entriesRef : IO.Ref (List (AttributeEntry γ))) : IO Unit :=
+  builtinEntriesRegistry.modify fun registry => registry.insert idx (unsafeCast entriesRef)
+
+private unsafe def addPendingBuiltin (attr : KeyedDeclsAttribute γ) (entry : AttributeEntry γ) : IO Unit := do
+  match (← builtinEntriesRegistry.get).find? (extensionIdx attr) with
+  | some entriesRef =>
+    let entriesRef : IO.Ref (List (AttributeEntry γ)) := unsafeCast entriesRef
+    entriesRef.modify fun entries => entry :: entries
+  | none => attr.tableRef.modify fun m => m.insert entry
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_keyed_decls_add_builtin]
+private unsafe def addBuiltinPaperLeanImpl (attr : KeyedDeclsAttribute NonScalar) (key : Key)
+    (declName : Name) (value : NonScalar) : IO Unit := do
+  PaperLean.Speculation.checkBuiltinRegistration declName (← initializing)
+  let entry : AttributeEntry NonScalar := { key, declName, value, isBuiltin := true }
+  if (← PaperLean.builtinRegistrationsDeferred) then
+    addPendingBuiltin attr entry
+  else
+    attr.tableRef.modify fun m => m.insert entry
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_keyed_decls_init]
+private unsafe def initPaperLeanImpl (df : Def NonScalar) (attrDeclName : Name) :
+    IO (KeyedDeclsAttribute NonScalar) := do
+  let tableRef ← IO.mkRef ({} : Table NonScalar)
+  let builtinEntriesRef ← IO.mkRef ([] : List (AttributeEntry NonScalar))
+  let flushBuiltinEntries : IO Unit := do
+    let entries ← builtinEntriesRef.swap []
+    unless entries.isEmpty do
+      tableRef.modify fun table => entries.reverse.foldl (init := table) Table.insert
+  let ext : Extension NonScalar ← registerScopedEnvExtension {
+    name         := attrDeclName
+    mkInitial    := do
+      flushBuiltinEntries
+      return mkStateOfTable (← tableRef.get)
+    ofOLeanEntry := fun _ entry => do
+      let ctx ← read
+      match ctx.env.evalConstCheck NonScalar ctx.opts df.valueTypeName entry.declName with
+      | Except.ok f     => return { toOLeanEntry := entry, value := f, isBuiltin := false }
+      | Except.error ex => throw (IO.userError ex)
+    addEntry     := fun s e => s.insert e
+    toOLeanEntry := (·.toOLeanEntry)
+  }
+  registerBuiltinEntries ext.ext.toEnvExtension.idx builtinEntriesRef
+  PaperLean.builtinRegistrationFlushes.modify (·.push flushBuiltinEntries)
+  unless df.builtinName.isAnonymous do
+    registerBuiltinAttribute {
+      ref   := attrDeclName
+      name  := df.builtinName
+      descr := "(builtin) " ++ df.descr
+      add   := fun declName stx kind => do
+        unless kind == AttributeKind.global do throwAttrMustBeGlobal df.builtinName kind
+        let key ← df.evalKey true stx
+        let decl ← getConstInfo declName
+        let throwUnexpectedType :=
+          throwAttrDeclNotOfExpectedType df.builtinName declName decl.type (mkConst df.valueTypeName)
+        match decl.type with
+        | Expr.const c _ =>
+          if c != df.valueTypeName then throwUnexpectedType
+          else
+            let val := mkAppN (mkConst ``addBuiltin) #[mkConst df.valueTypeName, mkConst attrDeclName, toExpr key, toExpr declName, mkConst declName]
+            declareBuiltin declName val
+            df.onAdded true declName key
+        | _ => throwUnexpectedType
+      applicationTime := AttributeApplicationTime.afterCompilation
+    }
+  registerBuiltinAttribute {
+    ref             := attrDeclName
+    name            := df.name
+    descr           := df.descr
+    erase           := fun declName => do
+      let s := ext.getState (← getEnv)
+      let s ← s.erase df.name declName
+      modifyEnv fun env => ext.modifyState env fun _ => s
+    add             := fun declName stx attrKind => do
+      ensureAttrDeclIsMeta attrDeclName declName attrKind
+      let key ← df.evalKey false stx
+      match IR.getSorryDep (← getEnv) declName with
+      | none =>
+        let val ← evalConstCheck NonScalar df.valueTypeName declName
+        ext.add { key := key, declName := declName, value := val, isBuiltin := true } attrKind
+        df.onAdded false declName key
+      | _ =>
+        pure ()
+    applicationTime := AttributeApplicationTime.afterCompilation
+  }
+  pure { defn := df, tableRef := tableRef, ext := ext }
 
 end KeyedDeclsAttribute
 

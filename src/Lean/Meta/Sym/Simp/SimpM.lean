@@ -294,17 +294,26 @@ abbrev withoutModifyingCache (k : SimpM α) : SimpM α := do
   let funext := (← get).funext
   try k finally modify fun s => { s with persistentCache, transientCache, funext }
 
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_sym_simp_clear_transient_cache"]
+opaque clearTransientCacheState (s : State) : State := s
+
 /-- Runs with an empty transient cache, then restores it and funext, leaving
 the persistent cache untouched. Used when entering binders. -/
 abbrev withFreshTransientCache (k : SimpM α) : SimpM α := do
   let transientCache := (← get).transientCache
   let funext := (← get).funext
-  modify fun s => { s with transientCache := {} }
+  modify clearTransientCacheState
   try k finally modify fun s => { s with transientCache, funext }
 
 end Simp
 
 abbrev simp (e : Expr) (methods :  Simp.Methods := {}) (config : Simp.Config := {}) : SymM Simp.Result := do
   Simp.SimpM.run' (Simp.simp e) methods config
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_sym_simp_clear_transient_cache]
+private def Simp.clearTransientCacheStateImpl (s : Simp.State) : Simp.State :=
+  { s with transientCache := {} }
 
 end Lean.Meta.Sym

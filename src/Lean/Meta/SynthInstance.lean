@@ -14,7 +14,6 @@ public import Lean.Meta.Check
 import Init.While
 import Lean.Util.CollectFVars
 import Lean.PaperLean.Base
-
 public section
 namespace Lean.Meta
 
@@ -38,96 +37,6 @@ register_builtin_option backward.synthInstance.canonInstances : Bool := {
   descr := "use optimization that relies on 'morally canonical' instances during type class resolution"
 }
 
-register_builtin_option paperlean.tcCrossCmdCache : Bool := {
-  defValue := true
-  descr := "PaperLean: preserve persistent typeclass cache entries across unrelated instance changes using fine-grained DiscrTree root-trie proofs (override with PAPERLEAN_TC_CROSS_CMD_CACHE=0/1)"
-}
-
-/-!
-PaperLean 16(b): Soundness argument for cross-command typeclass reuse across unrelated instance changes.
-
-Upstream Lean clears `Environment.synthCache` whenever `Environment.trackedGen` advances. Only two
-extensions in Lean 4.36.0 set `trackGen := true`: `Meta.instanceExtension` and
-`Meta.unificationHintExtension`. Every other environment read during `synthInstanceCore?` is logged
-in `Environment.declChangeLog` (checked by `Environment.checkDeclChangeLog`, which already permits
-freshly added constants whose `constAddedGen > baseConstGen`).
-
-Within `Meta.synthInstanceCore?`, `Meta.instanceExtension` is read ONLY by
-`SynthInstance.getInstancesCore` (via `globalInstances.getUnify type` and `getErasedInstances`).
-For a non-`.star` root key `rk := DiscrTree.getUnifyRootKey type`, `DiscrTree.getUnify` inspects
-ONLY `discrTree.root.find? rk` and `discrTree.root.find? .star`. Because `PersistentHashMap` is
-immutable with structural sharing, adding or activating an instance of an unrelated class updates
-only that class's root trie; the `Trie InstanceEntry` nodes at `rk` and `.star` remain pointer-equal
-(`ptrEq`) deterministically.
-
-An entry cached at `(env0, deps, proof)` is reused across a `trackedGen` change in `env` iff ALL five
-conditions hold:
-1. `validOptionAccesses opts deps` (every option lookup matches).
-2. `env.checkDeclChangeLog deps.baseChangeLogPos deps.baseConstGen` (no pre-existing constant or
-   `logWrites` extension entry changed).
-3. Every `(idx, gen) ∈ deps.extGens` with `idx ≠ instanceExtension.idx` still satisfies
-   `EnvExtension.getGenAt env idx == gen` (in particular, `unificationHintExtension` is unchanged).
-4. `proof` is present and `!proof.wholeTree`: no nested `synthInstanceCore?` ran inside `runSearch`,
-   no query had root key `.star`, no private candidate was skipped under `env.isExporting`, and
-   `instanceExtension` did not mutate mid-search.
-5. In `curInsts := instanceExtension.getState (genRecorded := true) env`:
-   - `optPtrEq (curInsts.discrTree.root.find? .star) proof.starTrie?`,
-   - for every `(rk, oldTrie?) ∈ proof.rootTries`, `optPtrEq (curInsts.discrTree.root.find? rk) oldTrie?`,
-   - either `sameObj curInsts.erased proof.erased` or every `(n, wasErased) ∈ proof.erasedChecks`
-     satisfies `curInsts.erased.contains n == wasErased`.
-
-Under (1)-(5), every `getInstancesCore` call in `runSearch` receives the exact same candidate list in
-the exact same order, and every non-instance environment/option lookup returns the same answer; thus
-`runSearch` produces the exact same `AbstractMVarsResult`.
--/
-
-private unsafe def sameObjUnsafe {α : Type u} (a b : @& α) : Bool := ptrEq a b
-
-@[implemented_by sameObjUnsafe]
-private opaque sameObj {α : Type u} (a b : @& α) : Bool
-
-private def optPtrEq {α : Type u} (a b : Option α) : Bool :=
-  match a, b with
-  | none, none => true
-  | some x, some y => sameObj x y
-  | _, _ => false
-
-private structure InstanceReadProof where
-  wholeTree : Bool := false
-  rootTries : Array (DiscrTree.Key × Option (DiscrTree.Trie InstanceEntry)) := #[]
-  starTrie? : Option (DiscrTree.Trie InstanceEntry) := none
-  erased    : PHashSet Name := {}
-  hasReads  : Bool := false
-  deriving Inhabited
-
-@[extern "lean_paperlean_tc_cross_cmd_env"]
-private opaque tcCrossCmdEnvOverride : BaseIO UInt8
-
-@[extern "lean_paperlean_tc_proof_active"]
-private opaque tcProofActive : BaseIO Bool
-
-@[extern "lean_paperlean_tc_proof_push"]
-private opaque tcProofPush (init : InstanceReadProof) : BaseIO Unit
-
-@[extern "lean_paperlean_tc_proof_mark_nested"]
-private opaque tcProofMarkNested : BaseIO Unit
-
-@[extern "lean_paperlean_tc_proof_take"]
-private opaque tcProofTake : BaseIO (Option InstanceReadProof)
-
-@[extern "lean_paperlean_tc_proof_put"]
-private opaque tcProofPut (p : InstanceReadProof) : BaseIO Unit
-
-@[extern "lean_paperlean_tc_proof_pop"]
-private opaque tcProofPop : BaseIO (Option InstanceReadProof)
-
-private def tcCrossCmdEnabled (opts : Options) : BaseIO Bool := do
-  if !PaperLean.nativeAvailable opts || opts.hasTrace then return false
-  match ← tcCrossCmdEnvOverride with
-  | 0 => return false
-  | 1 => return true
-  | _ => return paperlean.tcCrossCmdCache.get opts
-
 namespace SynthInstance
 
 def getMaxHeartbeats (opts : Options) : Nat :=
@@ -136,9 +45,6 @@ def getMaxHeartbeats (opts : Options) : Nat :=
 structure Instance where
   val : Expr
   synthOrder : Array Nat
-  /-- PaperLean: `(id, index)` declarations for level metavariables of `val` deferred from
-  `getInstancesCore` until `tryResolve` actually tries this candidate. -/
-  lvlDecls : Array (LMVarId × Nat) := #[]
   deriving Inhabited
 
 structure GeneratorNode where
@@ -297,7 +203,8 @@ def checkSystem : SynthM Unit := do
 instance : Inhabited (SynthM α) where
   default := fun _ _ => default
 
-private def getInstancesCore (type : Expr) (lazyLevels : Bool) : MetaM (Array Instance) := do
+/-- Return globals and locals instances that may unify with `type` -/
+def getInstances (type : Expr) : MetaM (Array Instance) := do
   -- We must retrieve `localInstances` before we use `forallTelescopeReducing` because it will update the set of local instances
   let localInstances ← getLocalInstances
   forallTelescopeReducing type fun _ type => do
@@ -306,34 +213,7 @@ private def getInstancesCore (type : Expr) (lazyLevels : Bool) : MetaM (Array In
     | none   => throwError "type class instance expected{indentExpr type}"
     | some className =>
       let globalInstances ← getGlobalInstancesIndex
-      let recActive ← if PaperLean.nativeAvailable type then tcProofActive else pure false
-      let result ←
-        if recActive then
-          let uRes ← globalInstances.getUnifyWithProof type
-          let hbProof ← IO.getNumHeartbeats
-          if let some p ← tcProofTake then
-            let mut p := p
-            if !p.wholeTree then
-              if uRes.rootKey == .star then
-                p := { p with wholeTree := true }
-              else
-                let erasedInstances ← getErasedInstances
-                if p.hasReads then
-                  if !optPtrEq uRes.starTrie? p.starTrie? || !sameObj erasedInstances p.erased then
-                    p := { p with wholeTree := true }
-                else
-                  p := { p with hasReads := true, starTrie? := uRes.starTrie?, erased := erasedInstances }
-                if !p.wholeTree then
-                  if !p.rootTries.any (·.1 == uRes.rootKey) then
-                    if p.rootTries.size >= 64 then
-                      p := { p with wholeTree := true }
-                    else
-                      p := { p with rootTries := p.rootTries.push (uRes.rootKey, uRes.rootTrie?) }
-            tcProofPut p
-          IO.setNumHeartbeats hbProof
-          pure uRes.result
-        else
-          globalInstances.getUnify type
+      let result ← globalInstances.getUnify type
       -- Using insertion sort because it is stable and the array `result` should be mostly sorted.
       -- Most instances have default priority.
       let result := result.insertionSort fun e₁ e₂ => e₁.priority < e₂.priority
@@ -343,34 +223,14 @@ private def getInstancesCore (type : Expr) (lazyLevels : Bool) : MetaM (Array In
         | .const constName us =>
           if erasedInstances.contains constName then
             return none
-          else if env.isExporting && !env.contains constName then do
-            -- private instances must not leak into public scope; also invalidate active 16(b) proof
-            if recActive then tcProofMarkNested
+          else if env.isExporting && !env.contains constName then
+            -- private instances must not leak into public scope
             return none
-          else if !lazyLevels then
+          else
             return some {
               val := e.val.updateConst! (← us.mapM (fun _ => mkFreshLevelMVar))
               synthOrder := e.synthOrder
             }
-          else do
-            -- PaperLean: reserve level mvar ids/counters exactly as `mkFreshLevelMVar` does,
-            -- deferring `lDecls.insert` to `tryResolve` (counting no heartbeats).
-            let heartbeats ← IO.getNumHeartbeats
-            let mut lvls : Array Level := #[]
-            let mut decls : Array (LMVarId × Nat) := #[]
-            for _ in us do
-              let mvarId ← mkFreshLMVarId
-              let mctx ← getMCtx
-              decls := decls.push (mvarId, mctx.lmvarCounter)
-              setMCtx { mctx with lmvarCounter := mctx.lmvarCounter + 1 }
-              lvls := lvls.push (mkLevelMVar mvarId)
-            let inst : Instance := {
-              val := e.val.updateConst! lvls.toList
-              synthOrder := e.synthOrder
-              lvlDecls := decls
-            }
-            IO.setNumHeartbeats heartbeats
-            return some inst
         | _ => panic! "global instance is not a constant"
       for linst in localInstances do
         if linst.className == className then
@@ -385,15 +245,10 @@ private def getInstancesCore (type : Expr) (lazyLevels : Bool) : MetaM (Array In
       trace[Meta.synthInstance.instances] result.map (·.val)
       return result
 
-/-- Return globals and locals instances that may unify with `type` -/
-def getInstances (type : Expr) : MetaM (Array Instance) :=
-  getInstancesCore type false
-
 def mkGeneratorNode? (key mvar : Expr) : MetaM (Option GeneratorNode) := do
   let mvarType  ← inferType mvar
   let mvarType  ← instantiateMVars mvarType
-  let lazyLevels := !(← isTracingEnabledFor `Meta.synthInstance.instances)
-  let instances ← getInstancesCore mvarType lazyLevels
+  let instances ← getInstances mvarType
   if instances.isEmpty then
     return none
   else
@@ -494,12 +349,6 @@ def getSubgoals (lctx : LocalContext) (localInsts : LocalInstances) (xs : Array 
   If it succeeds, the result is a new updated metavariable context and a new list of subgoals.
   A subgoal is created for each instance implicit parameter of `inst`. -/
 def tryResolve (mvar : Expr) (inst : Instance) : MetaM (Option (MetavarContext × List Expr)) := do
-  -- PaperLean: declare deferred level metavariables now at the generator's depth without counting heartbeats.
-  unless inst.lvlDecls.isEmpty do
-    let heartbeats ← IO.getNumHeartbeats
-    modifyMCtx fun mctx => inst.lvlDecls.foldl (init := mctx) fun mctx (mvarId, index) =>
-      { mctx with lDecls := mctx.lDecls.insert mvarId { depth := mctx.depth, index } }
-    IO.setNumHeartbeats heartbeats
   if (← isDiagnosticsEnabled) then
     if let .const declName _ := inst.val.getAppFn then
       recordInstance declName
@@ -1115,83 +964,13 @@ private def SynthInstanceCache.insertEntry (c : SynthInstanceCache) (key : Synth
     some <| entry :: (entries?.getD [] |>.filter fun e =>
       e.deps.options != entry.deps.options || e.deps.base != entry.deps.base)
 
-/-- Whether two erased-instance sets have identical members (O(1) pointer fast path). -/
-private def sameErasedSet (a b : PHashSet Name) : Bool :=
-  sameObj a b ||
-    (a.fold (fun ok n => ok && b.contains n) true &&
-     b.fold (fun ok n => ok && a.contains n) true)
-
-private def validInstanceReadProof (env : Environment) (proof : InstanceReadProof) : Bool :=
-  if proof.wholeTree then
-    false
-  else if !proof.hasReads then
-    true
-  else
-    let curInsts := instanceExtension.getState (genRecorded := true) env
-    optPtrEq (curInsts.discrTree.root.find? .star) proof.starTrie? &&
-    proof.rootTries.all (fun (rk, oldTrie?) =>
-      optPtrEq (curInsts.discrTree.root.find? rk) oldTrie?) &&
-    sameErasedSet curInsts.erased proof.erased
-
-private def validEnvDepsCrossCmd (env : Environment) (deps : RecordedDeps)
-    (proof : InstanceReadProof) : Bool :=
-  match instanceExtension.ext.toEnvExtension.genIdx? with
-  | none => false
-  | some instGenIdx =>
-    match deps.extGens.find? (·.1 == instGenIdx) with
-    | none => false
-    | some (_, oldInstGen) =>
-      let curInstGen := EnvExtension.getGenAt env instGenIdx
-      -- Invariant (`Environment.lean`): every `trackGen` extension bump increments both its own
-      -- `extGens[i]` and `env.trackedGen` by 1. Equal deltas prove NO other `trackGen` extension
-      -- (including `unificationHintExtension`) changed since `deps.baseTrackedGen`.
-      env.trackedGen >= deps.baseTrackedGen &&
-      curInstGen >= oldInstGen &&
-      (env.trackedGen - deps.baseTrackedGen) == (curInstGen - oldInstGen) &&
-      env.checkDeclChangeLog deps.baseChangeLogPos deps.baseConstGen &&
-      validInstanceReadProof env proof
-
-private def findProofFor (proofs : SynthInstanceProofMap) (key : SynthInstanceCacheKey)
-    (deps : RecordedDeps) : Option InstanceReadProof :=
-  (proofs.find? key).bind fun ps =>
-    (ps.find? fun (opts, base, _) => opts == deps.options && base == deps.base).map fun (_, _, raw) =>
-      unsafe unsafeCast raw
-
-private def insertProofFor (proofs : SynthInstanceProofMap) (key : SynthInstanceCacheKey)
-    (deps : RecordedDeps) (proof? : Option InstanceReadProof) : SynthInstanceProofMap :=
-  proofs.alter key fun ps? =>
-    let rest := (ps?.getD []).filter fun (opts, base, _) =>
-      opts != deps.options || base != deps.base
-    match proof? with
-    | some p => some ((deps.options, deps.base, unsafe unsafeCast p) :: rest)
-    | none   => if rest.isEmpty then none else some rest
-
-/-- Deterministic cap on persistent cache growth across `trackedGen` advances. -/
-private def maxCrossCmdCacheEntries : Nat := 4096
-
 /-- Adds `entry` to the transient tier, and to the persistent tier if `persist` is set. -/
 private def insertCacheEntry (key : SynthInstanceCacheKey) (entry : SynthInstanceCacheEntry)
-    (persist : Bool) (proof? : Option InstanceReadProof := none) : MetaM Unit := do
+    (persist : Bool) : MetaM Unit := do
   if persist then
-    let opts ← getOptionsUnrestricted
-    let crossOn ← tcCrossCmdEnabled opts
-    if crossOn then
-      let hb ← IO.getNumHeartbeats
-      modifyThe Core.State fun s =>
-        let (entries, proofs, gen, count) := s.env.synthCacheWithProofs
-        let (entries, proofs, count) :=
-          if gen != s.env.trackedGen && count >= maxCrossCmdCacheEntries then
-            ({}, {}, 0)
-          else
-            (entries, proofs, count)
-        let entries := entries.insertEntry key entry
-        let proofs := insertProofFor proofs key entry.deps proof?
-        { s with env := s.env.setSynthCacheWithProofs entries proofs (count + 1) }
-      IO.setNumHeartbeats hb
-    else
-      -- not `Meta.modifyEnv`, which would clear `Meta.Cache`
-      modifyThe Core.State fun s =>
-        { s with env := s.env.setSynthCache (s.env.synthCache.insertEntry key entry) }
+    -- not `Meta.modifyEnv`, which would clear `Meta.Cache`
+    modifyThe Core.State fun s =>
+      { s with env := s.env.setSynthCache (s.env.synthCache.insertEntry key entry) }
   modifyCache fun c => { c with synthInstance := c.synthInstance.insertEntry key entry }
 
 /--
@@ -1204,79 +983,22 @@ private def findCachedResult? (key : SynthInstanceCacheKey) : MetaM (Option Synt
   let env ← getEnv
   let find? (c : SynthInstanceCache) := c.find? key |>.bind fun entries =>
     entries.find? fun e => validOptionAccesses opts e.deps && validEnvDeps env e.deps
-  let (entry, persistent, restampProof?, crossOn) ←
-    if let some entry := find? (← get).cache.synthInstance then
-      pure (entry, false, none, false)
-    else if !env.hasSynthCache then
+  let (entry, persistent) ← if let some entry := find? (← get).cache.synthInstance then
+      pure (entry, false)
+    else if let some entry := find? env.synthCache then
+      pure (entry, true)
+    else
       return none
-    else do
-      let hbCheck ← IO.getNumHeartbeats
-      let crossOn ← tcCrossCmdEnabled opts
-      if crossOn then
-        -- Single persistent-cache lookup: fast-path `validEnvDeps` first, else fine-grained
-        -- cross-`trackedGen` proof validation (works even after `c.gen` has advanced).
-        let (entries, proofs, _, _) := env.synthCacheWithProofs
-        IO.setNumHeartbeats hbCheck
-        match entries.find? key with
-        | none => return none
-        | some es =>
-          if let some entry := es.find? fun e =>
-              e.deps.baseTrackedGen == env.trackedGen &&
-              validOptionAccesses opts e.deps && validEnvDeps env e.deps then
-            pure (entry, true, none, true)
-          else
-            let hb ← IO.getNumHeartbeats
-            let found? := es.findSome? fun e =>
-              if validOptionAccesses opts e.deps then
-                match findProofFor proofs key e.deps with
-                | some p =>
-                  if validEnvDepsCrossCmd env e.deps p then some (e, some p) else none
-                | none => none
-              else none
-            IO.setNumHeartbeats hb
-            match found? with
-            | some (entry, p?) => pure (entry, true, p?, true)
-            | none => return none
-      else do
-        IO.setNumHeartbeats hbCheck
-        if let some entry := find? env.synthCache then
-          pure (entry, true, none, false)
-        else
-          return none
   if entry.deps.baseTrackedGen != env.trackedGen ||
       entry.deps.baseChangeLogPos != env.declChangeLog.size then
     -- Re-stamped, so that later lookups skip the environment checks just done.
+    let entry := { entry with deps := { entry.deps with
+      baseTrackedGen := env.trackedGen, baseChangeLogPos := env.declChangeLog.size } }
     if persistent then
-      if crossOn then
-        let hb ← IO.getNumHeartbeats
-        let extGens := match restampProof?, instanceExtension.ext.toEnvExtension.genIdx? with
-          | some _, some instGenIdx =>
-            let curInstGen := EnvExtension.getGenAt env instGenIdx
-            entry.deps.extGens.map fun (idx, g) =>
-              if idx == instGenIdx then (idx, curInstGen) else (idx, g)
-          | _, _ => entry.deps.extGens
-        let entry := { entry with deps := { entry.deps with
-          baseTrackedGen := env.trackedGen, baseChangeLogPos := env.declChangeLog.size, extGens } }
-        modifyThe Core.State fun s =>
-          let (entries, proofs, _, count) := s.env.synthCacheWithProofs
-          let entries := entries.insertEntry key entry
-          let proofs := match restampProof? with
-            | some p => insertProofFor proofs key entry.deps (some p)
-            | none   => proofs
-          { s with env := s.env.setSynthCacheWithProofs entries proofs count }
-        IO.setNumHeartbeats hb
-        return entry
-      else
-        let entry := { entry with deps := { entry.deps with
-          baseTrackedGen := env.trackedGen, baseChangeLogPos := env.declChangeLog.size } }
-        modifyThe Core.State fun s =>
-          { s with env := s.env.setSynthCache (s.env.synthCache.insertEntry key entry) }
-        return entry
+      modifyThe Core.State fun s =>
+        { s with env := s.env.setSynthCache (s.env.synthCache.insertEntry key entry) }
     else
-      let entry := { entry with deps := { entry.deps with
-        baseTrackedGen := env.trackedGen, baseChangeLogPos := env.declChangeLog.size } }
       modifyCache fun c => { c with synthInstance := c.synthInstance.insertEntry key entry }
-      return entry
   return entry
 
 /--
@@ -1436,7 +1158,7 @@ Helper function for caching synthesized type class instances. With a normalized 
 -/
 private def cacheResult (cacheKey rawKey : SynthInstanceCacheKey) (norm? : Option SynthNorm.Context)
     (log : RecordedDeps) (kind : PreprocessKind) (abstResult? : Option AbstractMVarsResult)
-    (result? : Option Expr) (proof? : Option InstanceReadProof := none) : MetaM Unit := do
+    (result? : Option Expr) : MetaM Unit := do
   let value? := cacheValue? kind abstResult? result?
   -- Stored with sorted names and `base` restricted to them, so that equal logs record the same
   -- lookups with the same answers and an entry does not keep the full options alive.
@@ -1462,11 +1184,11 @@ private def cacheResult (cacheKey rawKey : SynthInstanceCacheKey) (norm? : Optio
     -- free variables is not determined by the key and is not stored.
     let value? := value?.map fun r => { r with expr := r.expr.abstract c.idx2fvar }
     unless value?.any (·.expr.hasFVar) do
-      insertCacheEntry cacheKey { deps, result? := value? } (closed value?) proof?
+      insertCacheEntry cacheKey { deps, result? := value? } (closed value?)
   else
     let persist := kind matches .noMVars && cacheKey.localInsts.isEmpty &&
       !cacheKey.type.hasFVar && closed value?
-    insertCacheEntry cacheKey { deps, result? := value? } persist proof?
+    insertCacheEntry cacheKey { deps, result? := value? } persist
 
 /--
 Panics with `msg` without throwing, which a `panic!` of type `MetaM Unit` would do.
@@ -1484,7 +1206,17 @@ private def synthInstanceConfig : Config :=
   { isDefEqStuckEx := true, transparency := .instances,
     foApprox := true, ctxApprox := true, constApprox := false, univApprox := false }
 
-def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) := do
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_synth_instance_core"]
+private opaque synthInstanceCore?PaperLeanOwned (type : Expr) (maxResultSize? : Option Nat) : MetaM (Option Expr)
+
+@[noinline] private def synthInstanceCore?PaperLean (type : Expr) (maxResultSize? : @& Option Nat)
+    (mctx : @& Meta.Context) (ms : @& IO.Ref Meta.State)
+    (cctx : @& Core.Context) (cs : @& IO.Ref Core.State) : EIO Exception (Option Expr) :=
+  synthInstanceCore?PaperLeanOwned type maxResultSize? mctx ms cctx cs
+
+def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : MetaM (Option Expr) :=
+  (PaperLean.nativePath type).select (synthInstanceCore?PaperLean type maxResultSize?) do
   -- Inside an enclosing query, this lookup is recorded as its dependency.
   let maxResultSize ← match maxResultSize? with
     | some n => pure n
@@ -1493,8 +1225,6 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
   -- becomes the entry's dependency log (`SynthInstanceCache`). The enclosing query's log, if any, is
   -- saved here and merged with this query's on exit, as it observed the result.
   let parentRecording := (← readThe Core.Context).isRecordingDeps
-  if parentRecording && PaperLean.nativeAvailable type then
-    tcProofMarkNested
   -- These are the options `findCachedResult?` below validates entries against, so a lookup is
   -- recorded with the answer that validation later compares.
   let base ← getOptionsUnrestricted
@@ -1614,24 +1344,10 @@ def synthInstanceCore? (type : Expr) (maxResultSize? : Option Nat := none) : Met
       return result?
     | none =>
       trace[Meta.synthInstance.cache] "new: {type}"
-      let canPersist := kind matches .noMVars &&
-        (norm?.isSome || (cacheKey.localInsts.isEmpty && !cacheKey.type.hasFVar))
-      let crossOn ← if canPersist then tcCrossCmdEnabled (← getOptionsUnrestricted) else pure false
-      let (abstResult?, proof?) ←
-        if crossOn then
-          tcProofPush {}
-          let res ← try
-            runSearch
-          catch ex =>
-            let _ ← tcProofPop
-            throw ex
-          let p? ← tcProofPop
-          pure (res, p?)
-        else
-          pure (← runSearch, none)
+      let abstResult? ← runSearch
       let result? ← applyAbstractResult? type abstResult?
       trace[Meta.synthInstance] "result {result?}"
-      cacheResult cacheKey rawKey norm? ((← getThe Core.State).recordedDeps) kind abstResult? result? proof?
+      cacheResult cacheKey rawKey norm? ((← getThe Core.State).recordedDeps) kind abstResult? result?
       return result?
   finally
     -- Restore the enclosing accumulator, merging this query's dependencies into it.
@@ -1711,5 +1427,708 @@ builtin_initialize
   registerTraceClass `Meta.synthInstance.unusedArgs
   registerTraceClass `Meta.synthInstance.newAnswer
   registerTraceClass `Meta.synthInstance.cache
+
+
+register_builtin_option paperlean.tcCrossCmdCache : Bool := {
+  defValue := true
+  descr := "PaperLean: preserve persistent typeclass cache entries across unrelated instance changes using fine-grained DiscrTree root-trie proofs (override with PAPERLEAN_TC_CROSS_CMD_CACHE=0/1)"
+}
+
+private unsafe def sameObjUnsafe {α : Type u} (a b : @& α) : Bool := ptrEq a b
+
+@[implemented_by sameObjUnsafe]
+private opaque sameObj {α : Type u} (a b : @& α) : Bool
+
+private def optPtrEq {α : Type u} (a b : Option α) : Bool :=
+  match a, b with
+  | none, none => true
+  | some x, some y => sameObj x y
+  | _, _ => false
+
+private structure InstanceReadProof where
+  wholeTree : Bool := false
+  rootTries : Array (DiscrTree.Key × Option (DiscrTree.Trie InstanceEntry)) := #[]
+  starTrie? : Option (DiscrTree.Trie InstanceEntry) := none
+  erased    : PHashSet Name := {}
+  hasReads  : Bool := false
+  deriving Inhabited
+
+@[extern "lean_paperlean_tc_cross_cmd_env"]
+private opaque tcCrossCmdEnvOverride : BaseIO UInt8
+
+@[extern "lean_paperlean_tc_proof_active"]
+private opaque tcProofActive : BaseIO Bool
+
+@[extern "lean_paperlean_tc_proof_push"]
+private opaque tcProofPush (init : InstanceReadProof) : BaseIO Unit
+
+@[extern "lean_paperlean_tc_proof_mark_nested"]
+private opaque tcProofMarkNested : BaseIO Unit
+
+@[extern "lean_paperlean_tc_proof_take"]
+private opaque tcProofTake : BaseIO (Option InstanceReadProof)
+
+@[extern "lean_paperlean_tc_proof_put"]
+private opaque tcProofPut (p : InstanceReadProof) : BaseIO Unit
+
+@[extern "lean_paperlean_tc_proof_pop"]
+private opaque tcProofPop : BaseIO (Option InstanceReadProof)
+
+private def tcCrossCmdEnabled (opts : Options) : BaseIO Bool := do
+  if !PaperLean.nativeAvailable opts || opts.hasTrace then return false
+  match ← tcCrossCmdEnvOverride with
+  | 0 => return false
+  | 1 => return true
+  | _ => return paperlean.tcCrossCmdCache.get opts
+
+namespace PaperLeanSynth
+
+open SynthInstance
+
+private structure InstancePL where
+  val : Expr
+  synthOrder : Array Nat
+  lvlDecls : Array (LMVarId × Nat) := #[]
+  deriving Inhabited
+
+private structure GeneratorNodePL where
+  mvar            : Expr
+  key             : Expr
+  mctx            : MetavarContext
+  instances       : Array InstancePL
+  currInstanceIdx : Nat
+  typeHasMVars    : Bool
+  deriving Inhabited
+
+private structure StatePL where
+  result?        : Option AbstractMVarsResult    := none
+  generatorStack : Array GeneratorNodePL         := #[]
+  resumeStack    : Array (ConsumerNode × Answer) := #[]
+  tableEntries   : Std.HashMap Expr TableEntry   := {}
+
+private abbrev SynthMPL := ReaderT SynthInstance.Context $ StateRefT StatePL MetaM
+
+private instance : Inhabited (SynthMPL α) where
+  default := fun _ _ => default
+
+private def checkSystemPL : SynthMPL Unit := do
+  Core.checkInterrupted
+  Core.checkMaxHeartbeatsCore "typeclass" `synthInstance.maxHeartbeats (← read).maxHeartbeats
+
+private def getInstancesCorePL (type : Expr) (lazyLevels : Bool) : MetaM (Array InstancePL) := do
+  let localInstances ← getLocalInstances
+  forallTelescopeReducing type fun _ type => do
+    let className? ← isClass? type
+    match className? with
+    | none   => throwError "type class instance expected{indentExpr type}"
+    | some className =>
+      let globalInstances ← getGlobalInstancesIndex
+      let recActive ← if PaperLean.nativeAvailable type then tcProofActive else pure false
+      let result ←
+        if recActive then
+          let uRes ← globalInstances.getUnifyWithProof type
+          let hbProof ← IO.getNumHeartbeats
+          if let some p ← tcProofTake then
+            let mut p := p
+            if !p.wholeTree then
+              if uRes.rootKey == .star then
+                p := { p with wholeTree := true }
+              else
+                let erasedInstances ← getErasedInstances
+                if p.hasReads then
+                  if !optPtrEq uRes.starTrie? p.starTrie? || !sameObj erasedInstances p.erased then
+                    p := { p with wholeTree := true }
+                else
+                  p := { p with hasReads := true, starTrie? := uRes.starTrie?, erased := erasedInstances }
+                if !p.wholeTree then
+                  if !p.rootTries.any (·.1 == uRes.rootKey) then
+                    if p.rootTries.size >= 64 then
+                      p := { p with wholeTree := true }
+                    else
+                      p := { p with rootTries := p.rootTries.push (uRes.rootKey, uRes.rootTrie?) }
+            tcProofPut p
+          IO.setNumHeartbeats hbProof
+          pure uRes.result
+        else
+          globalInstances.getUnify type
+      let result := result.insertionSort fun e₁ e₂ => e₁.priority < e₂.priority
+      let erasedInstances ← getErasedInstances
+      let env ← getEnv
+      let mut result ← result.filterMapM fun e =>
+        match e.val with
+        | .const constName us =>
+          if erasedInstances.contains constName then
+            return none
+          else if env.isExporting && !env.contains constName then do
+            if recActive then tcProofMarkNested
+            return none
+          else if !lazyLevels then
+            return some {
+              val := e.val.updateConst! (← us.mapM (fun _ => mkFreshLevelMVar))
+              synthOrder := e.synthOrder
+            }
+          else do
+            let heartbeats ← IO.getNumHeartbeats
+            let mut lvls : Array Level := #[]
+            let mut decls : Array (LMVarId × Nat) := #[]
+            for _ in us do
+              let mvarId ← mkFreshLMVarId
+              let mctx ← getMCtx
+              decls := decls.push (mvarId, mctx.lmvarCounter)
+              setMCtx { mctx with lmvarCounter := mctx.lmvarCounter + 1 }
+              lvls := lvls.push (mkLevelMVar mvarId)
+            let inst : InstancePL := {
+              val := e.val.updateConst! lvls.toList
+              synthOrder := e.synthOrder
+              lvlDecls := decls
+            }
+            IO.setNumHeartbeats heartbeats
+            return some inst
+        | _ => panic! "global instance is not a constant"
+      for linst in localInstances do
+        if linst.className == className then
+          let synthOrder ← forallTelescopeReducing (← inferType linst.fvar) fun xs _ => do
+            if xs.isEmpty then return #[]
+            let mut order := #[]
+            for i in *...xs.size, x in xs do
+              if (← getFVarLocalDecl x).binderInfo == .instImplicit then
+                order := order.push i
+            return order
+          result := result.push { val := linst.fvar, synthOrder }
+      trace[Meta.synthInstance.instances] result.map (·.val)
+      return result
+
+private def mkGeneratorNodePL? (key mvar : Expr) : MetaM (Option GeneratorNodePL) := do
+  let mvarType  ← inferType mvar
+  let mvarType  ← instantiateMVars mvarType
+  let lazyLevels := !(← isTracingEnabledFor `Meta.synthInstance.instances)
+  let instances ← getInstancesCorePL mvarType lazyLevels
+  if instances.isEmpty then
+    return none
+  else
+    let mctx ← getMCtx
+    return some {
+      mvar, key, mctx, instances
+      typeHasMVars := mvarType.hasMVar
+      currInstanceIdx := instances.size
+    }
+
+private def newSubgoalPL (mctx : MetavarContext) (key : Expr) (mvar : Expr) (waiter : Waiter) : SynthMPL Unit :=
+  withMCtx mctx do withTraceNode' `Meta.synthInstance do
+    match (← mkGeneratorNodePL? key mvar) with
+    | none      => pure ((), m!"no instances for {key}")
+    | some node =>
+      let entry : TableEntry := { waiters := #[waiter] }
+      modify fun s =>
+       { s with
+         generatorStack := s.generatorStack.push node
+         tableEntries   := s.tableEntries.insert key entry }
+      pure ((), m!"new goal {key}")
+
+private def findEntryPL? (key : Expr) : SynthMPL (Option TableEntry) := do
+  return (← get).tableEntries[key]?
+
+private def getEntryPL (key : Expr) : SynthMPL TableEntry := do
+  match (← findEntryPL? key) with
+  | none       => panic! "invalid key at synthInstance"
+  | some entry => pure entry
+
+private def mkTableKeyForPL (mctx : MetavarContext) (mvar : Expr) : SynthMPL Expr :=
+  withMCtx mctx do
+    let mvarType ← inferType mvar
+    let mvarType ← instantiateMVars mvarType
+    mkTableKey mvarType
+
+private def getSubgoalsPL (lctx : LocalContext) (localInsts : LocalInstances) (xs : Array Expr) (inst : InstancePL) : MetaM SubgoalsResult := do
+  let mut instVal := inst.val
+  let mut instType ← inferType instVal
+  let mut mvars := #[]
+  let mut subst := #[]
+  repeat do
+    if let .forallE _ d b _ := instType then
+      let d := d.instantiateRev subst
+      let mvar ← mkFreshExprMVarAt lctx localInsts (← mkForallFVars xs d)
+      subst := subst.push (mkAppN mvar xs)
+      instVal := mkApp instVal (mkAppN mvar xs)
+      instType := b
+      mvars := mvars.push mvar
+    else
+      instType ← whnf (instType.instantiateRev subst)
+      instVal := instVal.instantiateRev subst
+      subst := #[]
+      unless instType.isForall do break
+  return {
+    instVal := instVal.instantiateRev subst
+    instTypeBody := instType.instantiateRev subst
+    subgoals := inst.synthOrder.map (mvars[·]!) |>.toList
+  }
+
+private def tryResolvePL (mvar : Expr) (inst : InstancePL) : MetaM (Option (MetavarContext × List Expr)) := do
+  unless inst.lvlDecls.isEmpty do
+    let heartbeats ← IO.getNumHeartbeats
+    modifyMCtx fun mctx => inst.lvlDecls.foldl (init := mctx) fun mctx (mvarId, index) =>
+      { mctx with lDecls := mctx.lDecls.insert mvarId { depth := mctx.depth, index } }
+    IO.setNumHeartbeats heartbeats
+  if (← isDiagnosticsEnabled) then
+    if let .const declName _ := inst.val.getAppFn then
+      recordInstance declName
+  let mvarType   ← inferType mvar
+  let lctx       ← getLCtx
+  let localInsts ← getLocalInstances
+  forallTelescopeReducing mvarType fun xs mvarTypeBody => do
+    let { subgoals, instVal, instTypeBody } ← getSubgoalsPL lctx localInsts xs inst
+    subgoals.forM fun subgoal => subgoal.mvarId!.markInstanceTyped
+    withTraceNode `Meta.synthInstance.tryResolve (fun _ => do withMCtx (← getMCtx) do
+        return m!"{← instantiateMVars mvarTypeBody} ≟ {← instantiateMVars instTypeBody}") do
+    if (← isDefEq mvarTypeBody instTypeBody) then
+      let instVal ← mkLambdaFVars xs instVal (etaReduce := true)
+      if !(← instantiateMVars mvarTypeBody).hasExprMVar then
+        mvar.mvarId!.assign instVal
+      else
+        unless (← isDefEq mvar instVal) do return none
+      return some ((← getMCtx), subgoals)
+    return none
+
+private def tryAnswerPL (mctx : MetavarContext) (mvar : Expr) (answer : Answer) : SynthMPL (Option MetavarContext) :=
+  withMCtx mctx do
+    let (_, _, val) ← openAbstractMVarsResult answer.result
+    if (← isDefEq mvar val) then
+      return some (← getMCtx)
+    else
+      return none
+
+private def wakeUpPL (answer : Answer) : Waiter → SynthMPL Unit
+  | .root => do
+    if answer.result.numMVars == 0 then
+      modify fun s => { s with result? := answer.result }
+    else
+      let (_, _, answerExpr) ← openAbstractMVarsResult answer.result
+      trace[Meta.synthInstance] "skip answer containing metavariables {answerExpr}"
+  | .consumerNode cNode =>
+    modify fun s => { s with resumeStack := s.resumeStack.push (cNode, answer) }
+
+private def addAnswerPL (cNode : ConsumerNode) : SynthMPL Unit := do
+  withMCtx cNode.mctx do
+  if cNode.size ≥ (← read).maxResultSize then
+    trace[Meta.synthInstance.answer] "{crossEmoji} {← instantiateMVars (← inferType cNode.mvar)}{Format.line}(size: {cNode.size} ≥ {(← read).maxResultSize})"
+  else
+    withTraceNode `Meta.synthInstance.answer
+      (fun _ => return m!"{← instantiateMVars (← inferType cNode.mvar)}") do
+    let answer ← mkAnswer cNode
+    let key := cNode.key
+    let { waiters, answers } ← getEntryPL key
+    if isNewAnswer answers answer then
+      let newEntry := { waiters, answers := answers.push answer }
+      modify fun s => { s with tableEntries := s.tableEntries.insert key newEntry }
+      waiters.forM (wakeUpPL answer)
+
+private def consumePL (cNode : ConsumerNode) : SynthMPL Unit := do
+  let cNode := { cNode with
+    subgoals := ← withMCtx cNode.mctx do
+      cNode.subgoals.filterM (not <$> ·.mvarId!.isAssigned)
+  }
+  match cNode.subgoals with
+  | []      => addAnswerPL cNode
+  | mvar::_ =>
+     let waiter := Waiter.consumerNode cNode
+     let key ← mkTableKeyForPL cNode.mctx mvar
+     let entry? ← findEntryPL? key
+     match entry? with
+     | none       =>
+       match (← removeUnusedArguments? cNode.mctx mvar) with
+       | none => newSubgoalPL cNode.mctx key mvar waiter
+       | some (mvarType', transformer) =>
+         let key' ← withMCtx cNode.mctx <| mkTableKey mvarType'
+         match (← findEntryPL? key') with
+         | none =>
+           let (mctx', mvar') ← withMCtx cNode.mctx do
+             let mvar' ← mkFreshExprMVar mvarType'
+             return (← getMCtx, mvar')
+           newSubgoalPL mctx' key' mvar' (Waiter.consumerNode { cNode with mctx := mctx', subgoals := mvar'::cNode.subgoals })
+         | some entry' =>
+           let answers' ← entry'.answers.mapM fun a => withMCtx cNode.mctx do
+             let trAnswr := Expr.betaRev transformer #[← instantiateMVars a.result.expr]
+             let trAnswrType ← inferType trAnswr
+             pure { a with result.expr := trAnswr, resultType := trAnswrType }
+           modify fun s =>
+             { s with
+               resumeStack  := answers'.foldl (fun s answer => s.push (cNode, answer)) s.resumeStack,
+               tableEntries := s.tableEntries.insert key' { entry' with waiters := entry'.waiters.push waiter } }
+     | some entry => modify fun s =>
+       { s with
+         resumeStack  := entry.answers.foldl (fun s answer => s.push (cNode, answer)) s.resumeStack,
+         tableEntries := s.tableEntries.insert key { entry with waiters := entry.waiters.push waiter } }
+
+private def getTopPL : SynthMPL GeneratorNodePL :=
+  return (← get).generatorStack.back!
+
+@[inline] private def modifyTopPL (f : GeneratorNodePL → GeneratorNodePL) : SynthMPL Unit :=
+  modify fun s => { s with generatorStack := s.generatorStack.modify (s.generatorStack.size - 1) f }
+
+private def generatePL : SynthMPL Unit := do
+  let gNode ← getTopPL
+  if gNode.currInstanceIdx == 0  then
+    modify fun s => { s with generatorStack := s.generatorStack.pop }
+  else
+    let key  := gNode.key
+    let idx  := gNode.currInstanceIdx - 1
+    let inst := gNode.instances[idx]!
+    let mctx := gNode.mctx
+    let mvar := gNode.mvar
+    if (← getRecordedOption backward.synthInstance.canonInstances) then
+      unless gNode.typeHasMVars do
+        if let some entry := (← get).tableEntries[key]? then
+          if entry.answers.any fun answer => answer.result.numMVars == 0 then
+            modify fun s => { s with generatorStack := s.generatorStack.pop }
+            return
+    discard do withMCtx mctx do
+      withTraceNode `Meta.synthInstance.apply
+        (fun _ => return m!"apply {inst.val} to {← instantiateMVars (← inferType mvar)}") do
+      modifyTopPL fun gNode => { gNode with currInstanceIdx := idx }
+      if let some (mctx, subgoals) ← tryResolvePL mvar inst then
+        consumePL { key, mvar, subgoals, mctx, size := 0 }
+        return some ()
+      return none
+
+private def getNextToResumePL : SynthMPL (ConsumerNode × Answer) := do
+  let r := (← get).resumeStack.back!
+  modify fun s => { s with resumeStack := s.resumeStack.pop }
+  return r
+
+private def resumePL : SynthMPL Unit := do
+  let (cNode, answer) ← getNextToResumePL
+  match cNode.subgoals with
+  | []         => panic! "resume found no remaining subgoals"
+  | mvar::rest =>
+    match (← tryAnswerPL cNode.mctx mvar answer) with
+    | none      => return ()
+    | some mctx =>
+      withMCtx mctx do
+      let goal    ← inferType cNode.mvar
+      let subgoal ← inferType mvar
+      withTraceNode `Meta.synthInstance.resume
+        (fun _ => withMCtx cNode.mctx do
+          return m!"propagating {← instantiateMVars answer.resultType} to subgoal {← instantiateMVars subgoal} of {← instantiateMVars goal}") do
+      trace[Meta.synthInstance.resume] "size: {cNode.size + answer.size}"
+      consumePL { key := cNode.key, mvar := cNode.mvar, subgoals := rest, mctx, size := cNode.size + answer.size }
+
+private def stepPL : SynthMPL Bool := do
+  checkSystemPL
+  let s ← get
+  if !s.resumeStack.isEmpty then
+    resumePL
+    return true
+  else if !s.generatorStack.isEmpty then
+    generatePL
+    return true
+  else
+    return false
+
+private partial def synthPL : SynthMPL (Option AbstractMVarsResult) := do
+  if (← stepPL) then
+    match (← get).result? with
+    | none        => synthPL
+    | some result => return result
+  else
+    return none
+
+private def mainPL (type : Expr) (maxResultSize : Nat) : MetaM (Option AbstractMVarsResult) :=
+  withCurrHeartbeats do
+     let mvar ← mkFreshExprMVar type
+     let key  ← mkTableKey type
+     let action : SynthMPL (Option AbstractMVarsResult) := do
+       newSubgoalPL (← getMCtx) key mvar Waiter.root
+       synthPL
+     let ctx : SynthInstance.Context := { maxResultSize, maxHeartbeats := getMaxHeartbeats (← getOptionsUnrestricted) }
+     tryCatchRuntimeEx
+       (action.run ctx |>.run' {})
+       fun ex =>
+         if ex.isRuntime then
+           throwError "failed to synthesize{indentExpr type}\n{ex.toMessageData}{useDiagnosticMsg}"
+         else
+           throw ex
+
+end PaperLeanSynth
+
+private def sameErasedSet (a b : PHashSet Name) : Bool :=
+  sameObj a b ||
+    (a.fold (fun ok n => ok && b.contains n) true &&
+     b.fold (fun ok n => ok && a.contains n) true)
+
+private def validInstanceReadProof (env : Environment) (proof : InstanceReadProof) : Bool :=
+  if proof.wholeTree then
+    false
+  else if !proof.hasReads then
+    true
+  else
+    let curInsts := instanceExtension.getState (genRecorded := true) env
+    optPtrEq (curInsts.discrTree.root.find? .star) proof.starTrie? &&
+    proof.rootTries.all (fun (rk, oldTrie?) =>
+      optPtrEq (curInsts.discrTree.root.find? rk) oldTrie?) &&
+    sameErasedSet curInsts.erased proof.erased
+
+private def validEnvDepsCrossCmd (env : Environment) (deps : RecordedDeps)
+    (proof : InstanceReadProof) : Bool :=
+  match instanceExtension.ext.toEnvExtension.genIdx? with
+  | none => false
+  | some instGenIdx =>
+    match deps.extGens.find? (·.1 == instGenIdx) with
+    | none => false
+    | some (_, oldInstGen) =>
+      let curInstGen := EnvExtension.getGenAt env instGenIdx
+      env.trackedGen >= deps.baseTrackedGen &&
+      curInstGen >= oldInstGen &&
+      (env.trackedGen - deps.baseTrackedGen) == (curInstGen - oldInstGen) &&
+      env.checkDeclChangeLog deps.baseChangeLogPos deps.baseConstGen &&
+      validInstanceReadProof env proof
+
+private def findProofFor (proofs : SynthInstanceProofMap) (key : SynthInstanceCacheKey)
+    (deps : RecordedDeps) : Option InstanceReadProof :=
+  (proofs.find? key).bind fun ps =>
+    (ps.find? fun (opts, base, _) => opts == deps.options && base == deps.base).map fun (_, _, raw) =>
+      unsafe unsafeCast raw
+
+private def insertProofFor (proofs : SynthInstanceProofMap) (key : SynthInstanceCacheKey)
+    (deps : RecordedDeps) (proof? : Option InstanceReadProof) : SynthInstanceProofMap :=
+  proofs.alter key fun ps? =>
+    let rest := (ps?.getD []).filter fun (opts, base, _) =>
+      opts != deps.options || base != deps.base
+    match proof? with
+    | some p => some ((deps.options, deps.base, unsafe unsafeCast p) :: rest)
+    | none   => if rest.isEmpty then none else some rest
+
+private def maxCrossCmdCacheEntries : Nat := 4096
+
+private def insertCacheEntryPL (key : SynthInstanceCacheKey) (entry : SynthInstanceCacheEntry)
+    (persist : Bool) (proof? : Option InstanceReadProof := none) : MetaM Unit := do
+  if persist then
+    let opts ← getOptionsUnrestricted
+    let crossOn ← tcCrossCmdEnabled opts
+    if crossOn then
+      let hb ← IO.getNumHeartbeats
+      modifyThe Core.State fun s =>
+        let (entries, proofs, gen, count) := s.env.synthCacheWithProofs
+        let (entries, proofs, count) :=
+          if gen != s.env.trackedGen && count >= maxCrossCmdCacheEntries then
+            ({}, {}, 0)
+          else
+            (entries, proofs, count)
+        let entries := entries.insertEntry key entry
+        let proofs := insertProofFor proofs key entry.deps proof?
+        { s with env := s.env.setSynthCacheWithProofs entries proofs (count + 1) }
+      IO.setNumHeartbeats hb
+    else
+      modifyThe Core.State fun s =>
+        { s with env := s.env.setSynthCache (s.env.synthCache.insertEntry key entry) }
+  modifyCache fun c => { c with synthInstance := c.synthInstance.insertEntry key entry }
+
+private def findCachedResultPL? (key : SynthInstanceCacheKey) : MetaM (Option SynthInstanceCacheEntry) := do
+  let opts ← getOptionsUnrestricted
+  let env ← getEnv
+  let find? (c : SynthInstanceCache) := c.find? key |>.bind fun entries =>
+    entries.find? fun e => validOptionAccesses opts e.deps && validEnvDeps env e.deps
+  let (entry, persistent, restampProof?, crossOn) ←
+    if let some entry := find? (← get).cache.synthInstance then
+      pure (entry, false, none, false)
+    else if !env.hasSynthCache then
+      return none
+    else do
+      let hbCheck ← IO.getNumHeartbeats
+      let crossOn ← tcCrossCmdEnabled opts
+      if crossOn then
+        let (entries, proofs, _, _) := env.synthCacheWithProofs
+        IO.setNumHeartbeats hbCheck
+        match entries.find? key with
+        | none => return none
+        | some es =>
+          if let some entry := es.find? fun e =>
+              e.deps.baseTrackedGen == env.trackedGen &&
+              validOptionAccesses opts e.deps && validEnvDeps env e.deps then
+            pure (entry, true, none, true)
+          else
+            let hb ← IO.getNumHeartbeats
+            let found? := es.findSome? fun e =>
+              if validOptionAccesses opts e.deps then
+                match findProofFor proofs key e.deps with
+                | some p =>
+                  if validEnvDepsCrossCmd env e.deps p then some (e, some p) else none
+                | none => none
+              else none
+            IO.setNumHeartbeats hb
+            match found? with
+            | some (entry, p?) => pure (entry, true, p?, true)
+            | none => return none
+      else do
+        IO.setNumHeartbeats hbCheck
+        if let some entry := find? env.synthCache then
+          pure (entry, true, none, false)
+        else
+          return none
+  if entry.deps.baseTrackedGen != env.trackedGen ||
+      entry.deps.baseChangeLogPos != env.declChangeLog.size then
+    if persistent then
+      if crossOn then
+        let hb ← IO.getNumHeartbeats
+        let extGens := match restampProof?, instanceExtension.ext.toEnvExtension.genIdx? with
+          | some _, some instGenIdx =>
+            let curInstGen := EnvExtension.getGenAt env instGenIdx
+            entry.deps.extGens.map fun (idx, g) =>
+              if idx == instGenIdx then (idx, curInstGen) else (idx, g)
+          | _, _ => entry.deps.extGens
+        let entry := { entry with deps := { entry.deps with
+          baseTrackedGen := env.trackedGen, baseChangeLogPos := env.declChangeLog.size, extGens } }
+        modifyThe Core.State fun s =>
+          let (entries, proofs, _, count) := s.env.synthCacheWithProofs
+          let entries := entries.insertEntry key entry
+          let proofs := match restampProof? with
+            | some p => insertProofFor proofs key entry.deps (some p)
+            | none   => proofs
+          { s with env := s.env.setSynthCacheWithProofs entries proofs count }
+        IO.setNumHeartbeats hb
+        return entry
+      else
+        let entry := { entry with deps := { entry.deps with
+          baseTrackedGen := env.trackedGen, baseChangeLogPos := env.declChangeLog.size } }
+        modifyThe Core.State fun s =>
+          { s with env := s.env.setSynthCache (s.env.synthCache.insertEntry key entry) }
+        return entry
+    else
+      let entry := { entry with deps := { entry.deps with
+        baseTrackedGen := env.trackedGen, baseChangeLogPos := env.declChangeLog.size } }
+      modifyCache fun c => { c with synthInstance := c.synthInstance.insertEntry key entry }
+      return entry
+  return entry
+
+private def cacheResultPL (cacheKey rawKey : SynthInstanceCacheKey) (norm? : Option SynthNorm.Context)
+    (log : RecordedDeps) (kind : PreprocessKind) (abstResult? : Option AbstractMVarsResult)
+    (result? : Option Expr) (proof? : Option InstanceReadProof := none) : MetaM Unit := do
+  let value? := cacheValue? kind abstResult? result?
+  let options := log.options.qsort Name.quickLt
+  let base := options.foldl (init := {}) fun acc n =>
+    match log.base.find? n with
+    | some v => acc.insert n v
+    | none   => acc
+  let deps := { log with options, base }
+  let closed : Option AbstractMVarsResult → Bool
+    | none => true
+    | some r => !r.expr.hasFVar
+  if let some c := norm? then
+    insertCacheEntryPL rawKey { deps, result? := value? } (persist := false)
+    let value? := value?.map fun r => { r with expr := r.expr.abstract c.idx2fvar }
+    unless value?.any (·.expr.hasFVar) do
+      insertCacheEntryPL cacheKey { deps, result? := value? } (closed value?) proof?
+  else
+    let persist := kind matches .noMVars && cacheKey.localInsts.isEmpty &&
+      !cacheKey.type.hasFVar && closed value?
+    insertCacheEntryPL cacheKey { deps, result? := value? } persist proof?
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_synth_instance_core]
+private def synthInstanceCorePaperLeanImpl (type : Expr) (maxResultSize? : Option Nat) : MetaM (Option Expr) := do
+  let maxResultSize ← match maxResultSize? with
+    | some n => pure n
+    | none   => getRecordedOption synthInstance.maxSize
+  let parentRecording := (← readThe Core.Context).isRecordingDeps
+  if parentRecording && PaperLean.nativeAvailable type then
+    tcProofMarkNested
+  let base ← getOptionsUnrestricted
+  let env ← getEnv
+  let parentDeps ← modifyGetThe Core.State fun s => (s.recordedDeps, { s with
+    recordedDeps := { base, baseTrackedGen := env.trackedGen,
+                      baseChangeLogPos := env.declChangeLog.size, baseConstGen := env.constGen }
+    env := env.markRecordingStart.setRecordingDeps true })
+  try
+  withTheReader Core.Context (fun ctx => { ctx with isRecordingDeps := true }) do
+  withTraceNode `Meta.synthInstance
+    (fun _ => return m!"{← instantiateMVars type}") do
+  withConfig (fun _ => synthInstanceConfig) do
+  withInTypeClassResolution do
+    let localInsts ← getLocalInstances
+    let type ← instantiateMVars type
+    let { type, cacheKeyType, kind } ← preprocess type
+    recordExtGenAccess instanceExtension.ext.toEnvExtension
+    let cacheKey := { localInsts, type := cacheKeyType, synthPendingDepth := (← read).synthPendingDepth,
+                      maxResultSize, optionFlags := (← getOptionFlags),
+                      tracing := (← isTracingEnabledFor `Meta.synthInstance),
+                      isExporting := (← getEnv).isExporting }
+    let rawKey : SynthInstanceCacheKey := cacheKey
+    let rawEntry? ← findCachedResultPL? rawKey
+    let norm? ← if rawEntry?.isSome || !(kind matches .noMVars) then pure none
+      else SynthNorm.normalizeContext? cacheKeyType localInsts
+    let cacheKey := match norm? with
+      | some c => { cacheKey with
+          localInsts := c.canonLocalInsts, type := c.normType, normFVarTypes := c.fvarTypes }
+      | none   => cacheKey
+    let runSearch : MetaM (Option AbstractMVarsResult) :=
+      withNewMCtxDepth (allowLevelAssignments := true) do
+        match kind with
+        | .noMVars => PaperLeanSynth.mainPL (← preprocessOutParam type) maxResultSize
+        | .mvarsNoOutputParams => PaperLeanSynth.mainPL type maxResultSize
+        | .mvarsOutputParams => PaperLeanSynth.mainPL (← preprocessOutParam type) maxResultSize
+    let checkHit (served? : Option AbstractMVarsResult) : MetaM Unit := do
+      unless debug.synthInstance.checkCacheHits.get (← getOptionsUnrestricted) do return
+      let heartbeats ← IO.getNumHeartbeats
+      let fresh? : Except String (Option AbstractMVarsResult) ← withoutModifyingState do
+        try .ok <$> withCurrHeartbeats do
+          let abstResult? ← withSetOption debug.synthInstance.checkCacheHits false runSearch
+          tryCatch (return cacheValue? kind abstResult? (← applyAbstractResult? type abstResult?)) fun ex =>
+            if ex matches .internal .. then return served? else throw ex
+        catch ex => pure <| .error s!"exception: {← ex.toMessageData.toString}"
+      IO.setNumHeartbeats heartbeats
+      let fmt : Option AbstractMVarsResult → String
+        | none => "none"
+        | some r => toString r.expr
+      let mismatch? := match fresh?, served? with
+        | .error e, _ => some e
+        | .ok none, none => none
+        | .ok (some a), some b =>
+          if a.numMVars == b.numMVars && a.paramNames == b.paramNames && a.expr == b.expr then none
+          else some (fmt (some a))
+        | .ok r, _ => some (fmt r)
+      if let some fresh := mismatch? then
+        panicCacheHitDiffers s!"type class resolution cache hit differs from recomputation for\n  \
+          {toString type}\ncached: {fmt served?}\nrecomputed: {fresh}\n\
+          a dependency of the entry was not recorded"
+    let entry? ← match norm? with
+      | none   => pure rawEntry?
+      | some c => (← findCachedResultPL? cacheKey).mapM fun entry => do
+        let entry := { entry with result? := entry.result?.map fun r =>
+          { r with expr := r.expr.instantiateRev c.idx2fvar } }
+        insertCacheEntryPL rawKey entry (persist := false)
+        return entry
+    match entry? with
+    | some entry =>
+      trace[Meta.synthInstance.cache] "cached: {type}"
+      if parentRecording then
+        modifyThe Core.State fun s => { s with recordedDeps := entry.deps.mergeInto s.recordedDeps }
+      checkHit entry.result?
+      let result? ← applyCachedAbstractResult? type entry.result?
+      trace[Meta.synthInstance] "result {result?} (cached)"
+      return result?
+    | none =>
+      trace[Meta.synthInstance.cache] "new: {type}"
+      let canPersist := kind matches .noMVars &&
+        (norm?.isSome || (cacheKey.localInsts.isEmpty && !cacheKey.type.hasFVar))
+      let crossOn ← if canPersist then tcCrossCmdEnabled (← getOptionsUnrestricted) else pure false
+      let (abstResult?, proof?) ←
+        if crossOn then
+          tcProofPush {}
+          let res ← try
+            runSearch
+          catch ex =>
+            let _ ← tcProofPop
+            throw ex
+          let p? ← tcProofPop
+          pure (res, p?)
+        else
+          pure (← runSearch, none)
+      let result? ← applyAbstractResult? type abstResult?
+      trace[Meta.synthInstance] "result {result?}"
+      cacheResultPL cacheKey rawKey norm? ((← getThe Core.State).recordedDeps) kind abstResult? result? proof?
+      return result?
+  finally
+    modifyThe Core.State fun s => { s with
+      env := s.env.setRecordingDeps parentRecording
+      recordedDeps := if parentRecording then s.recordedDeps.mergeInto parentDeps else parentDeps }
 
 end Lean.Meta

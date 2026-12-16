@@ -18,6 +18,7 @@ import Lean.Runtime
 import Lean.Compiler.LCNF.Internalize
 import Lean.Compiler.InitAttr
 import Init.Omega
+import Lean.PaperLean.Base
 import Init.While
 import Lean.Compiler.LCNF.SimpCase
 import Lean.Compiler.LCNF.PrettyPrinter
@@ -1171,10 +1172,19 @@ def main : EmitM Unit := do
   emitMainFnIfNeeded
   emitFileFooter
 
-public def emitCForDecls (modName : Name) (decls : Array Name) : CoreM String := do
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_emit_c_for_decls"]
+opaque emitCForDeclsPaperLeanOwned (modName : Name) (decls : Array Name) : CoreM String
+
+@[noinline] def emitCForDeclsPaperLean (modName : Name) (decls : @& Array Name)
+    (ctx : @& Core.Context) (s : @& IO.Ref Core.State) : EIO Exception String :=
+  emitCForDeclsPaperLeanOwned modName decls ctx s
+
+public def emitCForDecls (modName : Name) (decls : Array Name) : CoreM String :=
+  (PaperLean.nativePath modName).select (emitCForDeclsPaperLean modName decls) do
   let (localDecls, otherModuleDecls) ← collectUsedDecls decls
   let env ← getEnv
-  let indexMap := getImpureDeclIndices env (localDecls.map (·.name))
+  let indexMap := getImpureDeclIndices env decls
   let localDecls := localDecls.qsort fun l r => indexMap[l.name]! < indexMap[r.name]!
   let (_, { buf, .. }) ←
     main
@@ -1185,5 +1195,19 @@ public def emitCForDecls (modName : Name) (decls : Array Name) : CoreM String :=
 
 public def emitC (modName : Name) : CoreM String := do
   emitCForDecls modName (← getLocalImpureDecls)
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_emit_c_for_decls]
+def emitCForDeclsPaperLeanImpl (modName : Name) (decls : Array Name) : CoreM String := do
+  let (localDecls, otherModuleDecls) ← collectUsedDecls decls
+  let env ← getEnv
+  let indexMap := getImpureDeclIndices env (localDecls.map (·.name))
+  let localDecls := localDecls.qsort fun l r => indexMap[l.name]! < indexMap[r.name]!
+  let (_, { buf, .. }) ←
+    main
+      |>.run { localDecls, otherModuleDecls, modName }
+      |>.run {}
+      |>.run (phase := .impure)
+  return buf
 
 end Lean.Compiler.LCNF

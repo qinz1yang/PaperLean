@@ -59,14 +59,23 @@ private def collectDeps (fvars : Array Expr) (e : Expr) : Array Nat :=
   let deps := visit e #[]
   deps.qsort (fun i j => i < j)
 
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_update_has_fwd_deps"] private opaque updateHasFwdDepsPaperLeanOwned (pinfo : Array ParamInfo) (backDeps : Array Nat) : Array ParamInfo
+@[noinline] private def updateHasFwdDepsPaperLean (pinfo : Array ParamInfo) (backDeps : @& Array Nat) : Array ParamInfo := updateHasFwdDepsPaperLeanOwned pinfo backDeps
 /-- Update `hasFwdDeps` fields using new `backDeps` -/
 private def updateHasFwdDeps (pinfo : Array ParamInfo) (backDeps : Array Nat) : Array ParamInfo :=
-  backDeps.foldl (init := pinfo) fun infos i =>
-    if h : i < infos.size then
-      let info := infos[i]
-      if info.hasFwdDeps then infos else infos.set i { info with hasFwdDeps := true } h
+  (PaperLean.nativePath pinfo).select (updateHasFwdDepsPaperLean pinfo backDeps) <|
+    if backDeps.size == 0 then
+      pinfo
     else
-      infos
+      -- update hasFwdDeps fields
+      pinfo.mapIdx fun i info =>
+        if info.hasFwdDeps then
+          info
+        else if backDeps.contains i then
+          { info with hasFwdDeps := true }
+        else
+          info
 
 private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
   checkFunInfoCache fn maxArgs? do
@@ -93,16 +102,11 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
           ```
           Here, `Hashable` and `BEq` are classes, but implicit binders are used because the
           instances come from `OrdSet`'s parameters.
-
           However, we also require the binder to be non-explicit because structures extending
           classes use explicit binders for their constructor parameters:
-          ```
-          structure MyGroupTopology (α : Type) extends MyTopology α, IsContinuousMul α
-          -- Constructor type:
-          -- MyGroupTopology.mk (toMyTopology : MyTopology α) (toIsContinuousMul : IsContinuousMul α) : ...
-          ```
+          `structure MyGroupTopology (α : Type) extends MyTopology α, IsContinuousMul α`
+          (`MyGroupTopology.mk (toMyTopology : MyTopology α) (toIsContinuousMul : IsContinuousMul α)`).
           These explicit parameters should not be treated as instances for automation purposes.
-
           -/
           let isInstance := className?.isSome && !decl.binderInfo.isExplicit
           paramInfo := updateHasFwdDeps paramInfo backDeps
@@ -129,6 +133,37 @@ private def getFunInfoAux (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
         let resultDeps := collectDeps fvars type
         paramInfo := updateHasFwdDeps paramInfo resultDeps
         return { resultDeps, paramInfo }
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_get_fun_info_recorded"]
+private opaque getFunInfoRecordedOwned (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo
+
+@[noinline] private def getFunInfoRecorded (fn : Expr) (maxArgs? : @& Option Nat)
+    (mctx : @& Meta.Context) (ms : @& IO.Ref Meta.State)
+    (cctx : @& Core.Context) (cs : @& IO.Ref Core.State) : EIO Exception FunInfo :=
+  getFunInfoRecordedOwned fn maxArgs? mctx ms cctx cs
+
+-- PaperLean: (not inlined: its body calls PaperLean's code)
+@[noinline] def getFunInfo (fn : Expr) (maxArgs? : Option Nat := none) : MetaM FunInfo :=
+  (PaperLean.recordingPath fn).select (getFunInfoRecorded fn maxArgs?) (getFunInfoAux fn maxArgs?)
+
+-- PaperLean: (not inlined: its body calls PaperLean's code)
+@[noinline] def getFunInfoNArgs (fn : Expr) (nargs : Nat) : MetaM FunInfo :=
+  (PaperLean.recordingPath fn).select (getFunInfoRecorded fn (some nargs))
+    (getFunInfoAux fn (some nargs))
+
+def FunInfo.getArity (info : FunInfo) : Nat :=
+  info.paramInfo.size
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_update_has_fwd_deps]
+private def updateHasFwdDepsPaperLeanImpl (pinfo : Array ParamInfo) (backDeps : Array Nat) : Array ParamInfo :=
+  backDeps.foldl (init := pinfo) fun infos i =>
+    if h : i < infos.size then
+      let info := infos[i]
+      if info.hasFwdDeps then infos else infos.set i { info with hasFwdDeps := true } h
+    else
+      infos
 
 /-- PaperLean: `k`, `checkFunInfoCache fn maxArgs?`, with its lookup in the cache and its insertion
 recorded for this thread's recording (`PaperLean.noteCache`), counting no heartbeats for that. -/
@@ -161,13 +196,15 @@ private def realizationsEnabled (env : Environment) (c : Name) : BaseIO Bool := 
   PaperLean.setHeartbeats heartbeats
   return enabled
 
+set_option compiler.ignoreBorrowAnnotation true in
 /-- PaperLean: `getFunInfoAux`, recorded while this thread records environment accesses
 (`Lean.PaperLean.TCCache` repeats a search's operations on the cache when it reuses the search). A
 value that `checkFunInfoCache` realizes is computed from the realization context of the constant, not
 from the environment that the recording is about, and whether this thread computes it or finds it
 computed depends on timing; so it is not recorded. Before the realizations of the constant are
 enabled, the value is computed here, taking names from the caller's generator, and it is. -/
-private def getFunInfoRecorded (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
+@[export lean_paperlean_get_fun_info_recorded]
+private def getFunInfoRecordedImpl (fn : Expr) (maxArgs? : Option Nat) : MetaM FunInfo :=
   noteFunInfoCache fn maxArgs? do
     if let .const c ls := fn then
       unless ls.any (·.hasMVar) do
@@ -181,18 +218,6 @@ private def getFunInfoRecorded (fn : Expr) (maxArgs? : Option Nat) : MetaM FunIn
             PaperLean.envResume paused
             PaperLean.setHeartbeats heartbeats
     getFunInfoAux fn maxArgs?
-
--- PaperLean: (not inlined: its body calls PaperLean's code)
-@[noinline] def getFunInfo (fn : Expr) (maxArgs? : Option Nat := none) : MetaM FunInfo :=
-  (PaperLean.recordingPath fn).select (getFunInfoRecorded fn maxArgs?) (getFunInfoAux fn maxArgs?)
-
--- PaperLean: (not inlined: its body calls PaperLean's code)
-@[noinline] def getFunInfoNArgs (fn : Expr) (nargs : Nat) : MetaM FunInfo :=
-  (PaperLean.recordingPath fn).select (getFunInfoRecorded fn (some nargs))
-    (getFunInfoAux fn (some nargs))
-
-def FunInfo.getArity (info : FunInfo) : Nat :=
-  info.paramInfo.size
 
 end Lean.Meta
 -- Modified by PaperLean.

@@ -580,6 +580,50 @@ def getMatchLiberal (d : DiscrTree α) (e : Expr) : MetaM (Array α × Nat) := d
     | .star  => return (result, numArgs)
     | _      => return (getAllValuesForKey d k result, numArgs)
 
+partial def getUnify (d : DiscrTree α) (e : Expr) : MetaM (Array α) :=
+  withReducible do
+    let (k, args) ← getUnifyKeyArgs e (root := true)
+    match k with
+    | .star => d.root.foldlM (init := #[]) fun result k c => process k.arity #[] c result
+    | _ =>
+      let result := getStarResult d
+      match d.root.find? k with
+      | none   => return result
+      | some c => process 0 args c result
+where
+  process (skip : Nat) (todo : Array Expr) (c : Trie α) (result : Array α) : MetaM (Array α) := do
+    match skip, c with
+    | skip+1, .chain key child =>
+      process (skip + key.arity) todo child result
+    | skip+1, .node _  cs =>
+      if cs.isEmpty then
+        return result
+      else
+        cs.foldlM (init := result) fun result ⟨k, c⟩ => process (skip + k.arity) todo c result
+    | 0, _ =>
+      if todo.isEmpty then
+        return result ++ c.nodeValues
+      let cs := c.nodeChildren
+      if cs.isEmpty then
+        return result
+      else
+        let e     := todo.back!
+        let todo  := todo.pop
+        let (k, args) ← getUnifyKeyArgs e (root := false)
+        let visitStar (result : Array α) : MetaM (Array α) :=
+          let first := cs[0]!
+          if first.1 == .star then
+            process 0 todo first.2 result
+          else
+            return result
+        let visitNonStar (k : Key) (args : Array Expr) (result : Array α) : MetaM (Array α) :=
+          match findKey cs k with
+          | none   => return result
+          | some c => process 0 (todo ++ args) c.2 result
+        match k with
+        | .star  => cs.foldlM (init := result) fun result ⟨k, c⟩ => process k.arity todo c result
+        | _      => visitNonStar k args (← visitStar result)
+
 private partial def getUnifyProcess (skip : Nat) (todo : Array Expr) (c : Trie α)
     (result : Array α) : MetaM (Array α) := do
   match skip, c with
@@ -613,17 +657,6 @@ private partial def getUnifyProcess (skip : Nat) (todo : Array Expr) (c : Trie �
       match k with
       | .star  => cs.foldlM (init := result) fun result ⟨k, c⟩ => getUnifyProcess k.arity todo c result
       | _      => visitNonStar k args (← visitStar result)
-
-partial def getUnify (d : DiscrTree α) (e : Expr) : MetaM (Array α) :=
-  withReducible do
-    let (k, args) ← getUnifyKeyArgs e (root := true)
-    match k with
-    | .star => d.root.foldlM (init := #[]) fun result k c => getUnifyProcess k.arity #[] c result
-    | _ =>
-      let result := getStarResult d
-      match d.root.find? k with
-      | none   => return result
-      | some c => getUnifyProcess 0 args c result
 
 /-- PaperLean 16(b): result of `getUnifyWithProof`, returning the matched entries together with the
 root key and root/star trie nodes already looked up by `getUnify`. -/

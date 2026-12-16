@@ -12,6 +12,11 @@ else
   export LEAN_CC=${CMAKE_C_COMPILER_LAUNCHER} ${CMAKE_C_COMPILER}
 endif
 export LEAN_ABORT_ON_PANIC=1
+# PaperLean: keep shipped-library elaboration name-generator state identical to official Lean
+# so compiler passes that depend on FVarId hashing (such as JoinPointContextExtender) preserve
+# exact upstream parameter and capture ordering across all shipped Init/Std/Lean/Lake modules.
+export PAPERLEAN_TC_CROSS_CMD_CACHE=0
+export PAPERLEAN_DEFEQ_CACHE=0
 
 # Short aliases for verbose CMake variables
 OUTLIB   := ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}

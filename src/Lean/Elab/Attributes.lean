@@ -28,6 +28,15 @@ instance : ToFormat Attribute where
      | AttributeKind.scoped => "scoped "
    Format.bracket "@[" f!"{kindStr}{attr.name}{toString attr.stx}" "]"
 
+-- PaperLean: a recording of environment accesses does not record the read of the current
+-- namespace (`Lean.PaperLean.EnvDeps`). Kept out of `toAttributeKind` so its closed-term
+-- numbering (`_closed_5`) stays identical to official Lean.
+@[noinline] private def noteScopedAttr (attrKindStx : Syntax) : AttributeKind :=
+  if PaperLean.envRecording attrKindStx then
+    PaperLean.envMarkUnusable "a scoped attribute" AttributeKind.scoped
+  else
+    AttributeKind.scoped
+
 /--
   ```
   attrKind := leading_parser optional («scoped» <|> «local»)
@@ -40,11 +49,7 @@ instance : ToFormat Attribute where
   else if attrKindStx[0][0].getKind == ``Lean.Parser.Term.scoped then
     if (← Macro.getCurrNamespace).isAnonymous then
       throw <| Macro.Exception.error (← getRef) "Scoped attributes must be used inside namespaces"
-    -- PaperLean: a recording of environment accesses does not record the read of the current
-    -- namespace (`Lean.PaperLean.EnvDeps`)
-    if PaperLean.envRecording attrKindStx then
-      return PaperLean.envMarkUnusable "a scoped attribute" AttributeKind.scoped
-    return AttributeKind.scoped
+    return noteScopedAttr attrKindStx
   else
     return AttributeKind.local
 

@@ -84,91 +84,40 @@ def Package.fetchOptBuildCacheCore (self : Package) : FetchM (Job Bool) := do
 public def Package.optBuildCacheFacetConfig : PackageFacetConfig optBuildCacheFacet :=
   mkFacetJobConfig (·.fetchOptBuildCacheCore)
 
-/- Best-effort cleanup: a failed removal of optional cache state must not abort
-the build. -/
-def bestEffort (act : IO Unit) : IO Unit :=
-  try act catch _ => pure ()
+set_option genSizeOf false in
+set_option genInjectivity false in
+inductive PkgCacheHookPath where
+  | upstream
+  | hook
 
-/- Marker written before a build archive is unpacked and removed only after the
-unpack completes.  It is outside the build directory so `lake pack` cannot
-capture it. -/
-def Package.cacheUnpackPendingFile (self : Package) : FilePath :=
-  FilePath.join self.lakeDir (FilePath.mk "build-cache-unpack.pending")
+@[extern "lean_paperlean_always_hook"]
+opaque pkgCacheHookPath {α : Type u} (x : @& α) : PkgCacheHookPath := .upstream
 
-/- Staging directory used while unpacking, next to (not inside) the build
-directory so a partial extraction is never mistaken for a build. -/
-def Package.cacheUnpackStagingDir (self : Package) : FilePath :=
-  self.buildDir.withFileName <|
-    (self.buildDir.fileName.getD "build") ++ ".unpack"
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_pkg_maybe_fetch_build_cache"]
+opaque maybeFetchBuildCachePaperLeanOwned (self : Package) : FetchM (Job Bool)
 
-/- Moves `dir` aside to the first unused `<dir>.partial-<n>` next to it; `false` if that fails. A
-directory whose contents cannot be removed (e.g. a subdirectory without write permission) can still be
-renamed within its parent. -/
-def quarantineDir (dir : FilePath) : IO Bool := do
-  let base := dir.fileName.getD "build"
-  for n in [1:101] do
-    let dest := dir.withFileName s!"{base}.partial-{n}"
-    unless ← dest.pathExists do
-      try
-        IO.FS.rename dir dest
-        return true
-      catch _ =>
-        return false
-  return false
-
-/- Discards what a failed or interrupted build-cache unpack may have left before the package is built
-from source: its build and staging directories are removed or, if that fails, moved aside. Only once
-neither directory is left is the pending marker deleted. Otherwise the marker stays, so that no later
-build takes the partial tree for a complete one, and the error says what to remove; the build must not
-go on to read it. `none` if all went well. -/
-def Package.discardPartialUnpack (self : Package) : IO (Option String) := do
-  let mut left : Array String := #[]
-  for dir in #[self.buildDir, self.cacheUnpackStagingDir] do
-    try
-      removeDirAllIfExists dir
-    catch e =>
-      unless ← quarantineDir dir do
-        left := left.push s!"'{dir}' ({e})"
-  unless left.isEmpty do
-    return some s!"the build cache of '{self.baseName}' was not unpacked completely, and its partial \
-      build files could not be removed or moved aside: {", ".intercalate left.toList}; remove them, \
-      then build again"
-  try
-    removeFileIfExists self.cacheUnpackPendingFile
-    return none
-  catch e =>
-    return some s!"could not remove '{self.cacheUnpackPendingFile}' after discarding the partial build \
-      cache of '{self.baseName}' ({e})"
+@[noinline] def maybeFetchBuildCachePaperLean (self : Package)
+    (fetch : @& IndexBuildFn RecBuildM) (pkg? : @& Option Package) (stack : CallStack BuildKey)
+    (store : @& IO.Ref BuildStore) (ctx : @& BuildContext) (log : Log) :
+    BaseIO (EResult Log.Pos Log (Job Bool)) :=
+  maybeFetchBuildCachePaperLeanOwned self fetch pkg? stack store ctx log
 
 /-- Tries to download the package's build cache (if configured). -/
-def Package.maybeFetchBuildCache (self : Package) : FetchM (Job Bool) := do
-  let pendingFile := self.cacheUnpackPendingFile
-  let stagingDir := self.cacheUnpackStagingDir
-  let attemptPending ← pendingFile.pathExists
-  let buildDirExists ← self.buildDir.pathExists
-  let shouldFetch :=
-    (← getTryCache) &&
-    -- A pending marker asks for a retry even when the build directory exists:
-    -- the previous unpack did not complete.  An existing directory without a
-    -- marker is still never clobbered automatically.
-    (attemptPending || !buildDirExists) &&
-    (self.preferReleaseBuild || -- GitHub release
-      ((self.scope == "leanprover" || self.scope == "leanprover-community")
-        && !(← getElanToolchain).isEmpty)) -- Reservoir
-  if shouldFetch then
-    if attemptPending then
-      -- A previous attempt left a staging tree; the build tree itself may also
-      -- be partial.  `fetchBuildArchive` removes the stale archive/trace and
-      -- extracts only after a successful download.
-      bestEffort (removeDirAllIfExists stagingDir)
-    self.optBuildCache.fetch
-  else
-    if attemptPending then
-      -- No cache will be fetched (`--no-cache`, or the package is ineligible),
-      -- so the fallback source build must not trust a partially unpacked tree.
-      if let some msg ← self.discardPartialUnpack then
-        error msg
-    return pure true
+def Package.maybeFetchBuildCache (self : Package) : FetchM (Job Bool) :=
+  match pkgCacheHookPath self with
+  | .upstream => do
+    let shouldFetch :=
+      (← getTryCache) &&
+      !(← self.buildDir.pathExists) && -- do not automatically clobber prebuilt artifacts
+      (self.preferReleaseBuild || -- GitHub release
+        ((self.scope == "leanprover" || self.scope == "leanprover-community")
+          && !(← getElanToolchain).isEmpty)) -- Reservoir
+    if shouldFetch then
+      self.optBuildCache.fetch
+    else
+      return pure true
+  | .hook => maybeFetchBuildCachePaperLean self
 
 @[inline]
 def Package.optFacetDetails (self : Package) (facet : Name) : JobM String := do
@@ -177,25 +126,33 @@ def Package.optFacetDetails (self : Package) (facet : Name) : JobM String := do
   else
     return " (run with '-v' for details)"
 
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_pkg_maybe_fetch_build_cache_warn"]
+opaque maybeFetchBuildCacheWithWarningPaperLeanOwned (self : Package) : FetchM (Job Unit)
+
+@[noinline] def maybeFetchBuildCacheWithWarningPaperLean (self : Package)
+    (fetch : @& IndexBuildFn RecBuildM) (pkg? : @& Option Package) (stack : CallStack BuildKey)
+    (store : @& IO.Ref BuildStore) (ctx : @& BuildContext) (log : Log) :
+    BaseIO (EResult Log.Pos Log (Job Unit)) :=
+  maybeFetchBuildCacheWithWarningPaperLeanOwned self fetch pkg? stack store ctx log
+
 /--
 Tries to download and unpack the package's cached build archive
 (e.g., from Reservoir or GitHub). Prints a warning on failure.
 -/
-def Package.maybeFetchBuildCacheWithWarning (self : Package) := do
-  let job ← self.maybeFetchBuildCache
-  job.mapM fun success => do
-    unless success do
-      -- The retry (or the first attempt) failed after a marker was written.
-      -- Do not let the fallback source build trust the possibly partial tree.
-      if (← self.cacheUnpackPendingFile.pathExists) then
-        if let some msg ← self.discardPartialUnpack then
-          error msg
-      if self.preferReleaseBuild then
-        let details ← self.optFacetDetails optGitHubReleaseFacet
-        logWarning s!"building from source; failed to fetch GitHub release{details}"
-      else
-        let details ← self.optFacetDetails optReservoirBarrelFacet
-        logVerbose s!"building from source; failed to fetch Reservoir build{details}"
+def Package.maybeFetchBuildCacheWithWarning (self : Package) : FetchM (Job Unit) :=
+  match pkgCacheHookPath self with
+  | .upstream => do
+    let job ← self.maybeFetchBuildCache
+    job.mapM fun success => do
+      unless success do
+        if self.preferReleaseBuild then
+          let details ← self.optFacetDetails optGitHubReleaseFacet
+          logWarning s!"building from source; failed to fetch GitHub release{details}"
+        else
+          let details ← self.optFacetDetails optReservoirBarrelFacet
+          logVerbose s!"building from source; failed to fetch Reservoir build{details}"
+  | .hook => maybeFetchBuildCacheWithWarningPaperLean self
 
 /--
 Build the `extraDepTargets` for the package.
@@ -242,54 +199,36 @@ def Package.getReleaseUrl (self : Package) : JobM String := do
       error s!"no release tag found for revision{rev}"
   return s!"{repoUrl}/releases/download/{tag}/{self.buildArchive}"
 
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_pkg_fetch_build_archive"]
+opaque fetchBuildArchivePaperLeanOwned
+  (self : Package) (url : String) (archiveFile : FilePath)
+  (headers : Array String)
+: JobM PUnit
+
+@[noinline] def fetchBuildArchivePaperLean
+  (self : @& Package) (url : String) (archiveFile : @& FilePath)
+  (headers : @& Array String)
+  (fetch : @& IndexBuildFn RecBuildM) (pkg? : @& Option Package) (stack : CallStack BuildKey)
+  (store : @& IO.Ref BuildStore) (ctx : @& BuildContext) (st : JobState) :
+  BaseIO (EResult Log.Pos JobState PUnit) :=
+  fetchBuildArchivePaperLeanOwned self url archiveFile headers fetch pkg? stack store ctx st
+
 /-- Tries to download and unpack a build archive for the package from a URL. -/
 def Package.fetchBuildArchive
   (self : Package) (url : String) (archiveFile : FilePath)
   (headers : Array String := #[])
-: JobM PUnit := do
-  let depTrace := Hash.ofString url
-  let traceFile := archiveFile.addExtension "trace"
-  let pendingFile := self.cacheUnpackPendingFile
-  let stagingDir := self.cacheUnpackStagingDir
-  let pendingBefore ← pendingFile.pathExists
-  if pendingBefore then
-    -- A previous unpack did not complete.  Its staging tree and the archive it
-    -- may have failed on are not reusable.  Keep the old build tree: a
-    -- successful extraction overlays it, and a failed one is removed by the
-    -- caller before falling back to source.
-    bestEffort (removeDirAllIfExists stagingDir)
-    bestEffort (removeFileIfExists traceFile)
-    bestEffort (removeFileIfExists archiveFile)
-  let upToDate ← buildUnlessUpToDate? (action := .fetch) archiveFile depTrace traceFile do
-    download url archiveFile headers
-  let buildDirExists ← self.buildDir.pathExists
-  -- A pending marker overrides `upToDate && buildDirExists`: that tree is not
-  -- proof of the new archive's complete unpack.
-  unless (upToDate && buildDirExists) && !pendingBefore do
-    updateAction .unpack
-    createParentDirs pendingFile
-    IO.FS.writeFile pendingFile ""
-    try
-      if buildDirExists then
-        untar archiveFile self.buildDir
-      else
-        -- Extract next to the build directory, which it becomes only once
-        -- complete.  The existence of the build directory is what this
-        -- function and `maybeFetchBuildCache` take for a complete unpack.
-        -- (Not best-effort: extracting over files left by an earlier attempt
-        -- would publish them as part of the build.)
-        removeDirAllIfExists stagingDir
-        untar archiveFile stagingDir
-        IO.FS.rename stagingDir self.buildDir
-      bestEffort (removeFileIfExists pendingFile)
-    catch e =>
-      -- Keep the marker: the next cache attempt must retry.  Discard a partial
-      -- staging tree and the archive that failed to unpack so a retry downloads
-      -- again rather than reusing it.
-      bestEffort (removeDirAllIfExists stagingDir)
-      bestEffort (removeFileIfExists traceFile)
-      bestEffort (removeFileIfExists archiveFile)
-      throw e
+: JobM PUnit :=
+  match pkgCacheHookPath self with
+  | .upstream => do
+    let depTrace := Hash.ofString url
+    let traceFile := archiveFile.addExtension "trace"
+    let upToDate ← buildUnlessUpToDate? (action := .fetch) archiveFile depTrace traceFile do
+      download url archiveFile headers
+    unless upToDate && (← self.buildDir.pathExists) do
+      updateAction .unpack
+      untar archiveFile self.buildDir
+  | .hook => fetchBuildArchivePaperLean self url archiveFile headers
 
 @[inline]
 def Package.mkOptBuildArchiveFacetConfig
@@ -381,3 +320,119 @@ public def Package.initFacetConfigs : DNameMap PackageFacetConfig :=
 
 @[inherit_doc Package.initFacetConfigs]
 public abbrev initPackageFacetConfigs := Package.initFacetConfigs
+
+def bestEffort (act : IO Unit) : IO Unit :=
+  try act catch _ => pure ()
+
+def Package.cacheUnpackPendingFile (self : Package) : FilePath :=
+  FilePath.join self.lakeDir (FilePath.mk "build-cache-unpack.pending")
+
+def Package.cacheUnpackStagingDir (self : Package) : FilePath :=
+  self.buildDir.withFileName <|
+    (self.buildDir.fileName.getD "build") ++ ".unpack"
+
+def quarantineDir (dir : FilePath) : IO Bool := do
+  let base := dir.fileName.getD "build"
+  for n in [1:101] do
+    let dest := dir.withFileName s!"{base}.partial-{n}"
+    unless ← dest.pathExists do
+      try
+        IO.FS.rename dir dest
+        return true
+      catch _ =>
+        return false
+  return false
+
+def Package.discardPartialUnpack (self : Package) : IO (Option String) := do
+  let mut left : Array String := #[]
+  for dir in #[self.buildDir, self.cacheUnpackStagingDir] do
+    try
+      removeDirAllIfExists dir
+    catch e =>
+      unless ← quarantineDir dir do
+        left := left.push s!"'{dir}' ({e})"
+  unless left.isEmpty do
+    return some s!"the build cache of '{self.baseName}' was not unpacked completely, and its partial \
+      build files could not be removed or moved aside: {", ".intercalate left.toList}; remove them, \
+      then build again"
+  try
+    removeFileIfExists self.cacheUnpackPendingFile
+    return none
+  catch e =>
+    return some s!"could not remove '{self.cacheUnpackPendingFile}' after discarding the partial build \
+      cache of '{self.baseName}' ({e})"
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_pkg_maybe_fetch_build_cache]
+def maybeFetchBuildCachePaperLeanImpl (self : Package) : FetchM (Job Bool) := do
+  let pendingFile := self.cacheUnpackPendingFile
+  let stagingDir := self.cacheUnpackStagingDir
+  let attemptPending ← pendingFile.pathExists
+  let buildDirExists ← self.buildDir.pathExists
+  let shouldFetch :=
+    (← getTryCache) &&
+    (attemptPending || !buildDirExists) &&
+    (self.preferReleaseBuild ||
+      ((self.scope == "leanprover" || self.scope == "leanprover-community")
+        && !(← getElanToolchain).isEmpty))
+  if shouldFetch then
+    if attemptPending then
+      bestEffort (removeDirAllIfExists stagingDir)
+    self.optBuildCache.fetch
+  else
+    if attemptPending then
+      if let some msg ← self.discardPartialUnpack then
+        error msg
+    return pure true
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_pkg_maybe_fetch_build_cache_warn]
+def maybeFetchBuildCacheWithWarningPaperLeanImpl (self : Package) : FetchM (Job Unit) := do
+  let job ← self.maybeFetchBuildCache
+  job.mapM fun success => do
+    unless success do
+      if (← self.cacheUnpackPendingFile.pathExists) then
+        if let some msg ← self.discardPartialUnpack then
+          error msg
+      if self.preferReleaseBuild then
+        let details ← self.optFacetDetails Package.optGitHubReleaseFacet
+        logWarning s!"building from source; failed to fetch GitHub release{details}"
+      else
+        let details ← self.optFacetDetails Package.optReservoirBarrelFacet
+        logVerbose s!"building from source; failed to fetch Reservoir build{details}"
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_pkg_fetch_build_archive]
+def fetchBuildArchivePaperLeanImpl
+  (self : Package) (url : String) (archiveFile : FilePath)
+  (headers : Array String)
+: JobM PUnit := do
+  let depTrace := Hash.ofString url
+  let traceFile := archiveFile.addExtension "trace"
+  let pendingFile := self.cacheUnpackPendingFile
+  let stagingDir := self.cacheUnpackStagingDir
+  let pendingBefore ← pendingFile.pathExists
+  if pendingBefore then
+    bestEffort (removeDirAllIfExists stagingDir)
+    bestEffort (removeFileIfExists traceFile)
+    bestEffort (removeFileIfExists archiveFile)
+  let upToDate ← buildUnlessUpToDate? (action := .fetch) archiveFile depTrace traceFile do
+    download url archiveFile headers
+  let buildDirExists ← self.buildDir.pathExists
+  unless (upToDate && buildDirExists) && !pendingBefore do
+    updateAction .unpack
+    createParentDirs pendingFile
+    IO.FS.writeFile pendingFile ""
+    try
+      if buildDirExists then
+        untar archiveFile self.buildDir
+      else
+        removeDirAllIfExists stagingDir
+        untar archiveFile stagingDir
+        IO.FS.rename stagingDir self.buildDir
+      bestEffort (removeFileIfExists pendingFile)
+    catch e =>
+      bestEffort (removeDirAllIfExists stagingDir)
+      bestEffort (removeFileIfExists traceFile)
+      bestEffort (removeFileIfExists archiveFile)
+      throw e

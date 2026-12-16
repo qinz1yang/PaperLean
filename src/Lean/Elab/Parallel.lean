@@ -7,6 +7,7 @@ module
 
 prelude
 public import Lean.Elab.Task
+import Lean.PaperLean.Base
 
 /-!
 # Iterator-based parallelization for Lean's tactic monads.
@@ -124,13 +125,6 @@ namespace Lean.Core.CoreM
 
 open Std.Iterators
 
--- Joining a task installs its whole state, including environment-dependent caches.
--- Restore the whole parent state captured after child name branches were allocated.
--- Macro scopes are monotonic: joining an earlier successful child may have used more than
--- the last child. Its returned names must stay fresh relative to the parent.
-private def restoreParent (parent : Core.SavedState) (nextMacroScope : MacroScope) : CoreM Unit :=
-  set { parent.toState with nextMacroScope }
-
 /--
 Runs a list of CoreM computations in parallel and returns:
 * a combined cancellation hook for all tasks, and
@@ -198,6 +192,16 @@ Returns an iterator that yields results in completion order, wrapped in `Except 
 def parIterGreedy {α : Type} (jobs : List (CoreM α)) :=
   (·.2) <$> parIterGreedyWithCancel jobs
 
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_corem_par"]
+private opaque parPaperLeanOwned {α : Type} (jobs : List (CoreM α)) :
+    CoreM (List (Except Exception (α × Core.SavedState)))
+
+@[noinline] private def parPaperLean {α : Type} (jobs : List (CoreM α))
+    (cctx : @& Core.Context) (cs : @& IO.Ref Core.State) :
+    EIO Exception (List (Except Exception (α × Core.SavedState))) :=
+  parPaperLeanOwned jobs cctx cs
+
 /--
 Runs a list of CoreM computations in parallel and collects results in the original order,
 including the saved state after each task completes.
@@ -212,22 +216,28 @@ Parent CoreM state is restored after collection, including on exception.
 Fresh-name generators retain the parent branch allocated when the tasks were started.
 Macro scopes used by successful children remain reserved in the parent.
 -/
-def par {α : Type} (jobs : List (CoreM α)) : CoreM (List (Except Exception (α × Core.SavedState))) := do
+def par {α : Type} (jobs : List (CoreM α)) : CoreM (List (Except Exception (α × Core.SavedState))) :=
+  (PaperLean.nativePath jobs).select (parPaperLean jobs) do
+  let initialState ← get
   let tasks ← jobs.mapM asTask'
-  let parent ← Core.saveState
-  let nextMacroScope ← IO.mkRef (← getThe Core.State).nextMacroScope
-  try
-    let mut results := []
-    for task in tasks do
-      let resultWithState ← observing do
-        let result ← task.get
-        pure (result, (← saveState))
-      results := resultWithState :: results
-      let used := (← getThe Core.State).nextMacroScope
-      nextMacroScope.modify (max used)
-    return results.reverse
-  finally
-    restoreParent parent (← nextMacroScope.get)
+  let mut results := []
+  for task in tasks do
+    let resultWithState ← observing do
+      let result ← task.get
+      pure (result, (← saveState))
+    results := resultWithState :: results
+  set initialState
+  return results.reverse
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_corem_par_prime"]
+private opaque par'PaperLeanOwned {α : Type} (jobs : List (CoreM α)) :
+    CoreM (List (Except Exception α))
+
+@[noinline] private def par'PaperLean {α : Type} (jobs : List (CoreM α))
+    (cctx : @& Core.Context) (cs : @& IO.Ref Core.State) :
+    EIO Exception (List (Except Exception α)) :=
+  par'PaperLeanOwned jobs cctx cs
 
 /--
 Runs a list of CoreM computations in parallel and collects results in the original order,
@@ -239,23 +249,27 @@ Parent CoreM state is restored after collection, including on exception.
 Fresh-name generators retain the parent branch allocated when the tasks were started.
 Macro scopes used by successful children remain reserved in the parent.
 -/
-def par' {α : Type} (jobs : List (CoreM α)) : CoreM (List (Except Exception α)) := do
+def par' {α : Type} (jobs : List (CoreM α)) : CoreM (List (Except Exception α)) :=
+  (PaperLean.nativePath jobs).select (par'PaperLean jobs) do
+  let initialState ← get
   let tasks ← jobs.mapM asTask'
-  let parent ← Core.saveState
-  let nextMacroScope ← IO.mkRef (← getThe Core.State).nextMacroScope
-  try
-    let mut results := []
-    for task in tasks do
-      try
-        let result ← task.get
-        results := .ok result :: results
-      catch e =>
-        results := .error e :: results
-      let used := (← getThe Core.State).nextMacroScope
-      nextMacroScope.modify (max used)
-    return results.reverse
-  finally
-    restoreParent parent (← nextMacroScope.get)
+  let mut results := []
+  for task in tasks do
+    try
+      let result ← task.get
+      results := .ok result :: results
+    catch e =>
+      results := .error e :: results
+  set initialState
+  return results.reverse
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_corem_par_first"]
+private opaque parFirstPaperLeanOwned {α : Type} (jobs : List (CoreM α)) (cancel : Bool) : CoreM α := throwError ""
+
+@[noinline] private def parFirstPaperLean {α : Type} (jobs : List (CoreM α)) (cancel : Bool)
+    (cctx : @& Core.Context) (cs : @& IO.Ref Core.State) : EIO Exception α :=
+  parFirstPaperLeanOwned jobs cancel cctx cs
 
 /--
 Runs a list of CoreM computations in parallel and returns the first successful result
@@ -263,16 +277,13 @@ Runs a list of CoreM computations in parallel and returns the first successful r
 
 If `cancel := true` (the default), cancels all remaining tasks after the first success.
 -/
-def parFirst {α : Type} (jobs : List (CoreM α)) (cancel : Bool := true) : CoreM α := do
-  let (cancels, tasks) := (← jobs.zipIdx.mapM fun (job, i) => asTask do return (i, ← job)).unzip
-  let iter := (IO.iterTasks tasks).mapM fun (task : CoreM (Nat × α)) => do
-    try pure (Except.ok (← task)) catch e => pure (Except.error e)
+def parFirst {α : Type} (jobs : List (CoreM α)) (cancel : Bool := true) : CoreM α :=
+  (PaperLean.nativePath jobs).select (parFirstPaperLean jobs cancel) do
+  let (cancelHook, iter) ← parIterGreedyWithCancel jobs
   for result in iter do
     match result with
-    | .ok (winner, value) =>
-      if cancel then
-        for (cancelHook, i) in cancels.zipIdx do
-          if i != winner then cancelHook
+    | .ok value =>
+      if cancel then cancelHook
       return value
     | .error _ => continue
   throwError "All parallel tasks failed"
@@ -283,9 +294,16 @@ namespace Lean.Meta.MetaM
 
 open Std.Iterators
 
-private def restoreParent (parent : Meta.SavedState) (nextMacroScope : MacroScope) : MetaM Unit := do
-  Core.CoreM.restoreParent parent.core nextMacroScope
-  set parent.meta
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_metam_par"]
+private opaque parPaperLeanOwned {α : Type} (jobs : List (MetaM α)) :
+    MetaM (List (Except Exception (α × Meta.SavedState)))
+
+@[noinline] private def parPaperLean {α : Type} (jobs : List (MetaM α))
+    (mctx : @& Meta.Context) (ms : @& IO.Ref Meta.State)
+    (cctx : @& Core.Context) (cs : @& IO.Ref Core.State) :
+    EIO Exception (List (Except Exception (α × Meta.SavedState))) :=
+  parPaperLeanOwned jobs mctx ms cctx cs
 
 /--
 Runs a list of MetaM computations in parallel and collects results in the original order,
@@ -301,22 +319,29 @@ Parent MetaM state is restored after collection, including on exception.
 Fresh-name generators retain the parent branch allocated when the tasks were started.
 Macro scopes used by successful children remain reserved in the parent.
 -/
-def par {α : Type} (jobs : List (MetaM α)) : MetaM (List (Except Exception (α × Meta.SavedState))) := do
+def par {α : Type} (jobs : List (MetaM α)) : MetaM (List (Except Exception (α × Meta.SavedState))) :=
+  (PaperLean.nativePath jobs).select (parPaperLean jobs) do
+  let initialState ← get
   let tasks ← jobs.mapM asTask'
-  let parent ← Meta.saveState
-  let nextMacroScope ← IO.mkRef (← getThe Core.State).nextMacroScope
-  try
-    let mut results := []
-    for task in tasks do
-      let resultWithState ← observing do
-        let result ← task.get
-        pure (result, (← saveState))
-      results := resultWithState :: results
-      let used := (← getThe Core.State).nextMacroScope
-      nextMacroScope.modify (max used)
-    return results.reverse
-  finally
-    restoreParent parent (← nextMacroScope.get)
+  let mut results := []
+  for task in tasks do
+    let resultWithState ← observing do
+      let result ← task.get
+      pure (result, (← saveState))
+    results := resultWithState :: results
+  set initialState
+  return results.reverse
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_metam_par_prime"]
+private opaque par'PaperLeanOwned {α : Type} (jobs : List (MetaM α)) :
+    MetaM (List (Except Exception α))
+
+@[noinline] private def par'PaperLean {α : Type} (jobs : List (MetaM α))
+    (mctx : @& Meta.Context) (ms : @& IO.Ref Meta.State)
+    (cctx : @& Core.Context) (cs : @& IO.Ref Core.State) :
+    EIO Exception (List (Except Exception α)) :=
+  par'PaperLeanOwned jobs mctx ms cctx cs
 
 /--
 Runs a list of MetaM computations in parallel and collects results in the original order,
@@ -328,23 +353,19 @@ Parent MetaM state is restored after collection, including on exception.
 Fresh-name generators retain the parent branch allocated when the tasks were started.
 Macro scopes used by successful children remain reserved in the parent.
 -/
-def par' {α : Type} (jobs : List (MetaM α)) : MetaM (List (Except Exception α)) := do
+def par' {α : Type} (jobs : List (MetaM α)) : MetaM (List (Except Exception α)) :=
+  (PaperLean.nativePath jobs).select (par'PaperLean jobs) do
+  let initialState ← get
   let tasks ← jobs.mapM asTask'
-  let parent ← Meta.saveState
-  let nextMacroScope ← IO.mkRef (← getThe Core.State).nextMacroScope
-  try
-    let mut results := []
-    for task in tasks do
-      try
-        let result ← task.get
-        results := .ok result :: results
-      catch e =>
-        results := .error e :: results
-      let used := (← getThe Core.State).nextMacroScope
-      nextMacroScope.modify (max used)
-    return results.reverse
-  finally
-    restoreParent parent (← nextMacroScope.get)
+  let mut results := []
+  for task in tasks do
+    try
+      let result ← task.get
+      results := .ok result :: results
+    catch e =>
+      results := .error e :: results
+  set initialState
+  return results.reverse
 
 /--
 Runs a list of MetaM computations in parallel and returns:
@@ -414,22 +435,28 @@ Returns an iterator that yields results in completion order, wrapped in `Except 
 def parIterGreedy {α : Type} (jobs : List (MetaM α)) :=
   (·.2) <$> parIterGreedyWithCancel jobs
 
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_metam_par_first"]
+private opaque parFirstPaperLeanOwned {α : Type} (jobs : List (MetaM α)) (cancel : Bool) : MetaM α := throwError ""
+
+@[noinline] private def parFirstPaperLean {α : Type} (jobs : List (MetaM α)) (cancel : Bool)
+    (mctx : @& Meta.Context) (ms : @& IO.Ref Meta.State)
+    (cctx : @& Core.Context) (cs : @& IO.Ref Core.State) : EIO Exception α :=
+  parFirstPaperLeanOwned jobs cancel mctx ms cctx cs
+
 /--
 Runs a list of MetaM computations in parallel and returns the first successful result
 (by completion order, not list order).
 
 If `cancel := true` (the default), cancels all remaining tasks after the first success.
 -/
-def parFirst {α : Type} (jobs : List (MetaM α)) (cancel : Bool := true) : MetaM α := do
-  let (cancels, tasks) := (← jobs.zipIdx.mapM fun (job, i) => asTask do return (i, ← job)).unzip
-  let iter := (IO.iterTasks tasks).mapM fun (task : MetaM (Nat × α)) => do
-    try pure (Except.ok (← task)) catch e => pure (Except.error e)
+def parFirst {α : Type} (jobs : List (MetaM α)) (cancel : Bool := true) : MetaM α :=
+  (PaperLean.nativePath jobs).select (parFirstPaperLean jobs cancel) do
+  let (cancelHook, iter) ← parIterGreedyWithCancel jobs
   for result in iter do
     match result with
-    | .ok (winner, value) =>
-      if cancel then
-        for (cancelHook, i) in cancels.zipIdx do
-          if i != winner then cancelHook
+    | .ok value =>
+      if cancel then cancelHook
       return value
     | .error _ => continue
   throwError "All parallel tasks failed"
@@ -439,10 +466,6 @@ end Lean.Meta.MetaM
 namespace Lean.Elab.Term.TermElabM
 
 open Std.Iterators
-
-private def restoreParent (parent : Term.SavedState) (nextMacroScope : MacroScope) : TermElabM Unit := do
-  Meta.MetaM.restoreParent parent.meta nextMacroScope
-  set parent.elab
 
 /--
 Runs a list of TermElabM computations in parallel and returns:
@@ -512,6 +535,18 @@ Returns an iterator that yields results in completion order, wrapped in `Except 
 def parIterGreedy {α : Type} (jobs : List (TermElabM α)) :=
   (·.2) <$> parIterGreedyWithCancel jobs
 
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_termelabm_par"]
+private opaque parPaperLeanOwned {α : Type} (jobs : List (TermElabM α)) :
+    TermElabM (List (Except Exception (α × Term.SavedState)))
+
+@[noinline] private def parPaperLean {α : Type} (jobs : List (TermElabM α))
+    (tctx : @& Term.Context) (ts : @& IO.Ref Term.State)
+    (mctx : @& Meta.Context) (ms : @& IO.Ref Meta.State)
+    (cctx : @& Core.Context) (cs : @& IO.Ref Core.State) :
+    EIO Exception (List (Except Exception (α × Term.SavedState))) :=
+  parPaperLeanOwned jobs tctx ts mctx ms cctx cs
+
 /--
 Runs a list of TermElabM computations in parallel and collects results in the original order,
 including the saved state after each task completes.
@@ -526,24 +561,32 @@ Parent TermElabM state is restored after collection, including on exception.
 Fresh-name generators retain the parent branch allocated when the tasks were started.
 Macro scopes used by successful children remain reserved in the parent.
 -/
-def par {α : Type} (jobs : List (TermElabM α)) : TermElabM (List (Except Exception (α × Term.SavedState))) := do
+def par {α : Type} (jobs : List (TermElabM α)) : TermElabM (List (Except Exception (α × Term.SavedState))) :=
+  (PaperLean.nativePath jobs).select (parPaperLean jobs) do
+  let initialState ← get
   let tasks ← jobs.mapM asTask'
-  let parent ← Term.saveState
-  let nextMacroScope ← IO.mkRef (← getThe Core.State).nextMacroScope
-  try
-    let mut results := []
-    for task in tasks do
-      try
-        let result ← task.get
-        let taskState ← saveState
-        results := .ok (result, taskState) :: results
-      catch e =>
-        results := .error e :: results
-      let used := (← getThe Core.State).nextMacroScope
-      nextMacroScope.modify (max used)
-    return results.reverse
-  finally
-    restoreParent parent (← nextMacroScope.get)
+  let mut results := []
+  for task in tasks do
+    try
+      let result ← task.get
+      let taskState ← saveState
+      results := .ok (result, taskState) :: results
+    catch e =>
+      results := .error e :: results
+  set initialState
+  return results.reverse
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_termelabm_par_prime"]
+private opaque par'PaperLeanOwned {α : Type} (jobs : List (TermElabM α)) :
+    TermElabM (List (Except Exception α))
+
+@[noinline] private def par'PaperLean {α : Type} (jobs : List (TermElabM α))
+    (tctx : @& Term.Context) (ts : @& IO.Ref Term.State)
+    (mctx : @& Meta.Context) (ms : @& IO.Ref Meta.State)
+    (cctx : @& Core.Context) (cs : @& IO.Ref Core.State) :
+    EIO Exception (List (Except Exception α)) :=
+  par'PaperLeanOwned jobs tctx ts mctx ms cctx cs
 
 /--
 Runs a list of TermElabM computations in parallel and collects results in the original order,
@@ -555,23 +598,29 @@ Parent TermElabM state is restored after collection, including on exception.
 Fresh-name generators retain the parent branch allocated when the tasks were started.
 Macro scopes used by successful children remain reserved in the parent.
 -/
-def par' {α : Type} (jobs : List (TermElabM α)) : TermElabM (List (Except Exception α)) := do
+def par' {α : Type} (jobs : List (TermElabM α)) : TermElabM (List (Except Exception α)) :=
+  (PaperLean.nativePath jobs).select (par'PaperLean jobs) do
+  let initialState ← get
   let tasks ← jobs.mapM asTask'
-  let parent ← Term.saveState
-  let nextMacroScope ← IO.mkRef (← getThe Core.State).nextMacroScope
-  try
-    let mut results := []
-    for task in tasks do
-      try
-        let result ← task.get
-        results := .ok result :: results
-      catch e =>
-        results := .error e :: results
-      let used := (← getThe Core.State).nextMacroScope
-      nextMacroScope.modify (max used)
-    return results.reverse
-  finally
-    restoreParent parent (← nextMacroScope.get)
+  let mut results := []
+  for task in tasks do
+    try
+      let result ← task.get
+      results := .ok result :: results
+    catch e =>
+      results := .error e :: results
+  set initialState
+  return results.reverse
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_termelabm_par_first"]
+private opaque parFirstPaperLeanOwned {α : Type} (jobs : List (TermElabM α)) (cancel : Bool) : TermElabM α := throwError ""
+
+@[noinline] private def parFirstPaperLean {α : Type} (jobs : List (TermElabM α)) (cancel : Bool)
+    (tctx : @& Term.Context) (ts : @& IO.Ref Term.State)
+    (mctx : @& Meta.Context) (ms : @& IO.Ref Meta.State)
+    (cctx : @& Core.Context) (cs : @& IO.Ref Core.State) : EIO Exception α :=
+  parFirstPaperLeanOwned jobs cancel tctx ts mctx ms cctx cs
 
 /--
 Runs a list of TermElabM computations in parallel and returns the first successful result
@@ -579,16 +628,13 @@ Runs a list of TermElabM computations in parallel and returns the first successf
 
 If `cancel := true` (the default), cancels all remaining tasks after the first success.
 -/
-def parFirst {α : Type} (jobs : List (TermElabM α)) (cancel : Bool := true) : TermElabM α := do
-  let (cancels, tasks) := (← jobs.zipIdx.mapM fun (job, i) => asTask do return (i, ← job)).unzip
-  let iter := (IO.iterTasks tasks).mapM fun (task : TermElabM (Nat × α)) => do
-    try pure (Except.ok (← task)) catch e => pure (Except.error e)
+def parFirst {α : Type} (jobs : List (TermElabM α)) (cancel : Bool := true) : TermElabM α :=
+  (PaperLean.nativePath jobs).select (parFirstPaperLean jobs cancel) do
+  let (cancelHook, iter) ← parIterGreedyWithCancel jobs
   for result in iter do
     match result with
-    | .ok (winner, value) =>
-      if cancel then
-        for (cancelHook, i) in cancels.zipIdx do
-          if i != winner then cancelHook
+    | .ok value =>
+      if cancel then cancelHook
       return value
     | .error _ => continue
   throwError "All parallel tasks failed"
@@ -598,10 +644,6 @@ end Lean.Elab.Term.TermElabM
 namespace Lean.Elab.Tactic.TacticM
 
 open Std.Iterators
-
-private def restoreParent (parent : Tactic.SavedState) (nextMacroScope : MacroScope) : TacticM Unit := do
-  Term.TermElabM.restoreParent parent.term nextMacroScope
-  set parent.tactic
 
 /--
 Runs a list of TacticM computations in parallel and returns:
@@ -671,6 +713,19 @@ Returns an iterator that yields results in completion order, wrapped in `Except 
 def parIterGreedy {α : Type} (jobs : List (TacticM α)) :=
   (·.2) <$> parIterGreedyWithCancel jobs
 
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_tacticm_par"]
+private opaque parPaperLeanOwned {α : Type} (jobs : List (TacticM α)) :
+    TacticM (List (Except Exception (α × Tactic.SavedState)))
+
+@[noinline] private def parPaperLean {α : Type} (jobs : List (TacticM α))
+    (tacCtx : @& Tactic.Context) (tacS : @& IO.Ref Tactic.State)
+    (tctx : @& Term.Context) (ts : @& IO.Ref Term.State)
+    (mctx : @& Meta.Context) (ms : @& IO.Ref Meta.State)
+    (cctx : @& Core.Context) (cs : @& IO.Ref Core.State) :
+    EIO Exception (List (Except Exception (α × Tactic.SavedState))) :=
+  parPaperLeanOwned jobs tacCtx tacS tctx ts mctx ms cctx cs
+
 /--
 Runs a list of TacticM computations in parallel and collects results in the original order,
 including the saved state after each task completes.
@@ -685,7 +740,339 @@ Parent TacticM state is restored after collection, including on exception.
 Fresh-name generators retain the parent branch allocated when the tasks were started.
 Macro scopes used by successful children remain reserved in the parent.
 -/
-def par {α : Type} (jobs : List (TacticM α)) : TacticM (List (Except Exception (α × Tactic.SavedState))) := do
+def par {α : Type} (jobs : List (TacticM α)) : TacticM (List (Except Exception (α × Tactic.SavedState))) :=
+  (PaperLean.nativePath jobs).select (parPaperLean jobs) do
+  let initialState ← get
+  let tasks ← jobs.mapM asTask'
+  let mut results := []
+  for task in tasks do
+    try
+      let result ← task.get
+      let taskState ← Tactic.saveState
+      results := .ok (result, taskState) :: results
+    catch e =>
+      results := .error e :: results
+  set initialState
+  return results.reverse
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_tacticm_par_prime"]
+private opaque par'PaperLeanOwned {α : Type} (jobs : List (TacticM α)) :
+    TacticM (List (Except Exception α))
+
+@[noinline] private def par'PaperLean {α : Type} (jobs : List (TacticM α))
+    (tacCtx : @& Tactic.Context) (tacS : @& IO.Ref Tactic.State)
+    (tctx : @& Term.Context) (ts : @& IO.Ref Term.State)
+    (mctx : @& Meta.Context) (ms : @& IO.Ref Meta.State)
+    (cctx : @& Core.Context) (cs : @& IO.Ref Core.State) :
+    EIO Exception (List (Except Exception α)) :=
+  par'PaperLeanOwned jobs tacCtx tacS tctx ts mctx ms cctx cs
+
+/--
+Runs a list of TacticM computations in parallel and collects results in the original order,
+discarding state information.
+
+Unlike `par`, this doesn't return state information from tasks.
+
+Parent TacticM state is restored after collection, including on exception.
+Fresh-name generators retain the parent branch allocated when the tasks were started.
+Macro scopes used by successful children remain reserved in the parent.
+-/
+def par' {α : Type} (jobs : List (TacticM α)) : TacticM (List (Except Exception α)) :=
+  (PaperLean.nativePath jobs).select (par'PaperLean jobs) do
+  let initialState ← get
+  let tasks ← jobs.mapM asTask'
+  let mut results := []
+  for task in tasks do
+    try
+      let result ← task.get
+      results := .ok result :: results
+    catch e =>
+      results := .error e :: results
+  set initialState
+  return results.reverse
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_tacticm_par_first"]
+private opaque parFirstPaperLeanOwned {α : Type} (jobs : List (TacticM α)) (cancel : Bool) : TacticM α := throwError ""
+
+@[noinline] private def parFirstPaperLean {α : Type} (jobs : List (TacticM α)) (cancel : Bool)
+    (tacCtx : @& Tactic.Context) (tacS : @& IO.Ref Tactic.State)
+    (tctx : @& Term.Context) (ts : @& IO.Ref Term.State)
+    (mctx : @& Meta.Context) (ms : @& IO.Ref Meta.State)
+    (cctx : @& Core.Context) (cs : @& IO.Ref Core.State) : EIO Exception α :=
+  parFirstPaperLeanOwned jobs cancel tacCtx tacS tctx ts mctx ms cctx cs
+
+/--
+Runs a list of TacticM computations in parallel and returns the first successful result
+(by completion order, not list order).
+
+If `cancel := true` (the default), cancels all remaining tasks after the first success.
+-/
+def parFirst {α : Type} (jobs : List (TacticM α)) (cancel : Bool := true) : TacticM α :=
+  (PaperLean.nativePath jobs).select (parFirstPaperLean jobs cancel) do
+  let (cancelHook, iter) ← parIterGreedyWithCancel jobs
+  for result in iter do
+    match result with
+    | .ok value =>
+      if cancel then cancelHook
+      return value
+    | .error _ => continue
+  throwError "All parallel tasks failed"
+
+end Lean.Elab.Tactic.TacticM
+
+/-! PaperLean implementations (placed at EOF to preserve upstream IR/specialization parity). -/
+
+namespace Lean.Core.CoreM
+
+open Std.Iterators
+
+-- Joining a task installs its whole state, including environment-dependent caches.
+-- Restore the whole parent state captured after child name branches were allocated.
+-- Macro scopes are monotonic: joining an earlier successful child may have used more than
+-- the last child. Its returned names must stay fresh relative to the parent.
+private def restoreParent (parent : Core.SavedState) (nextMacroScope : MacroScope) : CoreM Unit :=
+  set { parent.toState with nextMacroScope }
+
+private def parPaperLeanImpl {α : Type} (jobs : List (CoreM α)) :
+    CoreM (List (Except Exception (α × Core.SavedState))) := do
+  let tasks ← jobs.mapM asTask'
+  let parent ← Core.saveState
+  let nextMacroScope ← IO.mkRef (← getThe Core.State).nextMacroScope
+  try
+    let mut results := []
+    for task in tasks do
+      let resultWithState ← observing do
+        let result ← task.get
+        pure (result, (← saveState))
+      results := resultWithState :: results
+      let used := (← getThe Core.State).nextMacroScope
+      nextMacroScope.modify (max used)
+    return results.reverse
+  finally
+    restoreParent parent (← nextMacroScope.get)
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_corem_par]
+private def parPaperLeanExport (jobs : List (CoreM NonScalar)) :
+    CoreM (List (Except Exception (NonScalar × Core.SavedState))) :=
+  parPaperLeanImpl jobs
+
+private def par'PaperLeanImpl {α : Type} (jobs : List (CoreM α)) :
+    CoreM (List (Except Exception α)) := do
+  let tasks ← jobs.mapM asTask'
+  let parent ← Core.saveState
+  let nextMacroScope ← IO.mkRef (← getThe Core.State).nextMacroScope
+  try
+    let mut results := []
+    for task in tasks do
+      try
+        let result ← task.get
+        results := .ok result :: results
+      catch e =>
+        results := .error e :: results
+      let used := (← getThe Core.State).nextMacroScope
+      nextMacroScope.modify (max used)
+    return results.reverse
+  finally
+    restoreParent parent (← nextMacroScope.get)
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_corem_par_prime]
+private def par'PaperLeanExport (jobs : List (CoreM NonScalar)) :
+    CoreM (List (Except Exception NonScalar)) :=
+  par'PaperLeanImpl jobs
+
+private def parFirstPaperLeanImpl {α : Type} (jobs : List (CoreM α)) (cancel : Bool) : CoreM α := do
+  let (cancels, tasks) := (← jobs.zipIdx.mapM fun (job, i) => asTask do return (i, ← job)).unzip
+  let iter := (IO.iterTasks tasks).mapM fun (task : CoreM (Nat × α)) => do
+    try pure (Except.ok (← task)) catch e => pure (Except.error e)
+  for result in iter do
+    match result with
+    | .ok (winner, value) =>
+      if cancel then
+        for (cancelHook, i) in cancels.zipIdx do
+          if i != winner then cancelHook
+      return value
+    | .error _ => continue
+  throwError "All parallel tasks failed"
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_corem_par_first]
+private def parFirstPaperLeanExport (jobs : List (CoreM NonScalar)) (cancel : Bool) : CoreM NonScalar :=
+  parFirstPaperLeanImpl jobs cancel
+
+end Lean.Core.CoreM
+
+namespace Lean.Meta.MetaM
+
+open Std.Iterators
+
+private def restoreParent (parent : Meta.SavedState) (nextMacroScope : MacroScope) : MetaM Unit := do
+  Core.CoreM.restoreParent parent.core nextMacroScope
+  set parent.meta
+
+private def parPaperLeanImpl {α : Type} (jobs : List (MetaM α)) :
+    MetaM (List (Except Exception (α × Meta.SavedState))) := do
+  let tasks ← jobs.mapM asTask'
+  let parent ← Meta.saveState
+  let nextMacroScope ← IO.mkRef (← getThe Core.State).nextMacroScope
+  try
+    let mut results := []
+    for task in tasks do
+      let resultWithState ← observing do
+        let result ← task.get
+        pure (result, (← saveState))
+      results := resultWithState :: results
+      let used := (← getThe Core.State).nextMacroScope
+      nextMacroScope.modify (max used)
+    return results.reverse
+  finally
+    restoreParent parent (← nextMacroScope.get)
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_metam_par]
+private def parPaperLeanExport (jobs : List (MetaM NonScalar)) :
+    MetaM (List (Except Exception (NonScalar × Meta.SavedState))) :=
+  parPaperLeanImpl jobs
+
+private def par'PaperLeanImpl {α : Type} (jobs : List (MetaM α)) :
+    MetaM (List (Except Exception α)) := do
+  let tasks ← jobs.mapM asTask'
+  let parent ← Meta.saveState
+  let nextMacroScope ← IO.mkRef (← getThe Core.State).nextMacroScope
+  try
+    let mut results := []
+    for task in tasks do
+      try
+        let result ← task.get
+        results := .ok result :: results
+      catch e =>
+        results := .error e :: results
+      let used := (← getThe Core.State).nextMacroScope
+      nextMacroScope.modify (max used)
+    return results.reverse
+  finally
+    restoreParent parent (← nextMacroScope.get)
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_metam_par_prime]
+private def par'PaperLeanExport (jobs : List (MetaM NonScalar)) :
+    MetaM (List (Except Exception NonScalar)) :=
+  par'PaperLeanImpl jobs
+
+private def parFirstPaperLeanImpl {α : Type} (jobs : List (MetaM α)) (cancel : Bool) : MetaM α := do
+  let (cancels, tasks) := (← jobs.zipIdx.mapM fun (job, i) => asTask do return (i, ← job)).unzip
+  let iter := (IO.iterTasks tasks).mapM fun (task : MetaM (Nat × α)) => do
+    try pure (Except.ok (← task)) catch e => pure (Except.error e)
+  for result in iter do
+    match result with
+    | .ok (winner, value) =>
+      if cancel then
+        for (cancelHook, i) in cancels.zipIdx do
+          if i != winner then cancelHook
+      return value
+    | .error _ => continue
+  throwError "All parallel tasks failed"
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_metam_par_first]
+private def parFirstPaperLeanExport (jobs : List (MetaM NonScalar)) (cancel : Bool) : MetaM NonScalar :=
+  parFirstPaperLeanImpl jobs cancel
+
+end Lean.Meta.MetaM
+
+namespace Lean.Elab.Term.TermElabM
+
+open Std.Iterators
+
+private def restoreParent (parent : Term.SavedState) (nextMacroScope : MacroScope) : TermElabM Unit := do
+  Meta.MetaM.restoreParent parent.meta nextMacroScope
+  set parent.elab
+
+private def parPaperLeanImpl {α : Type} (jobs : List (TermElabM α)) :
+    TermElabM (List (Except Exception (α × Term.SavedState))) := do
+  let tasks ← jobs.mapM asTask'
+  let parent ← Term.saveState
+  let nextMacroScope ← IO.mkRef (← getThe Core.State).nextMacroScope
+  try
+    let mut results := []
+    for task in tasks do
+      try
+        let result ← task.get
+        let taskState ← saveState
+        results := .ok (result, taskState) :: results
+      catch e =>
+        results := .error e :: results
+      let used := (← getThe Core.State).nextMacroScope
+      nextMacroScope.modify (max used)
+    return results.reverse
+  finally
+    restoreParent parent (← nextMacroScope.get)
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_termelabm_par]
+private def parPaperLeanExport (jobs : List (TermElabM NonScalar)) :
+    TermElabM (List (Except Exception (NonScalar × Term.SavedState))) :=
+  parPaperLeanImpl jobs
+
+private def par'PaperLeanImpl {α : Type} (jobs : List (TermElabM α)) :
+    TermElabM (List (Except Exception α)) := do
+  let tasks ← jobs.mapM asTask'
+  let parent ← Term.saveState
+  let nextMacroScope ← IO.mkRef (← getThe Core.State).nextMacroScope
+  try
+    let mut results := []
+    for task in tasks do
+      try
+        let result ← task.get
+        results := .ok result :: results
+      catch e =>
+        results := .error e :: results
+      let used := (← getThe Core.State).nextMacroScope
+      nextMacroScope.modify (max used)
+    return results.reverse
+  finally
+    restoreParent parent (← nextMacroScope.get)
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_termelabm_par_prime]
+private def par'PaperLeanExport (jobs : List (TermElabM NonScalar)) :
+    TermElabM (List (Except Exception NonScalar)) :=
+  par'PaperLeanImpl jobs
+
+private def parFirstPaperLeanImpl {α : Type} (jobs : List (TermElabM α)) (cancel : Bool) : TermElabM α := do
+  let (cancels, tasks) := (← jobs.zipIdx.mapM fun (job, i) => asTask do return (i, ← job)).unzip
+  let iter := (IO.iterTasks tasks).mapM fun (task : TermElabM (Nat × α)) => do
+    try pure (Except.ok (← task)) catch e => pure (Except.error e)
+  for result in iter do
+    match result with
+    | .ok (winner, value) =>
+      if cancel then
+        for (cancelHook, i) in cancels.zipIdx do
+          if i != winner then cancelHook
+      return value
+    | .error _ => continue
+  throwError "All parallel tasks failed"
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_termelabm_par_first]
+private def parFirstPaperLeanExport (jobs : List (TermElabM NonScalar)) (cancel : Bool) : TermElabM NonScalar :=
+  parFirstPaperLeanImpl jobs cancel
+
+end Lean.Elab.Term.TermElabM
+
+namespace Lean.Elab.Tactic.TacticM
+
+open Std.Iterators
+
+private def restoreParent (parent : Tactic.SavedState) (nextMacroScope : MacroScope) : TacticM Unit := do
+  Term.TermElabM.restoreParent parent.term nextMacroScope
+  set parent.tactic
+
+private def parPaperLeanImpl {α : Type} (jobs : List (TacticM α)) :
+    TacticM (List (Except Exception (α × Tactic.SavedState))) := do
   let tasks ← jobs.mapM asTask'
   let parent ← Tactic.saveState
   let nextMacroScope ← IO.mkRef (← getThe Core.State).nextMacroScope
@@ -704,17 +1091,14 @@ def par {α : Type} (jobs : List (TacticM α)) : TacticM (List (Except Exception
   finally
     restoreParent parent (← nextMacroScope.get)
 
-/--
-Runs a list of TacticM computations in parallel and collects results in the original order,
-discarding state information.
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_tacticm_par]
+private def parPaperLeanExport (jobs : List (TacticM NonScalar)) :
+    TacticM (List (Except Exception (NonScalar × Tactic.SavedState))) :=
+  parPaperLeanImpl jobs
 
-Unlike `par`, this doesn't return state information from tasks.
-
-Parent TacticM state is restored after collection, including on exception.
-Fresh-name generators retain the parent branch allocated when the tasks were started.
-Macro scopes used by successful children remain reserved in the parent.
--/
-def par' {α : Type} (jobs : List (TacticM α)) : TacticM (List (Except Exception α)) := do
+private def par'PaperLeanImpl {α : Type} (jobs : List (TacticM α)) :
+    TacticM (List (Except Exception α)) := do
   let tasks ← jobs.mapM asTask'
   let parent ← Tactic.saveState
   let nextMacroScope ← IO.mkRef (← getThe Core.State).nextMacroScope
@@ -732,13 +1116,13 @@ def par' {α : Type} (jobs : List (TacticM α)) : TacticM (List (Except Exceptio
   finally
     restoreParent parent (← nextMacroScope.get)
 
-/--
-Runs a list of TacticM computations in parallel and returns the first successful result
-(by completion order, not list order).
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_tacticm_par_prime]
+private def par'PaperLeanExport (jobs : List (TacticM NonScalar)) :
+    TacticM (List (Except Exception NonScalar)) :=
+  par'PaperLeanImpl jobs
 
-If `cancel := true` (the default), cancels all remaining tasks after the first success.
--/
-def parFirst {α : Type} (jobs : List (TacticM α)) (cancel : Bool := true) : TacticM α := do
+private def parFirstPaperLeanImpl {α : Type} (jobs : List (TacticM α)) (cancel : Bool) : TacticM α := do
   let (cancels, tasks) := (← jobs.zipIdx.mapM fun (job, i) => asTask do return (i, ← job)).unzip
   let iter := (IO.iterTasks tasks).mapM fun (task : TacticM (Nat × α)) => do
     try pure (Except.ok (← task)) catch e => pure (Except.error e)
@@ -751,5 +1135,10 @@ def parFirst {α : Type} (jobs : List (TacticM α)) (cancel : Bool := true) : Ta
       return value
     | .error _ => continue
   throwError "All parallel tasks failed"
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_tacticm_par_first]
+private def parFirstPaperLeanExport (jobs : List (TacticM NonScalar)) (cancel : Bool) : TacticM NonScalar :=
+  parFirstPaperLeanImpl jobs cancel
 
 end Lean.Elab.Tactic.TacticM

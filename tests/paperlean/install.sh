@@ -271,15 +271,22 @@ mv "$TMP_DIR/prepared.saved" "$PAPERLEAN_CACHE_DIR/prepared"
 # and change nothing.
 cat > "$TMP_DIR/Hold.lean" <<'EOF'
 -- (until the file `release` exists, or `held` no longer does: the test ended; at most five minutes;
--- with a fourth argument, shared, as `paperlean build` holds it)
+-- with a fourth argument, shared, as `paperlean build` holds it: then also the build marker
+-- `.lake/paperlean-lock-build.paperlean`, shared, as a build does)
 def main (args : List String) : IO Unit := do
   let h ← IO.FS.Handle.mk args[0]! .append
   h.lock (exclusive := args.length < 4)
+  let marker? ← if args.length ≥ 4 then do
+      let m ← IO.FS.Handle.mk (args[0]!.replace "-lock.paperlean" "-lock-build.paperlean") .append
+      m.lock (exclusive := false)
+      pure (some m)
+    else pure none
   IO.FS.writeFile args[1]! ""
   let deadline := (← IO.monoMsNow) + 300000
   while !(← System.FilePath.pathExists args[2]!) && (← System.FilePath.pathExists args[1]!) &&
       (← IO.monoMsNow) < deadline do
     IO.sleep 20
+  if let some m := marker? then m.unlock
   h.unlock
 EOF
 # starts a process that holds the lock (shared with an argument) and waits until it does

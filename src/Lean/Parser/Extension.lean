@@ -88,47 +88,22 @@ end ParserExtension
 open ParserExtension in
 abbrev ParserExtension := ScopedEnvExtension OLeanEntry Entry State
 
-/-- PaperLean: the token lists of the builtin parsers registered while builtin registrations are
-deferred (`PaperLean.builtinRegistrationsDeferred`: only while the `lean` executable initializes Lean's
-own library), newest first; `flushBuiltinTokens` folds them into `builtinTokenTable`. -/
-private builtin_initialize builtinTokenLists : IO.Ref (List (Name × List Token)) ← IO.mkRef []
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_parser_mk_initial"]
+private opaque parserMkInitialPaperLean : IO ParserExtension.State
+
+private def ParserExtension.mkInitial : IO ParserExtension.State :=
+  (PaperLean.nativePath builtinTokenTable).select parserMkInitialPaperLean do
+  let tokens     ← builtinTokenTable.get
+  let kinds      ← builtinSyntaxNodeKindSetRef.get
+  let categories ← builtinParserCategoriesRef.get
+  pure { tokens := tokens, kinds := kinds, categories := categories }
 
 private def addTokenConfig (tokens : TokenTable) (tk : Token) : Except String TokenTable := do
   if tk == "" then throw "invalid empty symbol"
   else match tokens.find? tk with
     | none   => pure $ tokens.insert tk tk
     | some _ => pure tokens
-
-/-- The token table of a base table and the pending lists, in registration order, with the former
-duplicate skipping: `addTokenConfig` leaves a token that is already present unchanged. -/
-private def buildBuiltinTokenTable (base : TokenTable) (lists : List (Name × List Token)) :
-    IO TokenTable := do
-  let mut tokens := base
-  for (declName, tks) in lists.reverse do
-    for tk in tks do
-      match addTokenConfig tokens tk with
-      | Except.ok table => tokens := table
-      | Except.error msg =>
-        throw (IO.userError s!"invalid builtin parser `{privateToUserName declName}`, {msg}")
-  return tokens
-
-/-- PaperLean: folds the deferred token lists into `builtinTokenTable` in registration order, as the
-`swap`/`addParserTokens`/`set` of `updateBuiltinTokens` would have (no list has an empty token:
-`updateBuiltinTokens` rejects it at registration). -/
-private def flushBuiltinTokens : IO Unit := do
-  let lists ← builtinTokenLists.swap []
-  unless lists.isEmpty do
-    let tokenTable ← builtinTokenTable.swap {}
-    builtinTokenTable.set (← buildBuiltinTokenTable tokenTable lists)
-
-builtin_initialize PaperLean.builtinRegistrationFlushes.modify (·.push flushBuiltinTokens)
-
-private def ParserExtension.mkInitial : IO ParserExtension.State := do
-  flushBuiltinTokens
-  let tokens     ← builtinTokenTable.get
-  let kinds      ← builtinSyntaxNodeKindSetRef.get
-  let categories ← builtinParserCategoriesRef.get
-  pure { tokens := tokens, kinds := kinds, categories := categories }
 
 def throwUnknownParserCategory {α} (catName : Name) : ExceptT String Id α :=
   throw s!"unknown parser category `{catName}`"
@@ -182,23 +157,20 @@ def addParserTokens (tokenTable : TokenTable) (info : ParserInfo) : Except Strin
   let newTokens := info.collectTokens []
   newTokens.foldlM addTokenConfig tokenTable
 
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_update_builtin_tokens"]
+private opaque updateBuiltinTokensPaperLeanOwned (info : ParserInfo) (declName : Name) : IO Unit
+
+@[noinline] private def updateBuiltinTokensPaperLean (info : @& ParserInfo) (declName : Name) : IO Unit :=
+  updateBuiltinTokensPaperLeanOwned info declName
+
 -- PaperLean: (not inlined: its body calls PaperLean's code)
-@[noinline] private def updateBuiltinTokens (info : ParserInfo) (declName : Name) : IO Unit := do
-  -- PaperLean: while builtin registrations are deferred, keep the token list (`flushBuiltinTokens`)
-  if (← PaperLean.builtinRegistrationsDeferred) then
-    let tokens := info.collectTokens []
-    if tokens.any (· == "") then
-      -- the state and the message of the update below, which has swapped the table out when
-      -- `addTokenConfig` rejects the empty token
-      builtinTokenLists.set []
-      builtinTokenTable.set {}
-      throw (IO.userError s!"invalid builtin parser `{privateToUserName declName}`, invalid empty symbol")
-    builtinTokenLists.modify fun lists => (declName, tokens) :: lists
-  else
-    let tokenTable ← builtinTokenTable.swap {}
-    match addParserTokens tokenTable info with
-    | Except.ok tokenTable => builtinTokenTable.set tokenTable
-    | Except.error msg     => throw (IO.userError s!"invalid builtin parser `{privateToUserName declName}`, {msg}")
+@[noinline] private def updateBuiltinTokens (info : ParserInfo) (declName : Name) : IO Unit :=
+  (PaperLean.nativePath declName).select (updateBuiltinTokensPaperLean info declName) do
+  let tokenTable ← builtinTokenTable.swap {}
+  match addParserTokens tokenTable info with
+  | Except.ok tokenTable => builtinTokenTable.set tokenTable
+  | Except.error msg     => throw (IO.userError s!"invalid builtin parser `{privateToUserName declName}`, {msg}")
 
 def ParserExtension.addEntryImpl (s : State) (e : Entry) : State :=
   match e with
@@ -387,79 +359,18 @@ private def ParserExtension.OLeanEntry.toEntry (s : State) : OLeanEntry → Impo
     let (leading, p) ← mkParserOfConstant s.categories declName
     return Entry.parser catName declName leading p prio
 
-private abbrev ParserRows := Array (Array (ScopedEnvExtension.Entry ParserExtension.OLeanEntry))
-private abbrev ParserStack := ScopedEnvExtension.StateStack
-  ParserExtension.OLeanEntry ParserExtension.Entry ParserExtension.State
-
--- A verified packed row can supply the profitability decision: 0 means unavailable,
--- 1 sparse and 2 dense. Only prepare samples relocated entries within their verified bounds.
-@[extern "lean_paperlean_parser_row_density"]
-private opaque parserRowDensity (data : @& ModuleData)
-    (row : @& Array (ScopedEnvExtension.Entry ParserExtension.OLeanEntry)) : UInt8 := 0
-
--- Missing, unknown and mismatched hints leave rows to the ordinary ordered fold. Never
--- look ahead into raw parser entries: an earlier entry may already be an import error.
-private def hasRepeatedParserTokens (data : Array ModuleData) (rows : ParserRows) : Bool := Id.run do
-  for row in rows, d in data, _ in [:16] do
-    match parserRowDensity d row with
-    | 1 => return false
-    | 2 => return true
-    | _ => pure ()
-  return false
-
--- Duplicate token insertion ordinarily returns all three original fields. Matching
--- their pointers proves structural identity without traversing parser tables or closures.
-private def sameParserFields (a b : ParserExtension.State) : Bool :=
-  let ⟨tokens, kinds, categories⟩ := a
-  let ⟨tokens', kinds', categories'⟩ := b
-  unsafe ptrEq tokens tokens' && ptrEq kinds kinds' && ptrEq categories categories'
-
-private unsafe def addImportedParserEntries
-    (descr : ScopedEnvExtension.Descr ParserExtension.OLeanEntry ParserExtension.Entry ParserExtension.State)
-    (rows : ParserRows) : ImportM ParserStack := do
-  let mode ← PaperLean.importMode
-  if mode == 1 || !hasRepeatedParserTokens (← read).env.header.moduleData rows then
-    return ← PaperLean.addImportedFnFast descr rows
-  if ← PaperLean.importTimingEnabled then IO.eprintln "paperlean-counter parser.deduplicateGlobalTokens"
-  let inject ← if mode == 2 then
-    pure ((← IO.getEnv "PAPERLEAN_IMPORT_CHECK_FAULT") == some "state")
-  else pure false
-  ScopedEnvExtension.foldImported descr rows (mkPtrSet (α := String)) fun s seen entry => do
-    let insert := do return descr.addEntry s (← descr.ofOLeanEntry s entry)
-    match entry with
-    | .token tk =>
-      if tk.isEmpty then return (← insert, mkPtrSet)  -- invalid tokens may reset the trie
-      -- Keep the token alive and compare its address. Distinct objects take the stock path,
-      -- which need not read the full byte count advertised by a damaged compact string.
-      let (old, seen) := Std.HashSet.containsThenInsert seen ⟨tk⟩
-      unless old do return (← insert, seen)
-      -- This skip is the only deviation from the original fold. Compare both transitions
-      -- on the same state before proceeding, so parser loading and its effects run only once.
-      if mode == 2 then
-        let stock ← insert
-        unless !inject && sameParserFields s stock do
-          discard <| PaperLean.checkedImportedState descr.name s stock true
-      return (s, seen)
-    | .parser .. =>
-      let next ← insert
-      -- A failed parser insertion may reset the trie.
-      return (next, if unsafe ptrEq s.tokens next.tokens then seen else mkPtrSet)
-    | _ => return (← insert, seen)
-
--- Install the specialized importer only on this builtin's persistent extension. Other extensions
--- with different ofOLeanEntry or addEntry functions always retain their own registration.
-private unsafe def registerParserExtensionUnsafe
-    (descr : ScopedEnvExtension.Descr ParserExtension.OLeanEntry ParserExtension.Entry ParserExtension.State) :
-    IO ParserExtension := do
-  unless PaperLean.nativeAvailable descr do return ← Lean.registerScopedEnvExtension descr
-  PaperLean.registerScopedEnvExtensionWithImport descr (addImportedParserEntries descr)
-
-@[implemented_by registerParserExtensionUnsafe]
--- Keep the original initializer spelling so precompiled references to its private
--- generated callbacks still resolve. This private constructor accepts only the parser descriptor.
-private opaque registerScopedEnvExtension
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_register_parser_extension"]
+private opaque registerParserExtensionHook
     (descr : ScopedEnvExtension.Descr ParserExtension.OLeanEntry ParserExtension.Entry ParserExtension.State) :
     IO ParserExtension
+
+-- Keep the original initializer spelling so precompiled references to its private
+-- generated callbacks still resolve. This private constructor accepts only the parser descriptor.
+private def registerScopedEnvExtension
+    (descr : ScopedEnvExtension.Descr ParserExtension.OLeanEntry ParserExtension.Entry ParserExtension.State) :
+    IO ParserExtension :=
+  (PaperLean.nativePath descr).select (registerParserExtensionHook descr) (Lean.registerScopedEnvExtension descr)
 
 builtin_initialize parserExtension : ParserExtension ←
   registerScopedEnvExtension {
@@ -913,6 +824,111 @@ def parserOfStackFn (offset : Nat) : ParserFn := fun ctx s => Id.run do
 
 def parserOfStack (offset : Nat) (prec : Nat := 0) : Parser where
   fn := adaptCacheableContextFn ({ · with prec }) (parserOfStackFn offset)
+
+/-! PaperLean deferred builtin token registration and token-deduplicated parser import fold
+(placed after all upstream definitions so upstream closed terms and specializations stay identical
+to official). -/
+
+private builtin_initialize builtinTokenLists : IO.Ref (List (Name × List Token)) ← IO.mkRef []
+
+private def buildBuiltinTokenTable (base : TokenTable) (lists : List (Name × List Token)) :
+    IO TokenTable := do
+  let mut tokens := base
+  for (declName, tks) in lists.reverse do
+    for tk in tks do
+      match addTokenConfig tokens tk with
+      | Except.ok table => tokens := table
+      | Except.error msg =>
+        throw (IO.userError s!"invalid builtin parser `{privateToUserName declName}`, {msg}")
+  return tokens
+
+private def flushBuiltinTokens : IO Unit := do
+  let lists ← builtinTokenLists.swap []
+  unless lists.isEmpty do
+    let tokenTable ← builtinTokenTable.swap {}
+    builtinTokenTable.set (← buildBuiltinTokenTable tokenTable lists)
+
+builtin_initialize PaperLean.builtinRegistrationFlushes.modify (·.push flushBuiltinTokens)
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_parser_mk_initial]
+private def parserMkInitialPaperLeanImpl : IO ParserExtension.State := do
+  flushBuiltinTokens
+  let tokens     ← builtinTokenTable.get
+  let kinds      ← builtinSyntaxNodeKindSetRef.get
+  let categories ← builtinParserCategoriesRef.get
+  pure { tokens := tokens, kinds := kinds, categories := categories }
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_update_builtin_tokens]
+private def updateBuiltinTokensPaperLeanImpl (info : ParserInfo) (declName : Name) : IO Unit := do
+  if (← PaperLean.builtinRegistrationsDeferred) then
+    let tokens := info.collectTokens []
+    if tokens.any (· == "") then
+      builtinTokenLists.set []
+      builtinTokenTable.set {}
+      throw (IO.userError s!"invalid builtin parser `{privateToUserName declName}`, invalid empty symbol")
+    builtinTokenLists.modify fun lists => (declName, tokens) :: lists
+  else
+    let tokenTable ← builtinTokenTable.swap {}
+    match addParserTokens tokenTable info with
+    | Except.ok tokenTable => builtinTokenTable.set tokenTable
+    | Except.error msg     => throw (IO.userError s!"invalid builtin parser `{privateToUserName declName}`, {msg}")
+
+private abbrev ParserRows := Array (Array (ScopedEnvExtension.Entry ParserExtension.OLeanEntry))
+private abbrev ParserStack := ScopedEnvExtension.StateStack
+  ParserExtension.OLeanEntry ParserExtension.Entry ParserExtension.State
+
+@[extern "lean_paperlean_parser_row_density"]
+private opaque parserRowDensity (data : @& ModuleData)
+    (row : @& Array (ScopedEnvExtension.Entry ParserExtension.OLeanEntry)) : UInt8 := 0
+
+private def hasRepeatedParserTokens (data : Array ModuleData) (rows : ParserRows) : Bool := Id.run do
+  for row in rows, d in data, _ in [:16] do
+    match parserRowDensity d row with
+    | 1 => return false
+    | 2 => return true
+    | _ => pure ()
+  return false
+
+private def sameParserFields (a b : ParserExtension.State) : Bool :=
+  let ⟨tokens, kinds, categories⟩ := a
+  let ⟨tokens', kinds', categories'⟩ := b
+  unsafe ptrEq tokens tokens' && ptrEq kinds kinds' && ptrEq categories categories'
+
+private unsafe def addImportedParserEntries
+    (descr : ScopedEnvExtension.Descr ParserExtension.OLeanEntry ParserExtension.Entry ParserExtension.State)
+    (rows : ParserRows) : ImportM ParserStack := do
+  let mode ← PaperLean.importMode
+  if mode == 1 || !hasRepeatedParserTokens (← read).env.header.moduleData rows then
+    return ← PaperLean.addImportedFnFast descr rows
+  if ← PaperLean.importTimingEnabled then IO.eprintln "paperlean-counter parser.deduplicateGlobalTokens"
+  let inject ← if mode == 2 then
+    pure ((← IO.getEnv "PAPERLEAN_IMPORT_CHECK_FAULT") == some "state")
+  else pure false
+  ScopedEnvExtension.foldImported descr rows (mkPtrSet (α := String)) fun s seen entry => do
+    let insert := do return descr.addEntry s (← descr.ofOLeanEntry s entry)
+    match entry with
+    | .token tk =>
+      if tk.isEmpty then return (← insert, mkPtrSet)
+      let (old, seen) := Std.HashSet.containsThenInsert seen ⟨tk⟩
+      unless old do return (← insert, seen)
+      if mode == 2 then
+        let stock ← insert
+        unless !inject && sameParserFields s stock do
+          discard <| PaperLean.checkedImportedState descr.name s stock true
+      return (s, seen)
+    | .parser .. =>
+      let next ← insert
+      return (next, if unsafe ptrEq s.tokens next.tokens then seen else mkPtrSet)
+    | _ => return (← insert, seen)
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_register_parser_extension]
+private unsafe def registerParserExtensionImpl
+    (descr : ScopedEnvExtension.Descr ParserExtension.OLeanEntry ParserExtension.Entry ParserExtension.State) :
+    IO ParserExtension := do
+  PaperLean.registerScopedEnvExtensionWithImport descr (addImportedParserEntries descr)
 
 end Parser
 end Lean

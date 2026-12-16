@@ -1047,4 +1047,8 @@ extern "C" LEAN_EXPORT obj_res lean_io_process_spawn(obj_arg args_) {
     }
 }
 
+extern "C" LEAN_EXPORT uint8 lean_paperlean_always_hook(b_obj_arg) {
+    return 1;
+}
+
 }

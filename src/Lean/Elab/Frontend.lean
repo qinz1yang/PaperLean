@@ -271,25 +271,48 @@ private def setMainModule (snap : Language.Lean.InitialSnapshot) (m : Name) :
     result? := some { parsed with
       processedSnap := .finished none newProcessed } }
 
-/-- PaperLean: the contents of the `.ilean` of `runFrontend`. A top-level `@[noinline]` function
-(not a local `BaseIO` closure, whose pure part `findModuleRefs` the compiler can hoist to where the
-closure is created), so that its work runs on another thread while the `.olean` is written. -/
-@[noinline] private def mkIleanJson (snaps : Language.SnapshotTree) (fileMap : FileMap) (mainModuleName : Name)
-    (headerStx : Syntax) : BaseIO String := do
-  let trees := snaps.getAll.flatMap (match ·.infoTree? with | some t => #[t] | _ => #[])
-  let references := Lean.Server.findModuleRefs fileMap trees (localVars := false)
-  let (moduleRefs, decls) ← references.toLspModuleRefs
-  let ilean := {
-    module        := mainModuleName
-    directImports := Server.collectImports ⟨headerStx⟩
-    references    := moduleRefs
-    decls
-    : Lean.Server.Ilean
-  }
-  return Json.compress $ toJson ilean
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_run_frontend"]
+private opaque runFrontendPaperLeanOwned
+    (input : String)
+    (opts : Options)
+    (fileName : String)
+    (mainModuleName : Name)
+    (trustLevel : UInt32)
+    (oleanFileName? : Option System.FilePath)
+    (ileanFileName? : Option System.FilePath)
+    (jsonOutput : Bool)
+    (errorOnKinds : Array Name)
+    (plugins : Array Plugin)
+    (printStats : Bool)
+    (setup? : Option ModuleSetup)
+    (incrSaveFileName? : Option System.FilePath)
+    (incrLoadFileName? : Option System.FilePath)
+    (incrHeaderSaveFileName? : Option System.FilePath)
+    : IO (Option Environment)
 
--- PaperLean: (not inlined: its body calls PaperLean's code; keeps `runFrontend` signature unchanged for ABI)
-@[noinline] def runFrontendCore
+@[noinline] private def runFrontendPaperLean
+    (input : String)
+    (opts : Options)
+    (fileName : String)
+    (mainModuleName : Name)
+    (trustLevel : UInt32)
+    (oleanFileName? : @& Option System.FilePath)
+    (ileanFileName? : @& Option System.FilePath)
+    (jsonOutput : Bool)
+    (errorOnKinds : @& Array Name)
+    (plugins : Array Plugin)
+    (printStats : Bool)
+    (setup? : @& Option ModuleSetup)
+    (incrSaveFileName? : @& Option System.FilePath)
+    (incrLoadFileName? : @& Option System.FilePath)
+    (incrHeaderSaveFileName? : @& Option System.FilePath)
+    : IO (Option Environment) :=
+  runFrontendPaperLeanOwned input opts fileName mainModuleName trustLevel oleanFileName? ileanFileName?
+    jsonOutput errorOnKinds plugins printStats setup? incrSaveFileName? incrLoadFileName?
+    incrHeaderSaveFileName?
+
+def runFrontend
     (input : String)
     (opts : Options)
     (fileName : String)
@@ -305,8 +328,11 @@ closure is created), so that its work runs on another thread while the `.olean` 
     (incrSaveFileName? : Option System.FilePath := none)
     (incrLoadFileName? : Option System.FilePath := none)
     (incrHeaderSaveFileName? : Option System.FilePath := none)
-    (beforeOutputs? : Option (Environment → IO Unit) := none)
-    : IO (Option Environment) := do
+    : IO (Option Environment) :=
+  (PaperLean.nativePath input).select
+    (runFrontendPaperLean input opts fileName mainModuleName trustLevel oleanFileName? ileanFileName?
+      jsonOutput errorOnKinds plugins printStats setup? incrSaveFileName? incrLoadFileName?
+      incrHeaderSaveFileName?) do
   let startTime := (← IO.monoNanosNow).toFloat / 1000000000
   let inputCtx := Parser.mkInputContext input fileName
   -- default `cmdlineSnapshots` to true (not done as default value for API back-compat reasons)
@@ -363,7 +389,6 @@ closure is created), so that its work runs on another thread while the `.olean` 
 
   -- reporting should be done before any early exit from the function
   let hasErrors ← snaps.runAndReport opts jsonOutput severityOverrides
-  PaperLean.SectionVars.writeReuseStats fileName
 
   let some cmdState := Language.Lean.waitForFinalCmdState? snap
     | return none
@@ -410,6 +435,148 @@ closure is created), so that its work runs on another thread while the `.olean` 
   if hasErrors then
     return none
 
+  if let some oleanFileName := oleanFileName? then
+    profileitIO ".olean serialization" finalOpts do
+      let commandLints := collectCommandLints snaps none #[]
+      let env ← Linter.recordLints inputCtx.fileMap env commandLints
+      writeModule (writeIR := !Compiler.compiler.postponeCompile.get finalOpts) env oleanFileName
+
+  if let some ileanFileName := ileanFileName? then
+    let trees := snaps.getAll.flatMap (match ·.infoTree? with | some t => #[t] | _ => #[])
+    let references := Lean.Server.findModuleRefs inputCtx.fileMap trees (localVars := false)
+    let (moduleRefs, decls) ← references.toLspModuleRefs
+    let ilean := {
+      module        := mainModuleName
+      directImports := Server.collectImports ⟨snap.stx⟩
+      references    := moduleRefs
+      decls
+      : Lean.Server.Ilean
+    }
+    IO.FS.writeFile ileanFileName $ Json.compress $ toJson ilean
+
+  if let some out := trace.profiler.output.get? opts then
+    let traceStates := snaps.getAll.map (·.traces)
+    let profile ← Firefox.Profile.export mainModuleName.toString startTime traceStates opts
+    IO.FS.writeFile ⟨out⟩ <| Json.compress <| toJson profile
+  else if trace.profiler.serve.get finalOpts then
+    let traceStates := snaps.getAll.map (·.traces)
+    let profile ← Firefox.Profile.export mainModuleName.toString startTime traceStates opts
+    Firefox.Profile.serve <| Json.compress <| toJson profile
+
+  -- no point in freeing the snapshot graph and all referenced data this close to process exit
+  Runtime.forget snaps
+  return some env
+
+/-- PaperLean: the contents of the `.ilean` of `runFrontend`. A top-level `@[noinline]` function
+(not a local `BaseIO` closure, whose pure part `findModuleRefs` the compiler can hoist to where the
+closure is created), so that its work runs on another thread while the `.olean` is written. -/
+@[noinline] private def mkIleanJson (snaps : Language.SnapshotTree) (fileMap : FileMap) (mainModuleName : Name)
+    (headerStx : Syntax) : BaseIO String := do
+  let trees := snaps.getAll.flatMap (match ·.infoTree? with | some t => #[t] | _ => #[])
+  let references := Lean.Server.findModuleRefs fileMap trees (localVars := false)
+  let (moduleRefs, decls) ← references.toLspModuleRefs
+  let ilean := {
+    module        := mainModuleName
+    directImports := Server.collectImports ⟨headerStx⟩
+    references    := moduleRefs
+    decls
+    : Lean.Server.Ilean
+  }
+  return Json.compress $ toJson ilean
+
+-- PaperLean: (not inlined: its body calls PaperLean's code; keeps `runFrontend` signature unchanged for ABI)
+@[noinline] def runFrontendCore
+    (input : String)
+    (opts : Options)
+    (fileName : String)
+    (mainModuleName : Name)
+    (trustLevel : UInt32 := 0)
+    (oleanFileName? : Option System.FilePath := none)
+    (ileanFileName? : Option System.FilePath := none)
+    (jsonOutput : Bool := false)
+    (errorOnKinds : Array Name := #[])
+    (plugins : Array Plugin := #[])
+    (printStats : Bool := false)
+    (setup? : Option ModuleSetup := none)
+    (incrSaveFileName? : Option System.FilePath := none)
+    (incrLoadFileName? : Option System.FilePath := none)
+    (incrHeaderSaveFileName? : Option System.FilePath := none)
+    (beforeOutputs? : Option (Environment → IO Unit) := none)
+    : IO (Option Environment) := do
+  let startTime := (← IO.monoNanosNow).toFloat / 1000000000
+  let inputCtx := Parser.mkInputContext input fileName
+  let opts := Lean.internal.cmdlineSnapshots.setIfNotSet opts incrSaveFileName?.isNone
+  let opts := Elab.async.setIfNotSet opts true
+  let ctx := { inputCtx with }
+  let setup stx := do
+    if let some setup := setup? then
+      liftM <| setup.dynlibs.forM Lean.loadDynlib
+      return .ok {
+        trustLevel
+        package? := setup.package?
+        mainModuleName := setup.name
+        isModule := strictOr setup.isModule stx.isModule
+        imports := setup.imports?.getD stx.imports
+        plugins := plugins ++ setup.plugins
+        importArts := setup.importArts
+        opts := opts.mergeBy (fun _ _ hOpt => hOpt) setup.options.toOptions
+      }
+    else
+      return .ok {
+        imports := stx.imports
+        isModule := stx.isModule
+        mainModuleName, opts, trustLevel, plugins
+      }
+  let old? ← incrLoadFileName?.mapM fun incrFile => do
+    let incr ← unsafe loadIncrSnapshot incrFile
+    let snap := setMainModule incr.snap mainModuleName
+    if let some res := snap.processedResult.get then
+      withImporting do
+        unsafe Lean.runInitAttrsForModules res.cmdState.env incr.initModIdxs opts
+      unsafe enableInitializersExecution
+    return snap
+  let processor := Language.Lean.process
+  let snap ← processor setup old? ctx
+  let snaps := Language.toSnapshotTree snap
+  let severityOverrides := errorOnKinds.foldl (·.insert · .error) {}
+
+  let hasErrors ← snaps.runAndReport opts jsonOutput severityOverrides
+  PaperLean.SectionVars.writeReuseStats fileName
+
+  let some cmdState := Language.Lean.waitForFinalCmdState? snap
+    | return none
+
+  let mut env := cmdState.env
+  let finalOpts := cmdState.scopes[0]!.opts
+
+  let codeQualityEntryTasks := Language.Lean.foldCmdSnaps? snap #[]
+    (· ++ ·.elabSnap.resultSnap.get.codeQualityEntryTasks) |>.getD #[]
+  for task in codeQualityEntryTasks do
+    env := Lean.Linter.codeQualityLogExt.modifyState env fun entries => entries ++ task.get
+
+  let saveSnap (incrFile : System.FilePath) (snapToSave : Language.Lean.InitialSnapshot) :
+      IO Unit := do
+    let toSave : IncrSnapshot :=
+      { snap := snapToSave, initModIdxs := getRegularInitAttrModIdxs env }
+    let compactor ← (unsafe CompactedRegion.save incrFile `_snap toSave
+      env.header.regions none (allowClosures := true))
+    let moduleArts := regionsToModuleArtifacts env.header.regions
+    IO.FS.writeFile (incrFile.addExtension "deps") (toJson moduleArts).compress
+    Runtime.forget compactor
+
+  if let some incrFile := incrSaveFileName? then
+    resolveCancelTokensForSave (Language.toSnapshotTree snap)
+    saveSnap incrFile snap
+
+  if let some incrFile := incrHeaderSaveFileName? then
+    saveSnap incrFile (Language.Lean.truncateToHeader snap)
+
+  if printStats then
+    env.displayStats
+
+  if hasErrors then
+    return none
+
   if ← PaperLean.heartbeatsEnabled then
     PaperLean.writeHeartbeats mainModuleName.toString PaperLean.version PaperLean.build Lean.githash
 
@@ -443,28 +610,28 @@ closure is created), so that its work runs on another thread while the `.olean` 
     let profile ← Firefox.Profile.export mainModuleName.toString startTime traceStates opts
     Firefox.Profile.serve <| Json.compress <| toJson profile
 
-  -- no point in freeing the snapshot graph and all referenced data this close to process exit
   Runtime.forget snaps
   PaperLean.epochMark "frontend.end"
   return some env
 
--- PaperLean: preserve exact upstream `runFrontend` signature and ABI.
-@[noinline] def runFrontend
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_run_frontend]
+private def runFrontendPaperLeanImpl
     (input : String)
     (opts : Options)
     (fileName : String)
     (mainModuleName : Name)
-    (trustLevel : UInt32 := 0)
-    (oleanFileName? : Option System.FilePath := none)
-    (ileanFileName? : Option System.FilePath := none)
-    (jsonOutput : Bool := false)
-    (errorOnKinds : Array Name := #[])
-    (plugins : Array Plugin := #[])
-    (printStats : Bool := false)
-    (setup? : Option ModuleSetup := none)
-    (incrSaveFileName? : Option System.FilePath := none)
-    (incrLoadFileName? : Option System.FilePath := none)
-    (incrHeaderSaveFileName? : Option System.FilePath := none)
+    (trustLevel : UInt32)
+    (oleanFileName? : Option System.FilePath)
+    (ileanFileName? : Option System.FilePath)
+    (jsonOutput : Bool)
+    (errorOnKinds : Array Name)
+    (plugins : Array Plugin)
+    (printStats : Bool)
+    (setup? : Option ModuleSetup)
+    (incrSaveFileName? : Option System.FilePath)
+    (incrLoadFileName? : Option System.FilePath)
+    (incrHeaderSaveFileName? : Option System.FilePath)
     : IO (Option Environment) :=
   runFrontendCore input opts fileName mainModuleName trustLevel oleanFileName? ileanFileName?
     jsonOutput errorOnKinds plugins printStats setup? incrSaveFileName? incrLoadFileName?

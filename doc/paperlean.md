@@ -13,6 +13,10 @@ workspace configuration cache if `lakefile.lean` needs elaborating):
 1. **Workspace data directory (`<workspace>/.lake/paperlean/` and its lock file):**
    - `<workspace>/.lake/paperlean-lock.paperlean`: workspace lock file serializing commands that
      mutate prepared data against builds that read it.
+   - `<workspace>/.lake/paperlean-lock-build.paperlean` and `paperlean-lock-gate.paperlean`: a build
+     holds the first (shared) exactly while it holds the lock; the second is held for a moment around
+     every taking and releasing of both, so that a refused command names its reason exactly (another
+     command changing the data, or a build using it). Like the lock file, they are never deleted.
    - `env.json`: atomic manifest listing the workspace's active prepared data (version, build ID,
      Lean githash, target platform, cache root, pack bindings, import image, native manifests,
      root packs).
@@ -157,7 +161,9 @@ official Lean:
   effective official invocation (`weakLeanArgs`, `leanArgs`, and current workspace `ModuleSetup`),
   and kernel-observed external elaboration inputs (including content hash, symlink targets, and stat
   metadata, verified stable between pre-read syscall entry and post-exit so mid-run mutations
-  decline publication/reuse), and record
+  decline publication/reuse). The kernel syscall tracer is currently built for x86-64 Linux only;
+  on Linux aarch64, official checks take the fail-closed untracked fallback and do not cache
+  verdicts across runs, so flagged modules are re-checked on each build. Reports also record
   diagnostic source positions `(posLine, posCol)` against each declaration's recorded source range
   `(line, col)..(endLine, endCol)`. Per-declaration status reports `"official_passed"`,
   `"official_failed"` (when an official error falls unambiguously within that declaration's span),

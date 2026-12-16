@@ -25,8 +25,8 @@ A proof that exhausts Lean’s heartbeat budget may pass in PaperLean. The guara
 ## How to use
 
 ```bash
-elan toolchain install qinz1yang/PaperLean:v0.2.6-lean4.36.0
-elan run qinz1yang/PaperLean:v0.2.6-lean4.36.0 paperlean install
+elan toolchain install qinz1yang/PaperLean:v0.2.7-lean4.36.0
+elan run qinz1yang/PaperLean:v0.2.7-lean4.36.0 paperlean install
 ```
 
 In a project on Lean `v4.36.0`:
@@ -37,7 +37,7 @@ paperlean prepare
 paperlean build
 ```
 
-When invoked via the installed `paperlean` wrapper (leaving the project's `lean-toolchain` on official `v4.36.0`), `lake build` continues to run official Lean. If you invoke the PaperLean toolchain's own `lake build` directly, PaperLean's acceleration remains off unless enabled via `paperlean build` (or `PAPERLEAN_ACCELERATE=1`), though the fork's Lake binary is still used (including its config-import handling). `paperlean prepare` compiles the tactics, elaborators and linters of the dependencies to native code, and packs their built `.olean` files with prebuilt import states. The packs and native code are kept per package in a cache that all projects share (`~/.cache/paperlean`, or `PAPERLEAN_CACHE_DIR`), so a second project on the same Mathlib reuses them, and running `paperlean prepare` again redoes only the packages whose files changed; `paperlean clean --cache` deletes what no project uses. External tools can query or run under validated acceleration variables with `paperlean env`, and `paperlean build --official-heartbeats` flags and re-checks declarations near `maxHeartbeats` against official Lean. See [doc/paperlean.md](doc/paperlean.md) for the prepare contract, write paths, invalidation and fallback rules, concurrency limits, symlinked packages, and known limitations. Every declaration of the project is still elaborated and checked by the kernel. This release is for Linux x86-64. Where normal code is not accelerated, `paperlean build` says so: a short summary at its end of what was not reused, why, and where.
+When invoked via the installed `paperlean` wrapper (leaving the project's `lean-toolchain` on official `v4.36.0`), `lake build` continues to run official Lean. If you invoke the PaperLean toolchain's own `lake build` directly, PaperLean's acceleration remains off unless enabled via `paperlean build` (or `PAPERLEAN_ACCELERATE=1`), though the fork's Lake binary is still used (including its config-import handling). `paperlean prepare` compiles the tactics, elaborators and linters of the dependencies to native code, and packs their built `.olean` files with prebuilt import states. The packs and native code are kept per package in a cache that all projects share (`~/.cache/paperlean`, or `PAPERLEAN_CACHE_DIR`), so a second project on the same Mathlib reuses them, and running `paperlean prepare` again redoes only the packages whose files changed; `paperlean clean --cache` deletes what no project uses. External tools can query or run under validated acceleration variables with `paperlean env`, and `paperlean build --official-heartbeats` flags and re-checks declarations near `maxHeartbeats` against official Lean. See [doc/paperlean.md](doc/paperlean.md) for the prepare contract, write paths, invalidation and fallback rules, concurrency limits, symlinked packages, and known limitations. Every declaration of the project is still elaborated and checked by the kernel. This release is for Linux (x86-64 and aarch64). Where normal code is not accelerated, `paperlean build` says so: a short summary at its end of what was not reused, why, and where.
 
 ## Quadratic growth in Lean
 

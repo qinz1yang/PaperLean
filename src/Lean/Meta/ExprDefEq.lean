@@ -8,6 +8,7 @@ prelude
 public import Lean.Meta.UnificationHint
 public import Lean.Util.OccursCheck
 import Lean.Meta.WHNF
+import Lean.PaperLean.Base
 public section
 namespace Lean.Meta
 
@@ -21,11 +22,6 @@ register_builtin_option backward.isDefEq.lazyProjDelta : Bool := {
 register_builtin_option backward.isDefEq.lazyWhnfCore : Bool := {
   defValue := true
   descr    := "specifies transparency mode when normalizing constraints of the form `(f a).i =?= s`, if `true` only reducible definitions and instances are unfolded when reducing `f a`. Otherwise, the default setting is used"
-}
-
-register_builtin_option paperlean.defeqCache : Bool := {
-  defValue := true
-  descr    := "PaperLean: reuse permanent definitional equality results across top-level isExprDefEq calls under incrementally verified metavariable-free local contexts (override with PAPERLEAN_DEFEQ_CACHE=0/1)"
 }
 
 /--
@@ -2444,17 +2440,6 @@ inductive DefEqCacheKind where
   | transient -- problem has mvars or is using nonstandard configuration, we should use transient cache
   | permanent -- problem does not have mvars and we are using standard config, we can use one persistent cache.
 
-/-- PaperLean: whether `instantiateMVars e` leaves `e` and the metavariable context as they are
-(`src/paperlean/mvars_probe.cpp`). -/
-@[extern "lean_paperlean_mvars_instantiated"]
-opaque _root_.Lean.PaperLean.mvarsInstantiated (mctx : @& MetavarContext) (e : @& Expr) : Bool
-
-/-- PaperLean: `instantiateMVars e`, skipped where it would change nothing. -/
-private def instantiateMVarsAtDefEq (e : Expr) : MetaM Expr := do
-  if e.hasMVar && PaperLean.nativeAvailable e && PaperLean.mvarsInstantiated (← getMCtx) e then
-    return e
-  instantiateMVars e
-
 private def getDefEqCacheKind (t s : Expr) : MetaM DefEqCacheKind := do
   if t.hasMVar || s.hasMVar || (← read).customCanUnfoldPredicate?.isSome then
     return .transient
@@ -2467,38 +2452,6 @@ Structure for storing defeq cache key information.
 structure DefEqCacheKeyInfo where
   kind : DefEqCacheKind
   key  : DefEqCacheKey
-
-private unsafe def sameObjUnsafe {α : Type u} (a b : @& α) : Bool := ptrEq a b
-
-@[implemented_by sameObjUnsafe]
-private opaque sameObj {α : Type u} (a b : @& α) : Bool
-
-@[extern "lean_paperlean_defeq_cache_env"]
-private opaque defeqCacheEnvOverride : BaseIO UInt8
-
-@[extern "lean_paperlean_lctx_has_mvar"]
-private opaque lctxHasMVarNative (lctx : @& LocalContext) : Bool
-
-@[extern "lean_paperlean_defeq_probe"]
-private opaque defeqCrossProbe
-    (env : @& Environment) (opts : @& Options) (isClosed : Bool)
-    (lctx : @& LocalContext) (linst : @& LocalInstances)
-    (configKey modeFlags keyHash : UInt64)
-    (lhs rhs : @& Expr) (ngen : @& NameGenerator) : BaseIO LBool
-
-@[extern "lean_paperlean_defeq_store"]
-private opaque defeqCrossStore
-    (env : @& Environment) (opts : @& Options) (isClosed : Bool)
-    (lctx : @& LocalContext) (linst : @& LocalInstances)
-    (configKey modeFlags keyHash : UInt64)
-    (lhs rhs : @& Expr) (ngen : @& NameGenerator) (result : Bool) : BaseIO Unit
-
-private def defeqCrossEnabled (opts : Options) : BaseIO Bool := do
-  if !PaperLean.nativeAvailable opts then return false
-  match ← defeqCacheEnvOverride with
-  | 0 => return false
-  | 1 => return true
-  | _ => return paperlean.defeqCache.get opts
 
 private def mkCacheKey (t s : Expr) : MetaM DefEqCacheKeyInfo := do
   let kind ← getDefEqCacheKind t s
@@ -2523,7 +2476,7 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
     Otherwise, the key is invalid after the assignment is "backtracked".
     See issue #1870 for an example.
     -/
-    let key ← mkDefEqCacheKey (← instantiateMVarsAtDefEq key.lhs) (← instantiateMVarsAtDefEq key.rhs)
+    let key ← mkDefEqCacheKey (← instantiateMVars key.lhs) (← instantiateMVars key.rhs)
     modifyDefEqTransientCache fun c => c.insert key result
 
 private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := do
@@ -2533,8 +2486,13 @@ private def whnfCoreAtDefEq (e : Expr) : MetaM Expr := do
     whnfCore e
 
 set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_is_expr_def_eq_aux"]
+private opaque isExprDefEqAuxPaperLean (t : Expr) (s : Expr) : MetaM Bool
+
+set_option compiler.ignoreBorrowAnnotation true in
 @[export lean_is_expr_def_eq]
-partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecDepth do
+partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool :=
+  (PaperLean.nativePath t).select (isExprDefEqAuxPaperLean t s) <| withIncRecDepth do
   withTraceNodeBefore `Meta.isDefEq (fun _ => do
     -- unrestricted: trace collection only
     if trace.Meta.isDefEq.printTransparency.get (← getOptionsUnrestricted) then
@@ -2592,6 +2550,118 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
       outer invocations or not. It is not perfect (we may assign mvars in nested calls), but it should work well enough in practice,
       and prevent repeated traversals in nested calls.
     -/
+    let t ← instantiateMVars t
+    let s ← instantiateMVars s
+    let numPostponed ← getNumPostponed
+    let k ← mkCacheKey t s
+    match (← getCachedResult k) with
+    | .true  =>
+      trace[Meta.isDefEq.cache] "cache hit 'true' for {t} =?= {s}"
+      return true
+    | .false =>
+      trace[Meta.isDefEq.cache] "cache hit 'false' for {t} =?= {s}"
+      return false
+    | .undef =>
+      let result ← isExprDefEqExpensive t s
+      if numPostponed == (← getNumPostponed) then
+        trace[Meta.isDefEq.cache] "cache {result} for {t} =?= {s}"
+        cacheResult k result
+      return result
+
+builtin_initialize
+  registerTraceClass `Meta.isDefEq
+  registerTraceClass `Meta.isDefEq.stuck
+  registerTraceClass `Meta.isDefEq.stuckMVar (inherited := true)
+  registerTraceClass `Meta.isDefEq.cache
+  registerTraceClass `Meta.isDefEq.foApprox (inherited := true)
+  registerTraceClass `Meta.isDefEq.onFailure (inherited := true)
+  registerTraceClass `Meta.isDefEq.constApprox (inherited := true)
+  registerTraceClass `Meta.isDefEq.delta
+  registerTraceClass `Meta.isDefEq.delta.unfoldLeft (inherited := true)
+  registerTraceClass `Meta.isDefEq.delta.unfoldRight (inherited := true)
+  registerTraceClass `Meta.isDefEq.delta.unfoldLeftRight (inherited := true)
+  registerTraceClass `Meta.isDefEq.assign
+  registerTraceClass `Meta.isDefEq.assign.checkTypes (inherited := true)
+  registerTraceClass `Meta.isDefEq.assign.outOfScopeFVar (inherited := true)
+  registerTraceClass `Meta.isDefEq.assign.beforeMkLambda (inherited := true)
+  registerTraceClass `Meta.isDefEq.assign.typeError (inherited := true)
+  registerTraceClass `Meta.isDefEq.assign.occursCheck (inherited := true)
+  registerTraceClass `Meta.isDefEq.assign.readOnlyMVarWithBiggerLCtx (inherited := true)
+  registerTraceClass `Meta.isDefEq.eta.struct
+  registerTraceClass `Meta.isDefEq.transparency (inherited := true)
+
+register_builtin_option paperlean.defeqCache : Bool := {
+  defValue := true
+  descr    := "PaperLean: reuse permanent definitional equality results across top-level isExprDefEq calls under incrementally verified metavariable-free local contexts (override with PAPERLEAN_DEFEQ_CACHE=0/1)"
+}
+
+/-- PaperLean: whether `instantiateMVars e` leaves `e` and the metavariable context as they are
+(`src/paperlean/mvars_probe.cpp`). -/
+@[extern "lean_paperlean_mvars_instantiated"]
+opaque _root_.Lean.PaperLean.mvarsInstantiated (mctx : @& MetavarContext) (e : @& Expr) : Bool
+
+/-- PaperLean: `instantiateMVars e`, skipped where it would change nothing. -/
+private def instantiateMVarsAtDefEq (e : Expr) : MetaM Expr := do
+  if e.hasMVar && PaperLean.nativeAvailable e && PaperLean.mvarsInstantiated (← getMCtx) e then
+    return e
+  instantiateMVars e
+
+private unsafe def sameObjUnsafe {α : Type u} (a b : @& α) : Bool := ptrEq a b
+
+@[implemented_by sameObjUnsafe]
+private opaque sameObj {α : Type u} (a b : @& α) : Bool
+
+@[extern "lean_paperlean_defeq_cache_env"]
+private opaque defeqCacheEnvOverride : BaseIO UInt8
+
+@[extern "lean_paperlean_lctx_has_mvar"]
+private opaque lctxHasMVarNative (lctx : @& LocalContext) : Bool
+
+@[extern "lean_paperlean_defeq_probe"]
+private opaque defeqCrossProbe
+    (env : @& Environment) (opts : @& Options) (isClosed : Bool)
+    (lctx : @& LocalContext) (linst : @& LocalInstances)
+    (configKey modeFlags keyHash : UInt64)
+    (lhs rhs : @& Expr) (ngen : @& NameGenerator) : BaseIO LBool
+
+@[extern "lean_paperlean_defeq_store"]
+private opaque defeqCrossStore
+    (env : @& Environment) (opts : @& Options) (isClosed : Bool)
+    (lctx : @& LocalContext) (linst : @& LocalInstances)
+    (configKey modeFlags keyHash : UInt64)
+    (lhs rhs : @& Expr) (ngen : @& NameGenerator) (result : Bool) : BaseIO Unit
+
+private def defeqCrossEnabled (opts : Options) : BaseIO Bool := do
+  if !PaperLean.nativeAvailable opts then return false
+  match ← defeqCacheEnvOverride with
+  | 0 => return false
+  | 1 => return true
+  | _ => return paperlean.defeqCache.get opts
+
+private def cacheResultPaperLean (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Unit := do
+  let key := keyInfo.key
+  match keyInfo.kind with
+  | .permanent => modifyDefEqPermCache fun c => c.insert key result
+  | .transient =>
+    let key ← mkDefEqCacheKey (← instantiateMVarsAtDefEq key.lhs) (← instantiateMVarsAtDefEq key.rhs)
+    modifyDefEqTransientCache fun c => c.insert key result
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_is_expr_def_eq_aux]
+private partial def isExprDefEqAuxPaperLeanImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecDepth do
+  withTraceNodeBefore `Meta.isDefEq (fun _ => do
+    if trace.Meta.isDefEq.printTransparency.get (← getOptionsUnrestricted) then
+      return m!"[{toString (← getTransparency)}] {t} =?= {s}"
+    else
+      return m!"{t} =?= {s}") do
+  checkSystem "isDefEq"
+  whenUndefDo (isDefEqQuick t s) do
+  whenUndefDo (isDefEqProofIrrel t s) do
+  let t' ← whnfCoreAtDefEq t
+  let s' ← whnfCoreAtDefEq s
+  if t != t' || s != s' then
+    isExprDefEqAuxPaperLeanImpl t' s'
+  else
     let t ← instantiateMVarsAtDefEq t
     let s ← instantiateMVarsAtDefEq s
     let numPostponed ← getNumPostponed
@@ -2604,9 +2674,6 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
       trace[Meta.isDefEq.cache] "cache hit 'false' for {t} =?= {s}"
       return false
     | .undef =>
-      -- PaperLean 16(a): context-keyed cross-call reuse for `.permanent` defeq problems under
-      -- incrementally verified metavariable-free local contexts (guarded against dep-recording,
-      -- tracing, diagnostics, and any state/env/message/assignment side effects).
       let coreCtx ← readThe Core.Context
       let metaCtx ← read
       let canCross ←
@@ -2631,10 +2698,10 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
         match ← defeqCrossProbe env0 coreCtx.options isClosed metaCtx.lctx metaCtx.localInstances
             k.key.configKey modeFlags keyHash k.key.lhs k.key.rhs coreSt0.ngen with
         | .true =>
-          cacheResult k true
+          cacheResultPaperLean k true
           return true
         | .false =>
-          cacheResult k false
+          cacheResultPaperLean k false
           return false
         | .undef =>
           let mctx0 ← getMCtx
@@ -2642,7 +2709,7 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
           let result ← isExprDefEqExpensive t s
           if numPostponed == (← getNumPostponed) then
             trace[Meta.isDefEq.cache] "cache {result} for {t} =?= {s}"
-            cacheResult k result
+            cacheResultPaperLean k result
             let coreSt1 ← getThe Core.State
             let mctx1 ← getMCtx
             if sameObj coreSt1.env env0 && sameObj coreSt1.messages msgs0 &&
@@ -2656,29 +2723,7 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
         let result ← isExprDefEqExpensive t s
         if numPostponed == (← getNumPostponed) then
           trace[Meta.isDefEq.cache] "cache {result} for {t} =?= {s}"
-          cacheResult k result
+          cacheResultPaperLean k result
         return result
-
-builtin_initialize
-  registerTraceClass `Meta.isDefEq
-  registerTraceClass `Meta.isDefEq.stuck
-  registerTraceClass `Meta.isDefEq.stuckMVar (inherited := true)
-  registerTraceClass `Meta.isDefEq.cache
-  registerTraceClass `Meta.isDefEq.foApprox (inherited := true)
-  registerTraceClass `Meta.isDefEq.onFailure (inherited := true)
-  registerTraceClass `Meta.isDefEq.constApprox (inherited := true)
-  registerTraceClass `Meta.isDefEq.delta
-  registerTraceClass `Meta.isDefEq.delta.unfoldLeft (inherited := true)
-  registerTraceClass `Meta.isDefEq.delta.unfoldRight (inherited := true)
-  registerTraceClass `Meta.isDefEq.delta.unfoldLeftRight (inherited := true)
-  registerTraceClass `Meta.isDefEq.assign
-  registerTraceClass `Meta.isDefEq.assign.checkTypes (inherited := true)
-  registerTraceClass `Meta.isDefEq.assign.outOfScopeFVar (inherited := true)
-  registerTraceClass `Meta.isDefEq.assign.beforeMkLambda (inherited := true)
-  registerTraceClass `Meta.isDefEq.assign.typeError (inherited := true)
-  registerTraceClass `Meta.isDefEq.assign.occursCheck (inherited := true)
-  registerTraceClass `Meta.isDefEq.assign.readOnlyMVarWithBiggerLCtx (inherited := true)
-  registerTraceClass `Meta.isDefEq.eta.struct
-  registerTraceClass `Meta.isDefEq.transparency (inherited := true)
 
 end Lean.Meta

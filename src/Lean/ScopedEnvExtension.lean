@@ -99,6 +99,21 @@ def ScopedEntries.insert (scopedEntries : ScopedEntries β) (ns : Name) (b : β)
   | none    => { map := scopedEntries.map.insert ns <| ({} : PArray β).push b }
   | some bs => { map := scopedEntries.map.insert ns <| bs.push b }
 
+def addImportedFn (descr : Descr α β σ) (as : Array (Array (Entry α))) : ImportM (StateStack α β σ) := do
+  let mut s ← descr.mkInitial
+  let mut scopedEntries : ScopedEntries β := {}
+  for a in as do
+    for e in a do
+      match e with
+      | Entry.global a =>
+        let b ← descr.ofOLeanEntry s a
+        s := descr.addEntry s b
+      | Entry.scoped ns a =>
+        let b ← descr.ofOLeanEntry s a
+        scopedEntries := scopedEntries.insert ns b
+  s := descr.finalizeImport s
+  return { stateStack := [ { state := s } ], scopedEntries := scopedEntries }
+
 /-- PaperLean: the state stack an import fold returns, built in this one compiled function (no inlined copies,
 and no instance argument to specialize it): the defaults of its `State` (`scopeChangedDecls := #[]` since v4.36.0)
 are static constants of the code that builds it, so every fold (`addImportedFn`, the parser's fold,
@@ -125,10 +140,6 @@ the initial state, scoped entry conversion and finalization always use the descr
         scopedEntries := scopedEntries.insert ns b
   s := descr.finalizeImport s
   return importedStateStack s scopedEntries
-
-def addImportedFn (descr : Descr α β σ) (as : Array (Array (Entry α))) : ImportM (StateStack α β σ) :=
-  foldImported descr as () fun s _ a => do
-    return (descr.addEntry s (← descr.ofOLeanEntry s a), ())
 
 /-- PaperLean: `addImportedFn`, with the state of the global entries built faster, which is the
 function that extensions run on import. -/
@@ -317,6 +328,7 @@ def ScopedEnvExtension.add [Monad m] [MonadResolveName m] [MonadEnv m] (ext : Sc
   let ns ← getCurrNamespace
   modifyEnv (ext.addCore · b kind ns)
 
+set_option compiler.ignoreBorrowAnnotation true in
 /-- PaperLean: `ScopedEnvExtension.getState` while this thread records environment accesses (below). -/
 @[extern "lean_paperlean_scoped_state_recorded"]
 private opaque recordStateOwned {α β σ : Type} [Inhabited σ] (ext : ScopedEnvExtension α β σ)
@@ -355,6 +367,7 @@ private unsafe def recordStateCore {α β σ : Type} (inst : Inhabited σ)
 
 -- (the read and its record count no heartbeats; at one type: the `extern` above has no parameters for
 -- the types, an `export` would)
+set_option compiler.ignoreBorrowAnnotation true in
 @[export lean_paperlean_scoped_state_recorded]
 private unsafe def recordStateImpl (inst : Inhabited NonScalar)
     (ext : ScopedEnvExtension NonScalar NonScalar NonScalar) (env : Environment)

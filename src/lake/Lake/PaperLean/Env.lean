@@ -417,6 +417,21 @@ a third could no longer see. -/
 public def dataLockFile (dir : FilePath) : FilePath :=
   dir.withFileName s!"{dir.fileName.getD "paperlean"}-lock.paperlean"
 
+/-- The build marker, a side file next to `dataLockFile dir` (`.lake/paperlean-lock-build.paperlean`),
+never deleted either. Every build (`withDataInUse`) holds it shared exactly while it holds the data's
+lock shared; nothing else locks it but the probe of `withDataLock`, which tells a build from a command
+that changes the data by it. -/
+public def dataBuildLockFile (dir : FilePath) : FilePath :=
+  dir.withFileName s!"{dir.fileName.getD "paperlean"}-lock-build.paperlean"
+
+/-- The gate, a side file next to `dataLockFile dir` (`.lake/paperlean-lock-gate.paperlean`), never
+deleted either. It is held exclusively, for the moment each takes, around every taking and releasing of
+the data's lock and of the build marker, and around the probe of `withDataLock`: the probe then sees the
+holders as they are, not as they were a moment before (two separate probes, without it, named a build
+when the holder had been another command that ended between them). -/
+public def dataGateFile (dir : FilePath) : FilePath :=
+  dir.withFileName s!"{dir.fileName.getD "paperlean"}-lock-gate.paperlean"
+
 /-- Opens the file `lock`, which `withDataLock` and `withDataInUse` lock. -/
 def openDataLock (lock : FilePath) : IO IO.FS.Handle := do
   if ← isSpecialFile lock then throw <| IO.userError "it is not a regular file"
@@ -431,46 +446,64 @@ def openDataLock (lock : FilePath) : IO IO.FS.Handle := do
   if ← isSpecialFile lock then throw <| IO.userError "it is not a regular file"
   IO.FS.Handle.mk lock .readWrite
 
+/-- Runs `act` holding the gate `gate` (`dataGateFile`), which every process holds only for a moment. -/
+def withGate (gate : IO.FS.Handle) (act : IO α) : IO α := do
+  gate.lock (exclusive := true)
+  try act finally gate.unlock
+
 /--
 Runs `act` holding the exclusive lock of the prepared data in `dir` (an operating-system lock on
 `dataLockFile dir`, released when the process ends). If another process holds it, exclusively or as
 a build does (`withDataInUse`), refuses at once (`paperlean` commands of a workspace do not wait for
-each other). So does a lock file that cannot be opened: these commands change the data, which the lock
-must protect from a build.
+each other), naming which: under the gate (`dataGateFile`), a build holds the build marker
+(`dataBuildLockFile`) exactly while it holds the data's lock, so a held marker means a build, a free
+one another command. So does a lock file that cannot be opened: these commands change the data, which
+the lock must protect from a build.
 -/
 public def withDataLock [Monad m] [MonadFinally m] [MonadLiftT IO m] (dir : FilePath) (act : m α) : m α := do
-  let lock := dataLockFile dir
-  let acquire : IO IO.FS.Handle := do
-    let h ← try openDataLock lock catch e =>
-      throw <| IO.userError s!"cannot open {lock}: {firstLine e}. If it is damaged, delete it. Nothing \
+  let open' (f : FilePath) : IO IO.FS.Handle := do
+    try openDataLock f catch e =>
+      throw <| IO.userError s!"cannot open {f}: {firstLine e}. If it is damaged, delete it. Nothing \
         was changed."
-    unless ← h.tryLock (exclusive := true) do
-      if ← h.tryLock (exclusive := false) then
-        h.unlock
+  let acquire : IO (IO.FS.Handle × IO.FS.Handle) := do
+    let h ← open' (dataLockFile dir)
+    let marker ← open' (dataBuildLockFile dir)
+    let gate ← open' (dataGateFile dir)
+    withGate gate do
+      unless ← h.tryLock (exclusive := true) do
+        if ← marker.tryLock (exclusive := true) then
+          marker.unlock
+          throw <| IO.userError s!"another paperlean command is changing the prepared data in {dir}; \
+            wait for it to finish. Nothing was changed."
         throw <| IO.userError s!"a paperlean build is using the prepared data in {dir}; run this \
           command after it. Nothing was changed."
-      throw <| IO.userError s!"another paperlean command is changing the prepared data in {dir}; \
-        wait for it to finish. Nothing was changed."
-    return h
-  let h ← liftM (m := IO) acquire
-  try act finally liftM (m := IO) h.unlock
+    return (h, gate)
+  let (h, gate) ← liftM (m := IO) acquire
+  try act finally liftM (m := IO) (withGate gate h.unlock)
 
 /-- Runs `act`, a Lake that uses the prepared data in `dir` (a build or a download), holding a shared
-lock of it, so that no command changes or deletes the data meanwhile (`withDataLock`). Refuses at
-once if a command is changing it, saying that `undone` (e.g. "built") was not. If the lock file cannot
-be opened, as in a project that is read-only, `act` gets why, and must not use the data. -/
+lock of it, so that no command changes or deletes the data meanwhile (`withDataLock`), and the build
+marker (`dataBuildLockFile`) shared as long, taking and releasing both under the gate (`dataGateFile`).
+Refuses at once if a command is changing it, saying that `undone` (e.g. "built") was not. If a lock
+file cannot be opened, as in a project that is read-only, `act` gets why, and must not use the data. -/
 public def withDataInUse [Monad m] [MonadFinally m] [MonadLiftT IO m] (dir : FilePath)
     (act : Option String → m α) (undone := "built") : m α := do
-  let lock := dataLockFile dir
-  let acquire : IO (Except String IO.FS.Handle) := do
-    let h ← try openDataLock lock catch e =>
-      return .error s!"{lock} cannot be opened: {firstLine e}"
-    unless ← h.tryLock (exclusive := false) do
-      throw <| IO.userError s!"another paperlean command is changing the prepared data in {dir}; \
-        wait for it to finish. Nothing was {undone}."
-    return .ok h
+  let acquire : IO (Except String (IO.FS.Handle × IO.FS.Handle × IO.FS.Handle)) := do
+    let open' (f : FilePath) : IO (Except String IO.FS.Handle) := do
+      try return .ok (← openDataLock f) catch e => return .error s!"{f} cannot be opened: {firstLine e}"
+    let h ← match ← open' (dataLockFile dir) with | .ok h => pure h | .error why => return .error why
+    let marker ← match ← open' (dataBuildLockFile dir) with | .ok h => pure h | .error why => return .error why
+    let gate ← match ← open' (dataGateFile dir) with | .ok h => pure h | .error why => return .error why
+    withGate gate do
+      unless ← h.tryLock (exclusive := false) do
+        throw <| IO.userError s!"another paperlean command is changing the prepared data in {dir}; \
+          wait for it to finish. Nothing was {undone}."
+      -- only the probe of `withDataLock` locks the marker exclusively, and only under the gate: free now
+      marker.lock (exclusive := false)
+    return .ok (h, marker, gate)
   match ← liftM (m := IO) acquire with
-  | .ok h => try act none finally liftM (m := IO) h.unlock
+  | .ok (h, marker, gate) =>
+    try act none finally liftM (m := IO) (withGate gate do marker.unlock; h.unlock)
   | .error why => act (some why)
 
 end Lake.PaperLean

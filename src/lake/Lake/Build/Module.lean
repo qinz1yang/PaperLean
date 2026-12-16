@@ -52,37 +52,42 @@ import's IR is loaded (see `Lean.importModulesCore`). When code generation is po
 Build function definitions for a module's builtin facets.
 -/
 
-initialize PaperLean.SetupIndex.registerHeaderParser fun source =>
-  let s := Lean.ParseImports.main source (Lean.ParseImports.whitespace source {})
-  if s.error?.isSome then none else some ({s with}, s.pos.byteIdx)
+set_option genSizeOf false in
+set_option genInjectivity false in
+inductive ModBuildHookPath where
+  | upstream
+  | hook
+
+@[extern "lean_paperlean_always_hook"]
+opaque modBuildHookPath {α : Type u} (x : @& α) : ModBuildHookPath := .upstream
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_mod_rec_fetch_input"]
+opaque recFetchInputPaperLeanOwned (mod : Module) : FetchM (Job ModuleInput)
+
+@[noinline] def recFetchInputPaperLean (mod : Module)
+    (fetch : @& IndexBuildFn RecBuildM) (pkg? : @& Option Package) (stack : CallStack BuildKey)
+    (store : @& IO.Ref BuildStore) (ctx : @& BuildContext) (log : Log) :
+    BaseIO (EResult Log.Pos Log (Job ModuleInput)) :=
+  recFetchInputPaperLeanOwned mod fetch pkg? stack store ctx log
 
 /-- Parse the header of a Lean file from its source. -/
-def Module.recFetchInput (mod : Module) : FetchM (Job ModuleInput) := Job.async do
-  let path := mod.leanFile
-  let contents ← IO.FS.readFile path
-  let trace := {caption := path.toString, mtime := ← getMTime path, hash := .ofText contents}
-  setTrace trace
-  let header ← Lean.parseImports' contents path.toString
-  let imports ← header.imports.mapM fun imp => do
-    return ⟨imp, (← findModule? imp.module)⟩
-  return {path, header, imports, trace}
-
-def selectedInput (mod : Module) (r : PaperLean.SourceInputs.Result) : JobM ModuleInput := do
-  let imports ← r.header.imports.mapM fun imp => do return ⟨imp, (← findModule? imp.module)⟩
-  (← PaperLean.Schedule.sessionFor (← getBuildContext)).noteModule mod imports (·.module?) r.bytes
-  return {path := mod.leanFile, header := r.header, imports, trace := r.trace}
-
-/-- Resolve the selected input against this execution's workspace. Only a
-descriptor-verified cache hit can be delivered without a fresh source read. -/
-def PaperLean.recFetchInputNoted (mod : Module) : FetchM (Job ModuleInput) := do
-  match ← PaperLean.SourceInputs.selectRead (← getBuildContext) mod.leanFile with
-  | .hit r => Job.sync do setTrace r.trace; selectedInput mod r
-  | .miss read => Job.async do selectedInput mod (← read)
+def Module.recFetchInput (mod : Module) : FetchM (Job ModuleInput) :=
+  match modBuildHookPath mod with
+  | .upstream => Job.async do
+    let path := mod.leanFile
+    let contents ← IO.FS.readFile path
+    let trace := {caption := path.toString, mtime := ← getMTime path, hash := .ofText contents}
+    setTrace trace
+    let header ← Lean.parseImports' contents path.toString
+    let imports ← header.imports.mapM fun imp => do
+      return ⟨imp, (← findModule? imp.module)⟩
+    return {path, header, imports, trace}
+  | .hook => recFetchInputPaperLean mod
 
 /-- The `ModuleFacetConfig` for the builtin `inputFacet`. -/
--- PaperLean: (not inlined: its body refers to PaperLean's code)
-@[noinline] public def Module.inputFacetConfig : ModuleFacetConfig inputFacet :=
-  mkFacetJobConfig PaperLean.recFetchInputNoted (buildable := false)
+public def Module.inputFacetConfig : ModuleFacetConfig inputFacet :=
+  mkFacetJobConfig recFetchInput (buildable := false)
 
 /-- The `ModuleFacetConfig` for the builtin `leanFacet`. -/
 public def Module.leanFacetConfig : ModuleFacetConfig leanFacet :=
@@ -752,36 +757,6 @@ def mkModuleSetup (mod : Module) (presetup : ModulePreSetup) : FetchM ModuleSetu
     options := presetup.leanOptions
   }
 
-/--
-PaperLean: `mkModuleSetup`, under `paperlean build` with the artifacts of the transitive imports in
-the build's setup index (`Lake.PaperLean.SetupIndex`) if it can have them, listing only those of the
-modules whose artifacts are elsewhere. Its side file is then written here, as such a setup has no
-fallback in the conventional setup file (`Lake.compileLeanModule`).
--/
-def PaperLean.moduleSetup (mod : Module) (presetup : ModulePreSetup) : FetchM ModuleSetup := do
-  if ← PaperLean.accelerated then
-    if let some (file, i) ← PaperLean.SetupIndex.indexForModule (← getWorkspace) mod then
-      let moved ← PaperLean.SetupIndex.indexedMoves (← getBuildContext)
-      let arts ← if moved.isEmpty then pure {} else
-        (·.filter fun n _ => moved.contains n) <$>
-          fetchTransImportArts presetup.directImports presetup.directImportArts !presetup.isModule
-      let setup : ModuleSetup := {
-        name := mod.name
-        isModule := presetup.isModule
-        package? := mod.pkg.id?
-        imports? := none
-        importArts := arts.insert .anonymous (Lean.PaperLean.SetupIndex.reference file i)
-        dynlibs := presetup.dynlibs.map (·.path)
-        plugins := presetup.plugins.map (·.path)
-        options := presetup.leanOptions
-      }
-      -- (`mod.setupFile.withExtension "paperlean"`)
-      let side := mod.irPath "setup.paperlean"
-      createParentDirs side
-      if ← PaperLean.writeSideFile side (Lean.PaperLean.setupToJsonCompact setup).compress then
-        return setup
-  mkModuleSetup mod presetup
-
 /-- Recursively compute the contents of a `setup.json` for the module. -/
 def Module.recFetchSetup (mod : Module) : FetchM (Job ModuleSetup) := ensureJob do
   withRegisterJob s!"{mod.name}:setup" do
@@ -1154,47 +1129,31 @@ def Module.recBuildLtar (self : Module) : FetchM (Job FilePath) := do
 public def Module.ltarFacetConfig : ModuleFacetConfig ltarFacet :=
   mkFacetJobConfig recBuildLtar
 
--- PaperLean: (not inlined: its body calls PaperLean's code)
-@[noinline] def Module.buildLean
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_mod_build_lean"]
+opaque buildLeanPaperLeanOwned (mod : Module) (presetup : ModulePreSetup) : JobM ModuleOutputArtifacts := failure
+
+@[noinline] def buildLeanPaperLean (mod : Module) (presetup : ModulePreSetup)
+    (fetch : @& IndexBuildFn RecBuildM) (pkg? : @& Option Package) (stack : CallStack BuildKey)
+    (store : @& IO.Ref BuildStore) (ctx : @& BuildContext) (st : JobState) :
+    BaseIO (EResult Log.Pos JobState ModuleOutputArtifacts) :=
+  buildLeanPaperLeanOwned mod presetup fetch pkg? stack store ctx st
+
+def Module.buildLean
   (mod : Module) (presetup : ModulePreSetup)
-: JobM ModuleOutputArtifacts := do
-  -- PaperLean: a module that compiles first waits for a slot (`Module.recBuildLean`)
-  let scheduler ← PaperLean.Schedule.sessionFor (← getBuildContext)
-  if ← scheduler.deferCompile mod then failure
-  buildAction (← getTrace) mod.traceFile do
-  let args := mod.weakLeanArgs ++ mod.leanArgs
-  let relSrcFile := relPathFrom mod.pkg.dir presetup.srcFile
-  let setup ← PaperLean.moduleSetup mod presetup
-  let arts := mod.mkArtifacts presetup.srcFile presetup.isModule
-  mod.clearOutputArtifacts
-  mod.clearOutputHashes
-  -- PaperLean: packs modules compiled by this build for later ones (`Lake.PaperLean.BuildData`)
-  let ctx ← getBuildContext
-  PaperLean.BuildData.compileStartingFor ctx mod (← getWorkspace).dir (← getLeanInstall).leanLibDir
-  -- PaperLean: the build's mid-build preparation counts running compiles and can pause them
-  -- (`Lake.PaperLean.MidBuild`); a compile that ends with an error releases its count here
-  PaperLean.MidBuildHook.compileStarting ctx mod
-  let start ← IO.monoMsNow
-  let traceHash := (← getTrace).hash.hex
-  let wsDir := (← getWorkspace).dir
-  let leanEnv : BaseIO (Array (String × Option String)) := do
-    let base ← PaperLean.BuildData.leanEnvFor ctx
-    if (← PaperLean.accelerated) && (← IO.getEnv "PAPERLEAN_HEARTBEATS") != some "0" then
-      let hbFile := wsDir / ".lake" / "paperlean-heartbeats.paperlean" / s!"{mod.name}-{traceHash}.json"
-      let required := (← IO.getEnv "PAPERLEAN_HEARTBEATS_REQUIRED") == some "1"
-      return base ++ #[("PAPERLEAN_HEARTBEATS_FILE", some hbFile.toString),
-                       ("PAPERLEAN_HEARTBEATS_KEY", some traceHash),
-                       ("PAPERLEAN_HEARTBEATS_OPTIONAL", if required then none else some "1")]
-    else
-      return base
-  try
-    compileLeanModuleForBuild leanEnv (PaperLean.SetupIndex.launchDirFor ctx)
-      presetup.srcFile relSrcFile setup mod.setupFile arts args (← getLeanPath) (← getLean)
-    scheduler.compiled mod ((← IO.monoMsNow) - start)
+: JobM ModuleOutputArtifacts :=
+  match modBuildHookPath mod with
+  | .upstream => do buildAction (← getTrace) mod.traceFile do
+    let args := mod.weakLeanArgs ++ mod.leanArgs
+    let relSrcFile := relPathFrom mod.pkg.dir presetup.srcFile
+    let setup ← mkModuleSetup mod presetup
+    let arts := mod.mkArtifacts presetup.srcFile presetup.isModule
+    mod.clearOutputArtifacts
+    mod.clearOutputHashes
+    compileLeanModule presetup.srcFile relSrcFile setup mod.setupFile arts args
+      (← getLeanPath) (← getLean)
     mod.computeArtifacts setup.isModule presetup.postponeCompile
-  catch e =>
-    PaperLean.MidBuildHook.compileAborted ctx mod
-    throw e
+  | .hook => buildLeanPaperLean mod presetup
 
 def  adjustMTime (arts : ModuleOutputArtifacts) (traceFile : FilePath) : JobM ModuleOutputArtifacts := do
   match (← getMTime traceFile |>.toBaseIO) with
@@ -1209,24 +1168,37 @@ inductive ModuleFetchState
 | complete (arts : ModuleOutputArtifacts)
 | incomplete (savedTrace : SavedTrace) (ltar? : Option Artifact)
 
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_mod_rec_build_elab_arts"]
+opaque recBuildElabArtsPaperLeanOwned (mod : Module) : FetchM (Job ModuleOutputArtifacts)
+
+@[noinline] def recBuildElabArtsPaperLean (mod : Module)
+    (fetch : @& IndexBuildFn RecBuildM) (pkg? : @& Option Package) (stack : CallStack BuildKey)
+    (store : @& IO.Ref BuildStore) (ctx : @& BuildContext) (log : Log) :
+    BaseIO (EResult Log.Pos Log (Job ModuleOutputArtifacts)) :=
+  recBuildElabArtsPaperLeanOwned mod fetch pkg? stack store ctx log
+
 /--
 Recursively build a Lean module.
 Fetch its dependencies and then elaborate the Lean source file, producing
 all possible artifacts (e.g., `.olean`, `.ilean`, `.c`, `.bc`).
 -/
-def Module.recBuildElabArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) := do
-  /-
-  Remark: `withRegisterJob` must register `presetupJob` to display module builds
-  in the job monitor. However, it must also include the fetching of the job to
-  ensure all logs end up under its caption in the job monitor.
-  -/
-  withRegisterJob mod.name.toString do
-  let presetupJob ← mod.presetup.fetch
-  presetupJob.mapM fun presetup => do
-    setTrace presetup.trace
-    let arts ← fetchCore presetup
-    let arts ← adjustMTime arts mod.traceFile
-    return arts
+def Module.recBuildElabArts (mod : Module) : FetchM (Job ModuleOutputArtifacts) :=
+  match modBuildHookPath mod with
+  | .upstream => do
+    /-
+    Remark: `withRegisterJob` must register `presetupJob` to display module builds
+    in the job monitor. However, it must also include the fetching of the job to
+    ensure all logs end up under its caption in the job monitor.
+    -/
+    withRegisterJob mod.name.toString do
+    let presetupJob ← mod.presetup.fetch
+    presetupJob.mapM fun presetup => do
+      setTrace presetup.trace
+      let arts ← fetchCore presetup
+      let arts ← adjustMTime arts mod.traceFile
+      return arts
+  | .hook => recBuildElabArtsPaperLean mod
 where
   fetchFromCache? presetup savedTrace restoreAll : JobM ModuleFetchState := do
     let inputHash := (← getTrace).hash
@@ -1276,8 +1248,7 @@ where
     have : GetMTime Module := ⟨(·.getMTime presetup.isModule presetup.postponeCompile)⟩
     have : CheckExists Module := ⟨(·.checkExists presetup.isModule presetup.postponeCompile)⟩
     let savedTrace ← readTraceFile mod.traceFile
-    let noArtifactCache := (← IO.getEnv "PAPERLEAN_NO_ARTIFACT_CACHE") == some "1"
-    if (← mod.pkg.isArtifactCacheWritable) && !noArtifactCache then
+    if (← mod.pkg.isArtifactCacheWritable) then
       let restore ← mod.pkg.restoreAllArtifacts
       match (← fetchFromCache? presetup savedTrace restore) with
       | .complete arts =>
@@ -1314,7 +1285,7 @@ where
             discard <| mod.buildLean presetup
         mod.computeArtifacts presetup.isModule presetup.postponeCompile
       else
-        if (← mod.pkg.isArtifactCacheReadable) && !noArtifactCache then
+        if (← mod.pkg.isArtifactCacheReadable) then
           match (← fetchFromCache? presetup savedTrace true) with
           | .complete arts =>
               return arts
@@ -1327,54 +1298,9 @@ where
         else
           mod.buildLean presetup
 
-/-- PaperLean: `recBuildElabArts`, the facet's build function, with the order of compiles of the
-build's scheduler and the packs of the modules built. -/
-def PaperLean.recBuildElabArtsScheduled (mod : Module) : FetchM (Job ModuleOutputArtifacts) := do
-  /-
-  Remark: `withRegisterJob` must register `presetupJob` to display module builds
-  in the job monitor. However, it must also include the fetching of the job to
-  ensure all logs end up under its caption in the job monitor.
-  -/
-  withRegisterJob mod.name.toString do
-  let presetupJob ← mod.presetup.fetch
-  -- PaperLean: under `paperlean build`, a module that compiles waits for a slot of the build's
-  -- scheduler (`Lake.PaperLean.Schedule`): its job runs up to its compile (`Module.buildLean`), which
-  -- it then does not do, and runs again once it has a slot; the job is settled when it ends
-  let scheduler ← PaperLean.Schedule.sessionFor (← getBuildContext)
-  if scheduler.active && !(← getNoBuild) then
-    scheduler.register mod
-    let job ← presetupJob.bindM fun presetup => do
-      let s ← get
-      setTrace presetup.trace
-      scheduler.beginDry mod
-      let r ← try Except.ok <$> run presetup catch e => pure (.error e)
-      unless ← scheduler.endDry mod do
-        match r with
-        | .ok arts => return .ofTask (.pure (.ok arts {trace := ← getTrace}))
-        | .error e => throw e
-      set s
-      let slot ← scheduler.request mod
-      Job.ofTask (slot.map (sync := true) fun _ => .ok () {}) |>.mapM fun _ => do
-        setTrace presetup.trace
-        run presetup
-    scheduler.settleAfter mod (job.task.map (sync := true) (· matches .ok ..))
-    return job
-  presetupJob.mapM fun presetup => do
-    setTrace presetup.trace
-    run presetup
-where
-  run presetup : JobM ModuleOutputArtifacts := do
-    -- (as `recBuildElabArts`; upstream tracks the outputs in `recBuildIRArts`)
-    let arts ← Module.recBuildElabArts.fetchCore mod presetup
-    let arts ← adjustMTime arts mod.traceFile
-    PaperLean.BuildData.moduleDoneFor (← getBuildContext) mod
-    PaperLean.MidBuildHook.moduleDone (← getBuildContext) mod
-    return arts
-
 /-- The `ModuleFacetConfig` for the builtin `elabArtsFacet`. -/
--- PaperLean: (not inlined: its body refers to PaperLean's code)
-@[noinline] public def Module.elabArtsFacetConfig : ModuleFacetConfig elabArtsFacet :=
-  mkFacetJobConfig PaperLean.recBuildElabArtsScheduled
+public def Module.elabArtsFacetConfig : ModuleFacetConfig elabArtsFacet :=
+  mkFacetJobConfig recBuildElabArts
 
 @[inline] def Module.fetchOLeanCore
   (facet : String) (f : ModuleOutputArtifacts → Option Artifact) (errMsg : String) (mod : Module)
@@ -1882,4 +1808,173 @@ where
     }
     logVerbose (mkCmdLog spawnArgs)
     return spawnArgs
+
+initialize PaperLean.SetupIndex.registerHeaderParser fun source =>
+  let s := Lean.ParseImports.main source (Lean.ParseImports.whitespace source {})
+  if s.error?.isSome then none else some ({s with}, s.pos.byteIdx)
+
+def selectedInput (mod : Module) (r : PaperLean.SourceInputs.Result) : JobM ModuleInput := do
+  let imports ← r.header.imports.mapM fun imp => do return ⟨imp, (← findModule? imp.module)⟩
+  (← PaperLean.Schedule.sessionFor (← getBuildContext)).noteModule mod imports (·.module?) r.bytes
+  return {path := mod.leanFile, header := r.header, imports, trace := r.trace}
+
+def PaperLean.recFetchInputNoted (mod : Module) : FetchM (Job ModuleInput) := do
+  match ← PaperLean.SourceInputs.selectRead (← getBuildContext) mod.leanFile with
+  | .hit r => Job.sync do setTrace r.trace; selectedInput mod r
+  | .miss read => Job.async do selectedInput mod (← read)
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_mod_rec_fetch_input]
+def recFetchInputPaperLeanImpl (mod : Module) : FetchM (Job ModuleInput) :=
+  PaperLean.recFetchInputNoted mod
+
+def PaperLean.moduleSetup (mod : Module) (presetup : ModulePreSetup) : FetchM ModuleSetup := do
+  if ← PaperLean.accelerated then
+    if let some (file, i) ← PaperLean.SetupIndex.indexForModule (← getWorkspace) mod then
+      let moved ← PaperLean.SetupIndex.indexedMoves (← getBuildContext)
+      let arts ← if moved.isEmpty then pure {} else
+        (·.filter fun n _ => moved.contains n) <$>
+          fetchTransImportArts presetup.directImports presetup.directImportArts !presetup.isModule
+      let setup : ModuleSetup := {
+        name := mod.name
+        isModule := presetup.isModule
+        package? := mod.pkg.id?
+        imports? := none
+        importArts := arts.insert .anonymous (Lean.PaperLean.SetupIndex.reference file i)
+        dynlibs := presetup.dynlibs.map (·.path)
+        plugins := presetup.plugins.map (·.path)
+        options := presetup.leanOptions
+      }
+      let side := mod.irPath "setup.paperlean"
+      createParentDirs side
+      if ← PaperLean.writeSideFile side (Lean.PaperLean.setupToJsonCompact setup).compress then
+        return setup
+  mkModuleSetup mod presetup
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_mod_build_lean]
+def buildLeanPaperLeanImpl (mod : Module) (presetup : ModulePreSetup) : JobM ModuleOutputArtifacts := do
+  let scheduler ← PaperLean.Schedule.sessionFor (← getBuildContext)
+  if ← scheduler.deferCompile mod then failure
+  buildAction (← getTrace) mod.traceFile do
+  let args := mod.weakLeanArgs ++ mod.leanArgs
+  let relSrcFile := relPathFrom mod.pkg.dir presetup.srcFile
+  let setup ← PaperLean.moduleSetup mod presetup
+  let arts := mod.mkArtifacts presetup.srcFile presetup.isModule
+  mod.clearOutputArtifacts
+  mod.clearOutputHashes
+  let ctx ← getBuildContext
+  PaperLean.BuildData.compileStartingFor ctx mod (← getWorkspace).dir (← getLeanInstall).leanLibDir
+  PaperLean.MidBuildHook.compileStarting ctx mod
+  let start ← IO.monoMsNow
+  let traceHash := (← getTrace).hash.hex
+  let wsDir := (← getWorkspace).dir
+  let leanEnv : BaseIO (Array (String × Option String)) := do
+    let base ← PaperLean.BuildData.leanEnvFor ctx
+    if (← PaperLean.accelerated) && (← IO.getEnv "PAPERLEAN_HEARTBEATS") != some "0" then
+      let hbFile := wsDir / ".lake" / "paperlean-heartbeats.paperlean" / s!"{mod.name}-{traceHash}.json"
+      let required := (← IO.getEnv "PAPERLEAN_HEARTBEATS_REQUIRED") == some "1"
+      return base ++ #[("PAPERLEAN_HEARTBEATS_FILE", some hbFile.toString),
+                       ("PAPERLEAN_HEARTBEATS_KEY", some traceHash),
+                       ("PAPERLEAN_HEARTBEATS_OPTIONAL", if required then none else some "1")]
+    else
+      return base
+  try
+    compileLeanModuleForBuild leanEnv (PaperLean.SetupIndex.launchDirFor ctx)
+      presetup.srcFile relSrcFile setup mod.setupFile arts args (← getLeanPath) (← getLean)
+    scheduler.compiled mod ((← IO.monoMsNow) - start)
+    mod.computeArtifacts setup.isModule presetup.postponeCompile
+  catch e =>
+    PaperLean.MidBuildHook.compileAborted ctx mod
+    throw e
+
+def fetchCorePL (mod : Module) (presetup : ModulePreSetup) : JobM ModuleOutputArtifacts := do
+  let depTrace ← getTrace
+  have : GetMTime Module := ⟨(·.getMTime presetup.isModule presetup.postponeCompile)⟩
+  have : CheckExists Module := ⟨(·.checkExists presetup.isModule presetup.postponeCompile)⟩
+  let savedTrace ← readTraceFile mod.traceFile
+  let noArtifactCache := (← IO.getEnv "PAPERLEAN_NO_ARTIFACT_CACHE") == some "1"
+  if (← mod.pkg.isArtifactCacheWritable) && !noArtifactCache then
+    let restore ← mod.pkg.restoreAllArtifacts
+    match (← Module.recBuildElabArts.fetchFromCache? mod presetup savedTrace restore) with
+    | .complete arts =>
+      return arts
+    | .incomplete savedTrace ltar? =>
+      let status ← savedTrace.replayIfUpToDate' (oldTrace := presetup.srcMTime) mod depTrace
+      if status.isUpToDate then
+        unless (← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile) do
+          if status == .hashUpToDate then
+            mod.unpackLtar mod.ltarFile depTrace.hash
+          else
+            discard <| mod.buildLean presetup
+      else
+        discard <| mod.buildLean presetup
+      if status.isCacheable then
+        let arts ← mod.cacheOutputArtifacts presetup.isModule restore presetup.postponeCompile
+        let arts := {arts with ltar? := arts.ltar? <|> ltar?}
+        (← getLakeCache).writeOutputs mod.pkg.cacheScope depTrace.hash arts.descrs
+        return arts
+      else
+        let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
+        return {arts with ltar? := arts.ltar? <|> ltar?}
+  else
+    let status ← savedTrace.replayIfUpToDate' (oldTrace := presetup.srcMTime) mod depTrace
+    if status.isUpToDate then
+      unless (← mod.checkArtifactsExist presetup.isModule presetup.postponeCompile) do
+        if status == .hashUpToDate then
+          mod.unpackLtar mod.ltarFile depTrace.hash
+        else
+          discard <| mod.buildLean presetup
+      mod.computeArtifacts presetup.isModule presetup.postponeCompile
+    else
+      if (← mod.pkg.isArtifactCacheReadable) && !noArtifactCache then
+        match (← Module.recBuildElabArts.fetchFromCache? mod presetup savedTrace true) with
+        | .complete arts =>
+            return arts
+        | .incomplete savedTrace ltar? =>
+          if (← savedTrace.replayIfUpToDate (oldTrace := presetup.srcMTime) mod depTrace) then
+            let arts ← mod.computeArtifacts presetup.isModule presetup.postponeCompile
+            return {arts with ltar? := arts.ltar? <|> ltar?}
+          else
+            mod.buildLean presetup
+      else
+        mod.buildLean presetup
+
+def PaperLean.recBuildElabArtsScheduled (mod : Module) : FetchM (Job ModuleOutputArtifacts) := do
+  withRegisterJob mod.name.toString do
+  let presetupJob ← mod.presetup.fetch
+  let scheduler ← PaperLean.Schedule.sessionFor (← getBuildContext)
+  if scheduler.active && !(← getNoBuild) then
+    scheduler.register mod
+    let job ← presetupJob.bindM fun presetup => do
+      let s ← get
+      setTrace presetup.trace
+      scheduler.beginDry mod
+      let r ← try Except.ok <$> run presetup catch e => pure (.error e)
+      unless ← scheduler.endDry mod do
+        match r with
+        | .ok arts => return .ofTask (.pure (.ok arts {trace := ← getTrace}))
+        | .error e => throw e
+      set s
+      let slot ← scheduler.request mod
+      Job.ofTask (slot.map (sync := true) fun _ => .ok () {}) |>.mapM fun _ => do
+        setTrace presetup.trace
+        run presetup
+    scheduler.settleAfter mod (job.task.map (sync := true) (· matches .ok ..))
+    return job
+  presetupJob.mapM fun presetup => do
+    setTrace presetup.trace
+    run presetup
+where
+  run presetup : JobM ModuleOutputArtifacts := do
+    let arts ← fetchCorePL mod presetup
+    let arts ← adjustMTime arts mod.traceFile
+    PaperLean.BuildData.moduleDoneFor (← getBuildContext) mod
+    PaperLean.MidBuildHook.moduleDone (← getBuildContext) mod
+    return arts
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_mod_rec_build_elab_arts]
+def recBuildElabArtsPaperLeanImpl (mod : Module) : FetchM (Job ModuleOutputArtifacts) :=
+  PaperLean.recBuildElabArtsScheduled mod
 -- Modified by PaperLean.

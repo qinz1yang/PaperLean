@@ -12,6 +12,7 @@ public import Lean.Meta.Tactic.Simp.Arith
 public import Lean.Meta.Tactic.Simp.Attr
 public import Lean.Meta.BinderNameHint
 import Lean.Meta.WHNF
+import Lean.PaperLean.Base
 public import Lean.Meta.HasAssignableMVar
 public section
 namespace Lean.Meta.Simp
@@ -201,10 +202,23 @@ def tryTheorem? (e : Expr) (thm : SimpTheorem) : SimpM (Option Result) := do
       else
         return none
 
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_simp_rewrite"]
+private opaque rewrite?PaperLeanOwned (e : Expr) (s : SimpTheoremTree) (erased : PHashSet Origin)
+    (tag : String) (rflOnly : Bool) : SimpM (Option Result)
+
+@[noinline] private def rewrite?PaperLean (e : Expr) (s : @& SimpTheoremTree) (erased : @& PHashSet Origin)
+    (tag : @& String) (rflOnly : Bool)
+    (methods : @& MethodsRef) (sctx : @& Context) (ss : @& IO.Ref State)
+    (mctx : @& Meta.Context) (ms : @& IO.Ref Meta.State)
+    (cctx : @& Core.Context) (cs : @& IO.Ref Core.State) : EIO Exception (Option Result) :=
+  rewrite?PaperLeanOwned e s erased tag rflOnly methods sctx ss mctx ms cctx cs
+
 /--
 Remark: the parameter tag is used for creating trace messages. It is irrelevant otherwise.
 -/
-def rewrite? (e : Expr) (s : SimpTheoremTree) (erased : PHashSet Origin) (tag : String) (rflOnly : Bool) : SimpM (Option Result) := do
+def rewrite? (e : Expr) (s : SimpTheoremTree) (erased : PHashSet Origin) (tag : String) (rflOnly : Bool) : SimpM (Option Result) :=
+  (PaperLean.nativePath e).select (rewrite?PaperLean e s erased tag rflOnly) do
   if (← getConfig).index then
     rewriteUsingIndex?
   else
@@ -217,8 +231,7 @@ where
       trace[Debug.Meta.Tactic.simp] "no theorems found for {tag}-rewriting {e}"
       return none
     else
-      let candidates := if candidates.size == 1 then candidates else
-        candidates.insertionSort fun e₁ e₂ => e₁.1.priority > e₂.1.priority
+      let candidates := candidates.insertionSort fun e₁ e₂ => e₁.1.priority > e₂.1.priority
       let useBackward := backward.defeqAttrib.useBackward.get (← getOptions)
       for (thm, numExtraArgs) in candidates do
         checkSystem "simp"
@@ -667,5 +680,82 @@ def mkDefaultMethods : CoreM Methods := do
     return mkDefaultMethodsCore #[(← getSimprocs)]
   else
     return mkDefaultMethodsCore {}
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_simp_rewrite]
+private def rewrite?PaperLeanImpl (e : Expr) (s : SimpTheoremTree) (erased : PHashSet Origin)
+    (tag : String) (rflOnly : Bool) : SimpM (Option Result) := do
+  if (← getConfig).index then
+    rewriteUsingIndex?
+  else
+    rewriteNoIndex?
+where
+  rewriteUsingIndex? : SimpM (Option Result) := do
+    let candidates ← withSimpIndexConfig <| s.getMatchWithExtra e
+    if candidates.isEmpty then
+      trace[Debug.Meta.Tactic.simp] "no theorems found for {tag}-rewriting {e}"
+      return none
+    else
+      let candidates := if candidates.size == 1 then candidates else
+        candidates.insertionSort fun e₁ e₂ => e₁.1.priority > e₂.1.priority
+      let useBackward := backward.defeqAttrib.useBackward.get (← getOptions)
+      for (thm, numExtraArgs) in candidates do
+        checkSystem "simp"
+        if inErasedSet thm then continue
+        if rflOnly then
+          unless thm.rfl || (useBackward && thm.backwardRfl) do
+            if debug.tactic.simp.checkDefEqAttr.get (← getOptions) &&
+               backward.dsimp.useDefEqAttr.get (← getOptions) then
+              let isRflOld ← withOptions (backward.dsimp.useDefEqAttr.set · false) do
+                isRflProof thm.proof
+              if isRflOld then
+                logWarning m!"theorem {thm.proof} is no longer rfl"
+            continue
+        if let some result ← tryTheoremWithExtraArgs? e thm numExtraArgs then
+          trace[Debug.Meta.Tactic.simp] "rewrite result {e} => {result.expr}"
+          if rflOnly && !thm.rfl && thm.backwardRfl then
+            trace[Meta.Tactic.simp.backwardDefEq]
+              "used `[backward_defeq]` theorem {← ppOrigin thm.origin} to rewrite{indentExpr e}"
+          return some result
+      return none
+
+  rewriteNoIndex? : SimpM (Option Result) := do
+    let (candidates, numArgs) ← withSimpIndexConfig <| s.getMatchLiberal e
+    if candidates.isEmpty then
+      trace[Debug.Meta.Tactic.simp] "no theorems found for {tag}-rewriting {e}"
+      return none
+    else
+      let candidates := candidates.insertionSort fun e₁ e₂ => e₁.priority > e₂.priority
+      let useBackward := backward.defeqAttrib.useBackward.get (← getOptions)
+      for thm in candidates do
+        checkSystem "simp"
+        unless inErasedSet thm || (rflOnly && !(thm.rfl || (useBackward && thm.backwardRfl))) do
+          let result? ← withNewMCtxDepth do
+            let val  ← thm.getValue
+            let type ← inferType val
+            let (xs, bis, type) ← forallMetaTelescopeReducing type
+            let type ← whnf (← instantiateMVars type)
+            let lhs := type.appFn!.appArg!
+            let lhsNumArgs := lhs.getAppNumArgs
+            tryTheoremCore lhs xs bis val type e thm (numArgs - lhsNumArgs)
+          if let some result := result? then
+            trace[Debug.Meta.Tactic.simp] "rewrite result {e} => {result.expr}"
+            if rflOnly && !thm.rfl && thm.backwardRfl then
+              trace[Meta.Tactic.simp.backwardDefEq]
+                "used `[backward_defeq]` theorem {← ppOrigin thm.origin} to rewrite{indentExpr e}"
+            diagnoseWhenNoIndex thm
+            return some result
+    return none
+
+  diagnoseWhenNoIndex (thm : SimpTheorem) : SimpM Unit := do
+    if (← isDiagnosticsEnabled) then
+      let candidates ← withSimpIndexConfig <| s.getMatchWithExtra e
+      for (candidate, _) in candidates do
+        if unsafe ptrEq thm candidate then
+          return ()
+      recordTheoremWithBadKeys thm
+
+  inErasedSet (thm : SimpTheorem) : Bool :=
+    erased.contains thm.origin
 
 end Lean.Meta.Simp

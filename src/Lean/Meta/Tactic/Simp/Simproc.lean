@@ -13,6 +13,15 @@ public section
 
 namespace Lean.Meta.Simp
 
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_register_builtin_simproc_core"]
+private opaque registerBuiltinSimprocCorePaperLeanOwned (declName : Name) (key : Array SimpTheoremKey)
+    (proc : Sum Simproc DSimproc) : IO Unit
+
+@[noinline] private def registerBuiltinSimprocCorePaperLean (declName : Name) (key : Array SimpTheoremKey)
+    (proc : Sum Simproc DSimproc) : IO Unit :=
+  registerBuiltinSimprocCorePaperLeanOwned declName key proc
+
 /--
 Builtin simproc declaration extension state.
 
@@ -46,38 +55,10 @@ structure SimprocDeclExtState where
 def SimprocDecl.lt (decl₁ decl₂ : SimprocDecl) : Bool :=
   Name.quickLt decl₁.declName decl₂.declName
 
-/-- PaperLean: builtin simprocs registered while builtin registrations are deferred
-(`PaperLean.builtinRegistrationsDeferred`: only while the `lean` executable initializes Lean's own
-library), newest first; `flushBuiltinSimprocDecls` inserts them into `builtinSimprocDeclsRef` in
-registration order, avoiding quadratic copies of the MT maps on every startup. -/
-private builtin_initialize builtinSimprocPending :
-    IO.Ref (List (Name × Array SimpTheoremKey × Sum Simproc DSimproc)) ← IO.mkRef []
-
-private def throwBuiltinSimprocDeclared (declName : Name) : IO α :=
-  throw (IO.userError s!"Invalid builtin simproc declaration `{privateToUserName declName}`: This builtin simproc has already been declared")
-
-/-- PaperLean: inserts pending builtin simprocs (`builtinSimprocPending`) into
-`builtinSimprocDeclsRef` in registration order. -/
-private def flushBuiltinSimprocDecls : IO Unit := do
-  let pending ← builtinSimprocPending.swap []
-  unless pending.isEmpty do
-    let { keys, procs } ← builtinSimprocDeclsRef.get
-    let mut keys := keys
-    let mut procs := procs
-    for (declName, key, proc) in pending.reverse do
-      if keys.contains declName then
-        builtinSimprocDeclsRef.set { keys, procs }
-        throwBuiltinSimprocDeclared declName
-      keys := keys.insert declName key
-      procs := procs.insert declName proc
-    builtinSimprocDeclsRef.set { keys, procs }
-
-builtin_initialize PaperLean.builtinRegistrationFlushes.modify (·.push flushBuiltinSimprocDecls)
-
 builtin_initialize simprocDeclExt : PersistentEnvExtension SimprocDecl SimprocDecl SimprocDeclExtState ←
   registerPersistentEnvExtension {
-    mkInitial       := do flushBuiltinSimprocDecls; return { builtin := (← builtinSimprocDeclsRef.get).keys }
-    addImportedFn   := fun _ => do flushBuiltinSimprocDecls; return { builtin := (← builtinSimprocDeclsRef.get).keys }
+    mkInitial       := return { builtin := (← builtinSimprocDeclsRef.get).keys }
+    addImportedFn   := fun _ => return { builtin := (← builtinSimprocDeclsRef.get).keys }
     addEntryFn      := fun s d => { s with newEntries := s.newEntries.insert d.declName d.keys }
     exportEntriesFn := fun s =>
       let result := s.newEntries.foldl (init := #[]) fun result declName keys => result.push { declName, keys }
@@ -109,15 +90,12 @@ Given a declaration name `declName`, store the discrimination tree keys and the 
 
 This method is invoked by the command `builtin_simproc_pattern%` elaborator.
 -/
-def registerBuiltinSimprocCore (declName : Name) (key : Array SimpTheoremKey) (proc : Sum Simproc DSimproc) : IO Unit := do
+def registerBuiltinSimprocCore (declName : Name) (key : Array SimpTheoremKey) (proc : Sum Simproc DSimproc) : IO Unit :=
+  (PaperLean.nativePath declName).select (registerBuiltinSimprocCorePaperLean declName key proc) do
   unless (← initializing) do
     throw (IO.userError s!"Invalid builtin simproc declaration: It can only be registered during initialization")
-  -- PaperLean: while builtin registrations are deferred, batch into `builtinSimprocPending`
-  if (← PaperLean.builtinRegistrationsDeferred) then
-    builtinSimprocPending.modify ((declName, key, proc) :: ·)
-    return
   if (← builtinSimprocDeclsRef.get).keys.contains declName then
-    throwBuiltinSimprocDeclared declName
+    throw (IO.userError s!"Invalid builtin simproc declaration `{privateToUserName declName}`: This builtin simproc has already been declared")
   builtinSimprocDeclsRef.modify fun { keys, procs } =>
     { keys := keys.insert declName key, procs := procs.insert declName proc }
 
@@ -143,6 +121,15 @@ instance : ToFormat SimprocEntry where
 
 def Simprocs.erase (s : Simprocs) (declName : Name) : Simprocs :=
   { s with erased := s.erased.insert declName, simprocNames := s.simprocNames.erase declName }
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_add_simproc_builtin_attr_core"]
+private opaque addSimprocBuiltinAttrCorePaperLeanOwned (ref : IO.Ref Simprocs) (declName : Name)
+    (post : Bool) (proc : Sum Simproc DSimproc) : IO Unit
+
+@[noinline] private def addSimprocBuiltinAttrCorePaperLean (ref : @& IO.Ref Simprocs) (declName : Name)
+    (post : Bool) (proc : Sum Simproc DSimproc) : IO Unit :=
+  addSimprocBuiltinAttrCorePaperLeanOwned ref declName post proc
 
 /-- Builtin simprocs. -/
 builtin_initialize builtinSimprocsRef : IO.Ref Simprocs ← IO.mkRef {}
@@ -192,12 +179,9 @@ def Simprocs.addCore (s : Simprocs) (keys : Array SimpTheoremKey) (declName : Na
 /--
 Implements attributes `builtin_simproc` and `builtin_sevalproc`.
 -/
-def addSimprocBuiltinAttrCore (ref : IO.Ref Simprocs) (declName : Name) (post : Bool) (proc : Sum Simproc DSimproc) : IO Unit := do
-  -- PaperLean: while builtin registrations are deferred, the simproc is still in `builtinSimprocPending`
-  let pending? ← if (← PaperLean.builtinRegistrationsDeferred) then
-      pure ((← builtinSimprocPending.get).find? (·.1 == declName) |>.map (·.2.1))
-    else pure none
-  let some keys := pending? <|> (← builtinSimprocDeclsRef.get).keys[declName]? |
+def addSimprocBuiltinAttrCore (ref : IO.Ref Simprocs) (declName : Name) (post : Bool) (proc : Sum Simproc DSimproc) : IO Unit :=
+  (PaperLean.nativePath ref).select (addSimprocBuiltinAttrCorePaperLean ref declName post proc) do
+  let some keys := (← builtinSimprocDeclsRef.get).keys[declName]? |
     throw (IO.userError s!"Invalid `[builtin_simproc]` attribute: `{privateToUserName declName}` is not a builtin simproc")
   ref.modify fun s => s.addCore keys declName post proc
 
@@ -480,5 +464,58 @@ def getSimprocExtension? (simprocAttrNameOrsimpAttrName : Name)
 
 def SimprocExtension.getSimprocs (ext : SimprocExtension) : CoreM Simprocs :=
   return ext.getState (← getEnv)
+
+/-- PaperLean: builtin simprocs registered while builtin registrations are deferred
+(`PaperLean.builtinRegistrationsDeferred`: only while the `lean` executable initializes Lean's own
+library), newest first; `flushBuiltinSimprocDecls` inserts them into `builtinSimprocDeclsRef` in
+registration order, avoiding quadratic copies of the MT maps on every startup. -/
+private builtin_initialize builtinSimprocPending :
+    IO.Ref (List (Name × Array SimpTheoremKey × Sum Simproc DSimproc)) ← IO.mkRef []
+
+private def throwBuiltinSimprocDeclared (declName : Name) : IO α :=
+  throw (IO.userError s!"Invalid builtin simproc declaration `{privateToUserName declName}`: This builtin simproc has already been declared")
+
+/-- PaperLean: inserts pending builtin simprocs (`builtinSimprocPending`) into
+`builtinSimprocDeclsRef` in registration order. -/
+private def flushBuiltinSimprocDecls : IO Unit := do
+  let pending ← builtinSimprocPending.swap []
+  unless pending.isEmpty do
+    let { keys, procs } ← builtinSimprocDeclsRef.get
+    let mut keys := keys
+    let mut procs := procs
+    for (declName, key, proc) in pending.reverse do
+      if keys.contains declName then
+        builtinSimprocDeclsRef.set { keys, procs }
+        throwBuiltinSimprocDeclared declName
+      keys := keys.insert declName key
+      procs := procs.insert declName proc
+    builtinSimprocDeclsRef.set { keys, procs }
+
+builtin_initialize PaperLean.builtinRegistrationFlushes.modify (·.push flushBuiltinSimprocDecls)
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_register_builtin_simproc_core]
+private def registerBuiltinSimprocCorePaperLeanImpl (declName : Name) (key : Array SimpTheoremKey)
+    (proc : Sum Simproc DSimproc) : IO Unit := do
+  unless (← initializing) do
+    throw (IO.userError s!"Invalid builtin simproc declaration: It can only be registered during initialization")
+  if (← PaperLean.builtinRegistrationsDeferred) then
+    builtinSimprocPending.modify ((declName, key, proc) :: ·)
+    return
+  if (← builtinSimprocDeclsRef.get).keys.contains declName then
+    throwBuiltinSimprocDeclared declName
+  builtinSimprocDeclsRef.modify fun { keys, procs } =>
+    { keys := keys.insert declName key, procs := procs.insert declName proc }
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_add_simproc_builtin_attr_core]
+private def addSimprocBuiltinAttrCorePaperLeanImpl (ref : IO.Ref Simprocs) (declName : Name)
+    (post : Bool) (proc : Sum Simproc DSimproc) : IO Unit := do
+  let pending? ← if (← PaperLean.builtinRegistrationsDeferred) then
+      pure ((← builtinSimprocPending.get).find? (·.1 == declName) |>.map (·.2.1))
+    else pure none
+  let some keys := pending? <|> (← builtinSimprocDeclsRef.get).keys[declName]? |
+    throw (IO.userError s!"Invalid `[builtin_simproc]` attribute: `{privateToUserName declName}` is not a builtin simproc")
+  ref.modify fun s => s.addCore keys declName post proc
 
 end Lean.Meta.Simp

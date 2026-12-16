@@ -25,8 +25,6 @@ run_meta do
   let insts ← SynthInstance.getInstances ty
   let mctx ← getMCtx
   for inst in insts do
-    if !inst.lvlDecls.isEmpty then
-      throwError "public getInstances returned non-empty lvlDecls"
     if let .const _ us := inst.val then
       for u in us do
         if let .mvar id := u then

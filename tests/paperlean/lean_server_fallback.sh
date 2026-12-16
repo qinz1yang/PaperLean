@@ -69,11 +69,16 @@ run_compile() {
   env SHLVL=1 "$@" "$CLIENT_LEAN" "$WS/P.lean" -o "$dir/P.olean" -i "$dir/P.ilean" -c "$dir/P.c" > "$dir/P.out" 2> "$dir/P.err" || rc=$?
   echo "$rc" > "$dir/P.rc"
 }
-served_ru() { # <rusage file>: the file says the compile was served
+served_ru() { # <rusage file> [server log]: the file says the compile was served
+  local srv_log="${2:-$LOG}"
   grep -Eq '^\{"utime_s":[0-9]+\.[0-9]{6},"stime_s":[0-9]+\.[0-9]{6},"maxrss_kb":[0-9]+,"minflt":[0-9]+,"majflt":[0-9]+,"served":true\}$' "$1" ||
-    fail "$1 is not the resource usage of a served child: $(cat "$1" 2>&1) (server log: $(cat "$LOG" 2>&1))"
+    fail "$1 is not the resource usage of a served child: $(cat "$1" 2>&1) (server log $srv_log: $(cat "$srv_log" 2>&1))"
 }
-not_served_ru() { [ "$(cat "$1" 2>&1)" = '{"served":false}' ] || fail "$1 does not say the compile ran in the client: $(cat "$1" 2>&1)"; }
+not_served_ru() {
+  local srv_log="${2:-$LOG}"
+  [ "$(cat "$1" 2>&1)" = '{"served":false}' ] ||
+    fail "$1 does not say the compile ran in the client: $(cat "$1" 2>&1) (server log $srv_log: $(cat "$srv_log" 2>&1))"
+}
 F="$TMP_DIR/fresh"
 run_compile "$F"
 [ "$(cat "$F/P.rc")" = 0 ] && [ -s "$F/P.olean" ] || fail "P.lean did not compile: $(cat "$F/P.out" "$F/P.err")"
@@ -321,17 +326,36 @@ PY
 
 # Thirty refusals in a row under `RLIMIT_NOFILE=64` (the clients run under it as well, so that only the environment
 # differs), and a served compile after them: the server has kept no descriptor of a refused request.
+# Descriptors numbered 64 or more that the test inherited (a CI runner passes one that is not close-on-exec) are
+# closed first in both subshells: the client would send it, and the server rightly refuses a descriptor number that
+# exceeds RLIMIT_NOFILE. (bash's own descriptor 255 is kept.)
+close_high_fds() {
+  local f n
+  for f in /proc/$BASHPID/fd/*; do
+    n=${f##*/}
+    if [ "$n" -ge 64 ] 2> /dev/null && [ "$n" != 255 ]; then eval "exec $n>&-"; fi
+  done
+  return 0
+}
+leak_case() { # <socket> <log> <refusals> <case prefix>
+  local sock="$1" log="$2" k="$3" pre="$4"
+  ( close_high_fds; ulimit -S -n 64; server_start "$sock" "$log" PAPERLEAN_SERVE_LOG=1 )
+  (
+    close_high_fds
+    ulimit -S -n 64
+    SOCK="$sock"
+    LOG="$log"
+    for i in $(seq 1 "$k"); do attempt "$pre$i" fresh FAKE_SERVER_TEST_VARIABLE="$i"; done
+    attempt "$pre-served" served
+  )
+  [ "$(grep -c 'refused request: the environment differs' "$log" || true)" = "$k" ] || fail "the server did not refuse $k requests: $(cat "$log")"
+  [ "$(grep -c 'forked child' "$log" || true)" = 1 ] || fail "the server forked other than for the last request: $(cat "$log")"
+}
 SOCK2="$SOCK_DIR/b"
 LOG2="$TMP_DIR/server2.log"
-( ulimit -S -n 64; server_start "$SOCK2" "$LOG2" PAPERLEAN_SERVE_LOG=1 )
-(
-  ulimit -S -n 64
-  SOCK="$SOCK2"
-  for i in $(seq 1 30); do attempt "leak$i" fresh FAKE_SERVER_TEST_VARIABLE="$i"; done
-  attempt leak-served served
-)
-[ "$(grep -c 'refused request: the environment differs' "$LOG2" || true)" = 30 ] || fail "the server did not refuse 30 requests: $(cat "$LOG2")"
-[ "$(grep -c 'forked child' "$LOG2" || true)" = 1 ] || fail "the server forked other than for the last request: $(cat "$LOG2")"
+leak_case "$SOCK2" "$LOG2" 30 leak
+# Control: the same with an inherited descriptor 100 that is not close-on-exec, as on the CI runner.
+( exec 100< /dev/null; leak_case "$SOCK_DIR/b100" "$TMP_DIR/server2-fd100.log" 3 leakfd )
 
 # A server that is killed before it accepts: its socket file is left behind, and nobody answers.
 kill -KILL "$(cat "$LOG.pid")"
@@ -416,7 +440,7 @@ LOG4="$TMP_DIR/server4.log"
     PAPERLEAN_DATA_ID="$ENV1_PAPERLEAN_DATA_ID" PAPERLEAN_REUSE=1 \
     PAPERLEAN_LEAN_SERVER="$SOCK4" PAPERLEAN_LEAN_SERVER_RUSAGE="$TMP_DIR/st-srv1.ru" \
     lean SRoot.lean -o "$TMP_DIR/st-srv1/SRoot.olean" -i "$TMP_DIR/st-srv1/SRoot.ilean" -c "$TMP_DIR/st-srv1/SRoot.c" > "$TMP_DIR/st-srv1/SRoot.out" 2> "$TMP_DIR/st-srv1/SRoot.err"
-  served_ru "$TMP_DIR/st-srv1.ru"
+  served_ru "$TMP_DIR/st-srv1.ru" "$LOG4"
   for e in olean ilean c out err; do cmp "$TMP_DIR/st-fresh1/SRoot.$e" "$TMP_DIR/st-srv1/SRoot.$e" || fail "stale-pre: $e differs"; done
 
   # Now chmod the prepared package .olean while the server is still alive!
@@ -429,7 +453,7 @@ LOG4="$TMP_DIR/server4.log"
     PAPERLEAN_DATA_ID="$ENV1_PAPERLEAN_DATA_ID" PAPERLEAN_REUSE=1 \
     PAPERLEAN_LEAN_SERVER="$SOCK4" PAPERLEAN_LEAN_SERVER_RUSAGE="$TMP_DIR/st-srv-chmod.ru" \
     lean SRoot.lean -o "$TMP_DIR/st-srv-chmod/SRoot.olean" -i "$TMP_DIR/st-srv-chmod/SRoot.ilean" -c "$TMP_DIR/st-srv-chmod/SRoot.c" > "$TMP_DIR/st-srv-chmod/SRoot.out" 2> "$TMP_DIR/st-srv-chmod/SRoot.err"
-  served_ru "$TMP_DIR/st-srv-chmod.ru"
+  served_ru "$TMP_DIR/st-srv-chmod.ru" "$LOG4"
   for e in olean ilean c out err; do cmp "$TMP_DIR/st-fresh1/SRoot.$e" "$TMP_DIR/st-srv-chmod/SRoot.$e" || fail "stale-chmod: $e differs"; done
 
   # Re-prepare after changing SDep: old server must refuse the updated env and client falls back cleanly.
@@ -454,7 +478,7 @@ PY
     PAPERLEAN_DATA_ID="$ENV2_PAPERLEAN_DATA_ID" PAPERLEAN_REUSE=1 \
     PAPERLEAN_LEAN_SERVER="$SOCK4" PAPERLEAN_LEAN_SERVER_RUSAGE="$TMP_DIR/st-srv-reprep.ru" \
     lean SRoot.lean -o "$TMP_DIR/st-srv-reprep/SRoot.olean" -i "$TMP_DIR/st-srv-reprep/SRoot.ilean" -c "$TMP_DIR/st-srv-reprep/SRoot.c" > "$TMP_DIR/st-srv-reprep/SRoot.out" 2> "$TMP_DIR/st-srv-reprep/SRoot.err"
-  not_served_ru "$TMP_DIR/st-srv-reprep.ru"
+  not_served_ru "$TMP_DIR/st-srv-reprep.ru" "$LOG4"
   for e in olean ilean c out err; do cmp "$TMP_DIR/st-fresh2/SRoot.$e" "$TMP_DIR/st-srv-reprep/SRoot.$e" || fail "stale-reprep: $e differs"; done
   grep -q "refused request: the environment differs" "$LOG4" || fail "old server did not refuse updated prepared env: $(cat "$LOG4")"
   kill -TERM "$(cat "$LOG4.pid")" 2>/dev/null || true

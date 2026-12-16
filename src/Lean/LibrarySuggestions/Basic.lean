@@ -11,6 +11,7 @@ public import Lean.Meta.CompletionName
 public import Init.Data.Random
 public import Lean.Elab.Tactic.Grind.Annotated
 import Init.Omega
+import Lean.PaperLean.Base
 
 /-!
 # An API for library suggestion algorithms.
@@ -465,10 +466,18 @@ def random (gen : StdGen := ⟨37, 59⟩) : Selector := fun _ cfg => do
       suggestions := suggestions.push { name := name, score := 1.0 / consts.size.toFloat }
   return suggestions
 
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_lib_suggestions_current_file"]
+opaque currentFilePaperLeanOwned (cfg : Config) : MetaM (Array Suggestion)
+
+@[noinline] def currentFilePaperLean (cfg : @& Config)
+    (mctx : @& Meta.Context) (ms : @& IO.Ref Meta.State)
+    (cctx : @& Core.Context) (cs : @& IO.Ref Core.State) : EIO Exception (Array Suggestion) :=
+  currentFilePaperLeanOwned cfg mctx ms cctx cs
+
 /-- A library suggestion engine that returns locally defined theorems (those in the current file). -/
-def currentFile : Selector := fun _ cfg => do
-  -- Accessing the local constant map can wait for outstanding kernel checks.
-  if cfg.maxSuggestions == 0 then return #[]
+def currentFile : Selector := fun _ cfg =>
+  (PaperLean.nativePath cfg).select (currentFilePaperLean cfg) do
   let env ← getEnv
   let max := cfg.maxSuggestions
   -- Use map₂ from the staged map, which contains locally defined constants
@@ -559,5 +568,24 @@ open Lean.Elab.Tactic in
         msg := msg ++ m!" [{flag}]"
     logInfo msg
     return mvarId
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_lib_suggestions_current_file]
+private def currentFilePaperLeanImpl (cfg : Config) : MetaM (Array Suggestion) := do
+  -- Accessing the local constant map can wait for outstanding kernel checks.
+  if cfg.maxSuggestions == 0 then return #[]
+  let env ← getEnv
+  let max := cfg.maxSuggestions
+  -- Use map₂ from the staged map, which contains locally defined constants
+  let mut suggestions := #[]
+  for (name, _) in env.constants.map₂ do
+    if suggestions.size >= max then
+      break
+    -- Allow private names since they're accessible from the current module
+    if isDeniedPremise env name (allowPrivate := true) then
+      continue
+    if wasOriginallyTheorem env name then
+      suggestions := suggestions.push { name := name, score := 1.0 }
+  return suggestions
 
 end Lean.LibrarySuggestions

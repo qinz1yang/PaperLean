@@ -18,11 +18,7 @@ import Lake.PaperLean.SetupIndex
 import Lake.PaperLean.SourceInputScope
 import Lake.PaperLean.MidBuildHook
 
-/-! # Build Runner
-
-This module defines the top-level functions used to execute a
-Lake build, monitor its progress, and await the result.
--/
+/-! # Build Runner -/
 
 open System
 
@@ -49,9 +45,6 @@ structure MonitorContext where
   failFast : Bool := false
   /-- The build's cancellation token, if any. -/
   cancelTk? : Option IO.CancelToken := none
-  /-- A returned target job can register more jobs after the outer fetch completes.
-  Its lifetime keeps the monitor open without adding another reported job. -/
-  until? : Option (Task Unit) := none
 
 @[inline, instance_reducible] def MonitorContext.logger (ctx : MonitorContext) : MonadLog BaseIO :=
   .stream ctx.out ctx.outLv ctx.useAnsi
@@ -74,10 +67,8 @@ abbrev MonitorM := ReaderT MonitorContext <| StateT MonitorState BaseIO
 : BaseIO (α × MonitorState) :=
   StateT.run (ReaderT.run self ctx) s
 
-/--
-The ANSI escape sequence for clearing the current line
-and resetting the cursor back to the start.
--/
+/-- The ANSI escape sequence for clearing the current line
+and resetting the cursor back to the start. -/
 def Ansi.resetLine : String :=
   "\x1B[2K\r"
 
@@ -201,17 +192,11 @@ partial def loop
     let new ← drainQueue
     loop new unfinished
   else
-    -- Check the producer before the final drain. If it is done, every job it
-    -- registered is now visible. Keep polling while an unregistered target is live.
-    let pending ← match ctx.until? with
-      | none => pure false
-      | some t => Bool.not <$> IO.hasFinished t
+    -- Must recheck queue for new tasks before terminating the loop.
+    -- Finished tasks may have registered new tasks.
     let new ← drainQueue
     if 0 < new.size then
       loop new unfinished
-    else if pending then
-      sleep
-      loop (← drainQueue) unfinished
 
 def main (init : Array OpaqueJob) : MonitorM PUnit := do
   let new ← drainQueue
@@ -401,31 +386,218 @@ def mkBuildContext
     return some (dir, trace)
 }
 
--- PaperLean: (not inlined: its body calls PaperLean's code)
-@[noinline] def Workspace.startBuild
+set_option genSizeOf false in
+set_option genInjectivity false in
+inductive RunBuildHookPath where
+  | upstream
+  | hook
+
+@[extern "lean_paperlean_always_hook"]
+opaque runBuildHookPath {α : Type u} (x : @& α) : RunBuildHookPath := .upstream
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_ws_start_build"]
+opaque startBuildPaperLeanOwned
+  (bctx : BuildContext) (build : FetchM α) (caption : String) : BaseIO (Job α)
+
+@[noinline] def startBuildPaperLean
+  (bctx : @& BuildContext) (build : FetchM α) (caption : String) : BaseIO (Job α) :=
+  startBuildPaperLeanOwned bctx build caption
+
+def Workspace.startBuild
   (bctx : BuildContext) (build : FetchM α) (caption := "job computation")
-: BaseIO (Job α) := do
-  let compute := Job.async build (caption := caption)
-  let track ← PaperLean.SetupIndex.observesProviders bctx
-  (PaperLean.runFetchFor track compute).run'.run bctx |>.run nilTrace
+: BaseIO (Job α) :=
+  match runBuildHookPath bctx with
+  | .upstream => do
+    let compute := Job.async build (caption := caption)
+    compute.run.run'.run bctx |>.run nilTrace
+  | .hook => startBuildPaperLean bctx build caption
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_ws_finalize_build"]
+opaque finalizeBuildPaperLeanOwned
+  (cfg : BuildConfig) (bctx : BuildContext) (mctx : MonitorContext) (result : BuildResult α) : IO α
+
+@[noinline] def finalizeBuildPaperLean
+  (cfg : @& BuildConfig) (bctx : @& BuildContext) (mctx : @& MonitorContext) (result : BuildResult α) : IO α :=
+  finalizeBuildPaperLeanOwned cfg bctx mctx result
 
 def finalizeBuild
   (cfg : BuildConfig) (bctx : BuildContext) (mctx : MonitorContext) (result : BuildResult α)
-: IO α := do
-  if result.isOk || !result.failures.isEmpty then reportResult cfg mctx.out result
-  if let some outputsFile := cfg.outputsFile? then
-    bctx.saveOutputs (logger := mctx.logger) mctx.out outputsFile
-  match result.out with
-  | .ok a =>
-    return a
-  | .error e =>
-    if cfg.noBuild && result.wantsRebuild then
-      IO.Process.exit noBuildCode.toUInt8
-    else
-      throw (IO.userError e)
+: IO α :=
+  match runBuildHookPath bctx with
+  | .upstream => do
+    reportResult cfg mctx.out result
+    if let some outputsFile := cfg.outputsFile? then
+      bctx.saveOutputs (logger := mctx.logger) mctx.out outputsFile
+    match result.out with
+    | .ok a =>
+      return a
+    | .error e =>
+      if cfg.noBuild && result.wantsRebuild then
+        IO.Process.exit noBuildCode.toUInt8
+      else
+        throw (IO.userError e)
+  | .hook => finalizeBuildPaperLean cfg bctx mctx result
 
-/-- All three public runners bracket the same resources. Passive queries register their
-own context without enabling build accelerators, even when invoked inside another run. -/
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_ws_run_fetch_m"]
+opaque runFetchMPaperLeanOwned
+  (ws : Workspace) (build : FetchM α) (cfg : BuildConfig) (caption : String) : IO α
+
+@[noinline] def runFetchMPaperLean
+  (ws : Workspace) (build : FetchM α) (cfg : BuildConfig) (caption : String) : IO α :=
+  runFetchMPaperLeanOwned ws build cfg caption
+
+/--
+Run a build function in the Workspace's context using the provided configuration.
+Reports incremental build progress and build logs. In quiet mode, only reports
+failing build jobs (e.g., when using `-q` or non-verbose `--no-build`).
+-/
+public def Workspace.runFetchM
+  (ws : Workspace) (build : FetchM α) (cfg : BuildConfig := {}) (caption := "job computation")
+: IO α :=
+  match runBuildHookPath ws with
+  | .upstream => do
+    let jobs ← mkJobQueue
+    let cancelTk? ← if cfg.failFast then some <$> IO.CancelToken.new else pure none
+    let mctx ← mkMonitorContext cfg jobs cancelTk?
+    let bctx ← mkBuildContext ws cfg jobs cancelTk?
+    let job ← startBuild bctx build caption
+    let result ← monitorJob mctx job
+    finalizeBuild cfg bctx mctx result
+  | .hook => runFetchMPaperLean ws build cfg caption
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_monitor_build"]
+opaque monitorBuildPaperLeanOwned (mctx : MonitorContext) (job : Job (Job α)) : BaseIO (BuildResult α) :=
+  pure { wantsRebuild := false, failures := #[], numJobs := 0, out := .error "" }
+
+@[noinline] def monitorBuildPaperLean (mctx : @& MonitorContext) (job : Job (Job α)) : BaseIO (BuildResult α) :=
+  monitorBuildPaperLeanOwned mctx job
+
+def monitorBuild (mctx : MonitorContext) (job : Job (Job α)) : BaseIO (BuildResult α) :=
+  match runBuildHookPath mctx with
+  | .upstream => do
+    let result ← monitorJob mctx job
+    match result.out with
+    | .ok job =>
+      if let some a ← job.wait? then
+        return {result with out := .ok a}
+      else
+        -- Job failed but was unreported in the monitor. It was likely not properly registered.
+        return {result with out := .error <|
+          "uncaught top-level build failure (this is likely a bug in the build script)"}
+    | .error e =>
+      return {result with out := .error e}
+  | .hook => monitorBuildPaperLean mctx job
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_ws_check_no_build"]
+opaque checkNoBuildPaperLeanOwned (ws : Workspace) (build : FetchM (Job α)) : BaseIO Bool
+
+@[noinline] def checkNoBuildPaperLean (ws : Workspace) (build : FetchM (Job α)) : BaseIO Bool :=
+  checkNoBuildPaperLeanOwned ws build
+
+/--
+Returns whether a build is needed to validate `build`. Does not report on the attempted build.
+
+This is equivalent to checking whether `lake build --no-build` exits with code 0.
+-/
+public def Workspace.checkNoBuild
+  (ws : Workspace) (build : FetchM (Job α))
+: BaseIO Bool :=
+  match runBuildHookPath ws with
+  | .upstream => do
+    let jobs ← mkJobQueue
+    let cfg := {noBuild := true}
+    let mctx ← mkMonitorContext cfg jobs
+    let bctx ← mkBuildContext ws cfg jobs
+    let job ← startBuild bctx build
+    let result ← monitorBuild mctx job
+    return result.isOk -- `isOk` means no failures, and thus no `--no-build` failures
+  | .hook => checkNoBuildPaperLean ws build
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_ws_run_build"]
+opaque runBuildPaperLeanOwned
+  (ws : Workspace) (build : FetchM (Job α)) (cfg : BuildConfig) : IO α
+
+@[noinline] def runBuildPaperLean
+  (ws : Workspace) (build : FetchM (Job α)) (cfg : BuildConfig) : IO α :=
+  runBuildPaperLeanOwned ws build cfg
+
+/-- Run a build function in the Workspace's context and await the result. -/
+public def Workspace.runBuild
+  (ws : Workspace) (build : FetchM (Job α)) (cfg : BuildConfig := {})
+: IO α :=
+  match runBuildHookPath ws with
+  | .upstream => do
+    let jobs ← mkJobQueue
+    let cancelTk? ← if cfg.failFast then some <$> IO.CancelToken.new else pure none
+    let mctx ← mkMonitorContext cfg jobs cancelTk?
+    let bctx ← mkBuildContext ws cfg jobs cancelTk?
+    let job ← startBuild bctx build
+    let result ← monitorBuild mctx job
+    finalizeBuild cfg bctx mctx result
+  | .hook => runBuildPaperLean ws build cfg
+
+/-- Produce a build job in the Lake monad's workspace and await the result. -/
+@[inline] public def runBuild
+  (build : FetchM (Job α)) (cfg : BuildConfig := {})
+: LakeT IO α := do (← getWorkspace).runBuild build cfg
+
+partial def monitorLoopUntil
+  (untilT : Task Unit) (new unfinished : Array OpaqueJob)
+: MonitorM PUnit := do
+  let (running, unfinished) ← Monitor.scanJobs new unfinished
+  let ctx ← read
+  if ctx.failFast then
+    if let some tk := ctx.cancelTk? then
+      unless (← get).failures.isEmpty do
+        tk.set
+  if h : 0 < unfinished.size then
+    Monitor.renderProgress running unfinished h
+    Monitor.sleep
+    let new ← Monitor.drainQueue
+    monitorLoopUntil untilT new unfinished
+  else
+    let pending ← Bool.not <$> IO.hasFinished untilT
+    let new ← Monitor.drainQueue
+    if 0 < new.size then
+      monitorLoopUntil untilT new unfinished
+    else if pending then
+      Monitor.sleep
+      monitorLoopUntil untilT (← Monitor.drainQueue) unfinished
+
+def monitorJobUntil (ctx : MonitorContext) (untilT : Task Unit) (job : Job α) : BaseIO (BuildResult α) := do
+  let s : MonitorState := {
+    resetCtrl := ""
+    lastUpdate := ← IO.monoMsNow
+    failures := #[]
+  }
+  let action : MonitorM PUnit := do
+    let new ← Monitor.drainQueue
+    monitorLoopUntil untilT new #[job]
+    let resetCtrl ← modifyGet fun s => (s.resetCtrl, {s with resetCtrl := ""})
+    unless resetCtrl.isEmpty do
+      Monitor.print resetCtrl
+      Monitor.flush
+  let (_, s) ← action.run ctx s
+  let result : MonitorResult := {
+    failures := s.failures
+    numJobs := s.totalJobs
+    wantsRebuild := s.wantsRebuild
+  }
+  if result.isOk then
+    if let some a ← job.wait? then
+      return {toMonitorResult := result, out := .ok a}
+    else
+      return {toMonitorResult := result, out := .error <|
+        "uncaught top-level build failure (this is likely a bug in Lake)"}
+  else
+    return {toMonitorResult := result, out := .error "build failed"}
+
 def withPaperLeanBuildState (ws : Workspace) (ctx : BuildContext) (enable : Bool)
     (act : BaseIO α) : BaseIO α := do
   let compile := enable && !ctx.noBuild
@@ -441,25 +613,58 @@ def withPaperLeanBuildState (ws : Workspace) (ctx : BuildContext) (enable : Bool
     PaperLean.HashCache.finishFor ctx
     PaperLean.Schedule.finishFor ctx scheduler
 
-/--
-Run a build function in the Workspace's context using the provided configuration.
-Reports incremental build progress and build logs. In quiet mode, only reports
-failing build jobs (e.g., when using `-q` or non-verbose `--no-build`).
--/
--- PaperLean: (not inlined: its body calls PaperLean's code)
-@[noinline] public def Workspace.runFetchM
-  (ws : Workspace) (build : FetchM α) (cfg : BuildConfig := {}) (caption := "job computation")
+def startBuildPaperLeanImpl
+  (bctx : BuildContext) (build : FetchM α) (caption : String) : BaseIO (Job α) := do
+  let compute := Job.async build (caption := caption)
+  let track ← PaperLean.SetupIndex.observesProviders bctx
+  (PaperLean.runFetchFor track compute).run'.run bctx |>.run nilTrace
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_ws_start_build]
+def startBuildPaperLeanExport
+  (bctx : BuildContext) (build : FetchM NonScalar) (caption : String) : BaseIO (Job NonScalar) :=
+  startBuildPaperLeanImpl bctx build caption
+
+def finalizeBuildPaperLeanImpl
+  (cfg : BuildConfig) (bctx : BuildContext) (mctx : MonitorContext) (result : BuildResult α)
 : IO α := do
+  if result.isOk || !result.failures.isEmpty then reportResult cfg mctx.out result
+  if let some outputsFile := cfg.outputsFile? then
+    bctx.saveOutputs (logger := mctx.logger) mctx.out outputsFile
+  match result.out with
+  | .ok a =>
+    return a
+  | .error e =>
+    if cfg.noBuild && result.wantsRebuild then
+      IO.Process.exit noBuildCode.toUInt8
+    else
+      throw (IO.userError e)
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_ws_finalize_build]
+def finalizeBuildPaperLeanExport
+  (cfg : BuildConfig) (bctx : BuildContext) (mctx : MonitorContext) (result : BuildResult NonScalar)
+: IO NonScalar :=
+  finalizeBuildPaperLeanImpl cfg bctx mctx result
+
+def runFetchMPaperLeanImpl
+  (ws : Workspace) (build : FetchM α) (cfg : BuildConfig) (caption : String) : IO α := do
   let jobs ← mkJobQueue
   let cancelTk? ← if cfg.failFast then some <$> IO.CancelToken.new else pure none
   let mctx ← mkMonitorContext cfg jobs cancelTk?
   let bctx ← mkBuildContext ws cfg jobs cancelTk?
   let result ← withPaperLeanBuildState ws bctx false do
-    let job ← startBuild bctx build caption
+    let job ← startBuildPaperLeanImpl bctx build caption
     monitorJob mctx job
-  finalizeBuild cfg bctx mctx result
+  finalizeBuildPaperLeanImpl cfg bctx mctx result
 
-def monitorBuild (mctx : MonitorContext) (job : Job (Job α)) : BaseIO (BuildResult α) := do
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_ws_run_fetch_m]
+def runFetchMPaperLeanExport
+  (ws : Workspace) (build : FetchM NonScalar) (cfg : BuildConfig) (caption : String) : IO NonScalar :=
+  runFetchMPaperLeanImpl ws build cfg caption
+
+def monitorBuildPaperLeanImpl (mctx : MonitorContext) (job : Job (Job α)) : BaseIO (BuildResult α) := do
   let loggedFailure := fun (state : JobState) => state.log.hasEntries && state.log.maxLv ≥ mctx.failLv
   let cancel := fun (optional : Bool) => do
     if mctx.failFast && !optional then mctx.cancelTk?.forM (·.set)
@@ -467,14 +672,12 @@ def monitorBuild (mctx : MonitorContext) (job : Job (Job α)) : BaseIO (BuildRes
     | .ok target _ => BaseIO.mapTask (t := target.task) (sync := true) fun result => do
       if (result matches .error ..) || loggedFailure result.state then cancel target.optional
     | .error .. => do cancel job.optional; return .pure ()
-  let result ← monitorJob {mctx with until? := some lifetime} job
+  let result ← monitorJobUntil mctx lifetime job
   match result.out with
   | .ok target =>
     let outcome ← target.wait
     let state := outcome.state
     let result := {result with wantsRebuild := result.wantsRebuild || state.wantsRebuild}
-    -- A registered required failure was already reported by the monitor. An unregistered
-    -- returned target still uses the same log threshold, even if it returned a value.
     if !target.optional && loggedFailure state then
       state.log.replay (logger := .stream mctx.out .trace mctx.useAnsi)
       let caption := if target.caption.isEmpty then "top-level target" else target.caption
@@ -486,40 +689,43 @@ def monitorBuild (mctx : MonitorContext) (job : Job (Job α)) : BaseIO (BuildRes
   | .error e =>
     return {result with out := .error e}
 
-/--
-Returns whether a build is needed to validate `build`. Does not report on the attempted build.
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_monitor_build]
+def monitorBuildPaperLeanExport
+  (mctx : MonitorContext) (job : Job (Job NonScalar)) : BaseIO (BuildResult NonScalar) :=
+  monitorBuildPaperLeanImpl mctx job
 
-This is equivalent to checking whether `lake build --no-build` exits with code 0.
--/
--- PaperLean: (not inlined: its body calls PaperLean's code)
-@[noinline] public def Workspace.checkNoBuild
-  (ws : Workspace) (build : FetchM (Job α))
-: BaseIO Bool := do
+def checkNoBuildPaperLeanImpl
+  (ws : Workspace) (build : FetchM (Job α)) : BaseIO Bool := do
   let jobs ← mkJobQueue
   let cfg := {noBuild := true}
   let mctx ← mkMonitorContext cfg jobs
   let bctx ← mkBuildContext ws cfg jobs
   let result ← withPaperLeanBuildState ws bctx false do
-    let job ← startBuild bctx build
-    monitorBuild mctx job
-  return result.isOk -- `isOk` means no failures, and thus no `--no-build` failures
+    let job ← startBuildPaperLeanImpl bctx build "job computation"
+    monitorBuildPaperLeanImpl mctx job
+  return result.isOk
 
-/-- Run a build function in the Workspace's context and await the result. -/
--- PaperLean: (not inlined: its body calls PaperLean's code)
-@[noinline] public def Workspace.runBuild
-  (ws : Workspace) (build : FetchM (Job α)) (cfg : BuildConfig := {})
-: IO α := do
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_ws_check_no_build]
+def checkNoBuildPaperLeanExport
+  (ws : Workspace) (build : FetchM (Job NonScalar)) : BaseIO Bool :=
+  checkNoBuildPaperLeanImpl ws build
+
+def runBuildPaperLeanImpl
+  (ws : Workspace) (build : FetchM (Job α)) (cfg : BuildConfig) : IO α := do
   let jobs ← mkJobQueue
   let cancelTk? ← if cfg.failFast then some <$> IO.CancelToken.new else pure none
   let mctx ← mkMonitorContext cfg jobs cancelTk?
   let bctx ← mkBuildContext ws cfg jobs cancelTk?
   let result ← withPaperLeanBuildState ws bctx true do
-    let job ← startBuild bctx build
-    monitorBuild mctx job
-  finalizeBuild cfg bctx mctx result
+    let job ← startBuildPaperLeanImpl bctx build "job computation"
+    monitorBuildPaperLeanImpl mctx job
+  finalizeBuildPaperLeanImpl cfg bctx mctx result
 
-/-- Produce a build job in the Lake monad's workspace and await the result. -/
-@[inline] public def runBuild
-  (build : FetchM (Job α)) (cfg : BuildConfig := {})
-: LakeT IO α := do (← getWorkspace).runBuild build cfg
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_ws_run_build]
+def runBuildPaperLeanExport
+  (ws : Workspace) (build : FetchM (Job NonScalar)) (cfg : BuildConfig) : IO NonScalar :=
+  runBuildPaperLeanImpl ws build cfg
 -- Modified by PaperLean.

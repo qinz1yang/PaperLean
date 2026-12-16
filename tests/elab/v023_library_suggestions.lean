@@ -19,30 +19,43 @@ run_meta do
   let randSuggestions ← (random (gen := ⟨37, 59⟩)) g { maxSuggestions := 2, filter := fun _ => pure false }
   unless randSuggestions.size == 2 do
     throwError "public random diverged from upstream v4.36.0 by applying Config.filter"
-  let saved ← sineQuaNonTriggersRef.get
+  let saved ← sineQuaNonTriggersIndexRef.get
+  let savedUpstream ← sineQuaNonTriggersRef.get
   try
     let triggers := ({} : NameMap (List (Name × Float))).insert ``True
       [(``v023SuggestionOne, 1.0), (``v023SuggestionOne, 2.0), (``v023SuggestionTwo, 3.0)]
     let triggers := triggers.insert ``Eq [(``v023SuggestionOne, 1.0)]
-    let cell ← sineQuaNonTriggersRef.cell (← IndexContext.current) IndexContext.same
+    let cell ← sineQuaNonTriggersIndexRef.cell (← IndexContext.current) IndexContext.same
     cell.set (some (.pure (some triggers)))
     unless (← sineQuaNon (NameSet.ofList [``Eq]) 1).isEmpty do
       throwError "Sine Qua Non used a denied trigger"
-    let xs ← sineQuaNon (NameSet.ofList [``True]) 2
+    -- Public `sineQuaNon` preserves upstream Lean v4.36.0 semantics (duplicate theorem scores are
+    -- retained and initial triggers use the default `frequencyScore` weight).
+    let pubXs ← sineQuaNon (NameSet.ofList [``True]) 2
+    unless pubXs.map (·.name) == #[``v023SuggestionOne, ``v023SuggestionOne] do
+      throwError "public sineQuaNon diverged from upstream v4.36.0 duplicate-score behavior"
+    let pubUnweighted ← sineQuaNon (NameSet.ofList [``True]) 1 1.5 0.0
+    let some pubFirst := pubUnweighted[0]? | throwError "public sineQuaNon returned no suggestion"
+    let trueFreq ← symbolFrequency ``True
+    let expectedPubScore := 1.0 / (1.0 + 0.01 * (trueFreq + 1).toFloat.log2)
+    unless pubFirst.score == expectedPubScore do
+      throwError "public sineQuaNon diverged from upstream v4.36.0 initial-trigger weight"
+    -- PaperLean-specific deduplicating & weighted variants stay separate from public `sineQuaNon`.
+    let xs ← sineQuaNonPaperLean (NameSet.ofList [``True]) 2
     unless xs.map (·.name) == #[``v023SuggestionOne, ``v023SuggestionTwo] do
-      throwError "the same theorem consumed more than one suggestion slot"
-    let unweighted ← sineQuaNon (NameSet.ofList [``True]) 1 1.5 0.0
-    let some first := unweighted[0]? | throwError "unweighted search returned no suggestion"
+      throwError "sineQuaNonPaperLean allowed the same theorem to consume more than one slot"
+    let unweighted ← sineQuaNonPaperLean (NameSet.ofList [``True]) 1 1.5 0.0
+    let some first := unweighted[0]? | throwError "unweighted sineQuaNonPaperLean returned no suggestion"
     unless first.score == 1.0 do
-      throwError "initial triggers ignored frequencyWeight"
-    -- Private `sineQuaNonWithFilter` retains filtered selection separate from public `sineQuaNonSelector`.
+      throwError "sineQuaNonPaperLean initial triggers ignored frequencyWeight"
     let ys ← sineQuaNonWithFilter (NameSet.ofList [``True]) 1 1.5 0.01 (fun n => pure (n == ``v023SuggestionTwo))
     unless ys.map (·.name) == #[``v023SuggestionTwo] do
       throwError "sineQuaNonWithFilter ignored the filter or charged rejected candidates to the budget"
     let zs ← (sineQuaNonSelector (depthFactor := 1.5)) g { maxSuggestions := 0 }
     unless zs.isEmpty do throwError "zero budget returned suggestions"
   finally
-    sineQuaNonTriggersRef.set saved
+    sineQuaNonTriggersIndexRef.set saved
+    sineQuaNonTriggersRef.set savedUpstream
 
 -- Warming frequencies, changing a local premise policy, then asking for triggers used to
 -- return forbidden declarations. Restoring the earlier environment must restore its results.

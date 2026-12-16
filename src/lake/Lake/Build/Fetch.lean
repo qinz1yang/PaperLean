@@ -93,22 +93,41 @@ public abbrev FetchM := FetchT LogIO
 : FetchM α := .mk fun fetch => fun pkg? stack store ctx => .mk fun log =>
   f fetch pkg? stack store ctx log
 
-/-- Convert a `FetchM` monad to its full functional representation. -/
-@[inline] public def FetchM.toFn (self : FetchM α) :
-  IndexBuildFn RecBuildM → Option Package → CallStack BuildKey →
-    IO.Ref BuildStore → BuildContext → Log → BaseIO (EResult Log.Pos Log α)
-:= fun fetch pkg? stack store ctx log => self.run fetch pkg? stack store ctx |>.run log
-
 @[noinline, nospecialize] def observeResult (ctx : BuildContext) (store : IO.Ref BuildStore)
     (info : BuildInfo) (job : Job (BuildData info.key)) : BaseIO Unit :=
   PaperLean.SetupProviders.checkResult ctx store info job
 
+@[noinline, nospecialize] public def observeFetchM (fetch : IndexBuildFn RecBuildM)
+    (ctx : BuildContext) : BaseIO (IndexBuildFn RecBuildM) := do
+  if ← PaperLean.SetupProviders.isCanonicalFetcher ctx fetch then
+    return fetch
+  return fun info pkg? stack store ctx' => do
+    let job ← fetch info pkg? stack store ctx'
+    observeResult ctx' store info job
+    return job
+
+/-- Convert a `FetchM` monad to its full functional representation. -/
+@[inline] public def FetchM.toFn (self : FetchM α) :
+  IndexBuildFn RecBuildM → Option Package → CallStack BuildKey →
+    IO.Ref BuildStore → BuildContext → Log → BaseIO (EResult Log.Pos Log α)
+:= fun fetch pkg? stack store ctx log => do
+  let fetch ← observeFetchM fetch ctx
+  self.run fetch pkg? stack store ctx |>.run log
+
 /-- Fetch the result associated with the info using the Lake build index. -/
 @[inline] public def BuildInfo.fetch (self : BuildInfo) [FamilyOut BuildData self.key α] : FetchM (Job α) :=
-  .mk fun build pkg? stack store ctx => do
-    let job ← build self pkg? stack store ctx
-    observeResult ctx store self job
-    return cast (by simp) job
+  .mk fun build => cast (by simp) <| build self
+
+export BuildInfo (fetch)
+
+/-- Fetch the result of this facet of a module. -/
+public protected def ModuleFacet.fetch (self : ModuleFacet α) (mod : Module) : FetchM (Job α) :=
+  fetch <| mod.facetCore self.name
+
+/-- PaperLean: observe the result returned by the recursive build index. -/
+@[noinline] public def PaperLean.observeSetupResult (info : BuildInfo) (job : Job (BuildData info.key)) :
+    FetchM Unit :=
+  .mk fun _ _ _ store ctx => observeResult ctx store info job
 
 /-- Keep the actual store update and its provider observation in the same build. -/
 -- PaperLean: (not inlined: its body calls PaperLean's code)
@@ -116,15 +135,14 @@ public abbrev FetchM := FetchT LogIO
     FetchM (Job (BuildData info.key)) :=
   .mk fun _ _ _ store ctx => PaperLean.SetupProviders.storeJob ctx store info job
 
+/-- Record the canonical recursive fetcher for this build session. -/
+@[noinline] public def PaperLean.registerCanonicalFetcher (ctx : BuildContext)
+    (fetch : IndexBuildFn RecBuildM) : BaseIO Unit :=
+  PaperLean.SetupProviders.registerCanonicalFetcher ctx fetch
+
 /-- Observe the relevant facet before running its provider in the normal recursive engine. -/
 -- PaperLean: (not inlined: its body calls PaperLean's code)
 @[noinline] public def PaperLean.observeSetupProvider (info : BuildInfo) (facet : Lean.Name) : FetchM Unit :=
   .mk fun fetch _ _ store ctx => do
     if PaperLean.SetupProviders.facets.contains facet then
       PaperLean.SetupProviders.enterProvider ctx store info fetch (facet == Module.elabArtsFacet)
-
-export BuildInfo (fetch)
-
-/-- Fetch the result of this facet of a module. -/
-public protected def ModuleFacet.fetch (self : ModuleFacet α) (mod : Module) : FetchM (Job α) :=
-  fetch <| mod.facetCore self.name

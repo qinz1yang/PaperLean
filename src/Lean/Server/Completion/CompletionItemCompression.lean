@@ -8,6 +8,7 @@ module
 prelude
 public import Lean.Data.Lsp.LanguageFeatures
 import Init.Omega
+import Lean.PaperLean.Base
 
 namespace Lean.Lsp.ResolvableCompletionList
 
@@ -56,7 +57,7 @@ def compressRangeFast (acc : String) (range : Range) : String :=
 def compressEditFast (acc : String) (edit : InsertReplaceEdit) : String :=
   let acc := acc ++ "{\"insert\":"
   let acc := compressRangeFast acc edit.insert
-  let acc := Json.renderString edit.newText (acc ++ ",\"newText\":")
+  let acc := acc ++ ",\"newText\":\"" ++ edit.newText ++ "\""
   let acc := acc ++ ",\"replace\":"
   let acc := compressRangeFast acc edit.replace
   acc ++ "}"
@@ -119,11 +120,80 @@ def compressItemsFast
   else
     acc
 
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_compress_completion_fast"]
+opaque compressFastPaperLeanOwned (l : ResolvableCompletionList) : String
+
+@[noinline] def compressFastPaperLean (l : @& ResolvableCompletionList) : String :=
+  compressFastPaperLeanOwned l
+
 /--
 Fast path for `(toJson l).compress` that skips the intermediate `Json` object.
 Used in place of `(toJson l).compress` in the language server.
 -/
 public def compressFast (l : ResolvableCompletionList) : String :=
+  (PaperLean.nativePath l).select (compressFastPaperLean l) <|
   let acc := "{\"isIncomplete\":" ++ toString l.isIncomplete ++ ",\"items\":["
   let acc := compressItemsFast acc l.items 0
+  acc ++ "]}"
+
+@[inline]
+def compressEditFastPaperLean (acc : String) (edit : InsertReplaceEdit) : String :=
+  let acc := acc ++ "{\"insert\":"
+  let acc := compressRangeFast acc edit.insert
+  let acc := Json.renderString edit.newText (acc ++ ",\"newText\":")
+  let acc := acc ++ ",\"replace\":"
+  let acc := compressRangeFast acc edit.replace
+  acc ++ "}"
+
+@[inline]
+def compressItemFastPaperLean (acc : String) (item : ResolvableCompletionItem) : String := Id.run do
+  let mut acc := acc ++ "{\"label\":"
+  acc := Json.renderString item.label acc
+  if let some detail := item.detail? then
+    acc := acc ++ ",\"detail\":"
+    acc := Json.renderString detail acc
+  if let some documentation := item.documentation? then
+    acc := acc ++ ",\"documentation\":"
+    acc := compressMarkupContentFast acc documentation
+  if let some kind := item.kind? then
+    acc := acc ++ ",\"kind\":" ++ (kind.ctorIdx + 1).repr
+  if let some textEdit := item.textEdit? then
+    acc := acc ++ ",\"textEdit\":"
+    acc := compressEditFastPaperLean acc textEdit
+  if let some sortText := item.sortText? then
+    acc := acc ++ ",\"sortText\":"
+    acc := Json.renderString sortText acc
+  if let some data := item.data? then
+    acc := acc ++ ",\"data\":"
+    acc := compressItemDataFast acc data
+  if let some tags := item.tags? then
+    if h : tags.size > 0 then
+      acc := acc ++ ",\"tags\":["
+      if tags.size == 1 then
+        acc := acc ++ (tags[0].ctorIdx + 1).repr
+      else
+        acc := compressCompletionTagsFast acc tags 0
+      acc := acc ++ "]"
+  return acc ++ "}"
+
+def compressItemsFastPaperLean
+    (acc : String) (items : Array ResolvableCompletionItem) (i : Nat) :
+    String :=
+  if h : i < items.size then
+    let acc := compressItemFastPaperLean acc items[i]
+    let acc :=
+      if i < items.size - 1 then
+        acc ++ ","
+      else
+        acc
+    compressItemsFastPaperLean acc items (i + 1)
+  else
+    acc
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_compress_completion_fast]
+def compressFastPaperLeanImpl (l : ResolvableCompletionList) : String :=
+  let acc := "{\"isIncomplete\":" ++ toString l.isIncomplete ++ ",\"items\":["
+  let acc := compressItemsFastPaperLean acc l.items 0
   acc ++ "]}"

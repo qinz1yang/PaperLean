@@ -26,264 +26,176 @@ PaperLean's artifacts, could neither link nor interpret that code. Importers the
 cache entries and specialize locally instead. They are known by `Name.hash`; another name with one of
 these hashes would only be specialized locally too.
 
-The 247 specializations:
-  Array.filterMapM._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.SynthInstance.getInstancesCore.spec_10
+The 159 specializations:
+  Array.filterMapM._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.getInstancesCorePL.spec_3
   IO.FS.withTempFile._at_._private.Lake.Build.Actions.0.Lake.withChildSetup.spec_0
   IO.eprint._at_.IO.eprintln._at_._private.Lean.Parser.Extension.0.Lean.Parser.addImportedParserEntries.spec_5.spec_6
   IO.eprintln._at_._private.Lean.Parser.Extension.0.Lean.Parser.addImportedParserEntries.spec_5
-  IO.ofExcept._at_.Std.Async.Selectable.combine.spec_1
-  IO.ofExcept._at_._private.Init.System.IO.0.IO.Process.output.wait.spec_1
-  IO.ofExcept._at_._private.Lean.Shell.0.Lean.shellMain.spec_2
-  IO.println._at_._private.Lean.Shell.0.Lean.shellMain.spec_5
-  Lake.buildAction._at_._private.Lake.Build.Module.0.Lake.Module.buildLean.spec_2
-  Lake.recFetch._at_.Lake.recFetchAcyclic._at_._private.Lake.Build.Index.0.Lake.recFetchPlain.spec_0.spec_0
-  Lake.recFetchAcyclic._at_._private.Lake.Build.Index.0.Lake.recFetchPlain.spec_0
-  Lean.Array.toJson._at_.Lean.Elab.runFrontendCore.spec_7
-  Lean.Elab.addMacroStack._at_.Lean.throwError._at_.Lean.Elab.Term.TermElabM.parFirst.spec_3.spec_3
-  Lean.Elab.throwAbortCommand._at_.Lean.evalConstCheck._at_.Lean.KeyedDeclsAttribute.init.spec_1.spec_2
-  Lean.Except.toTraceResult._at_._private.Lean.Util.Trace.0.Lean.withTraceNode.postCallback._at_.Lean.Meta.SynthInstance.newSubgoal.spec_2.spec_7
-  Lean.Language.SnapshotTask.transform._at_.Lean.Language.SnapshotTask.transform._at_.Lean.Language.toSnapshotTree._at_.Lean.Elab.runFrontendCore.spec_2.spec_4.spec_8
-  Lean.Language.SnapshotTask.transform._at_.Lean.Language.toSnapshotTree._at_.Lean.Elab.runFrontendCore.spec_2.spec_3
-  Lean.Language.SnapshotTask.transform._at_.Lean.Language.toSnapshotTree._at_.Lean.Elab.runFrontendCore.spec_2.spec_4
-  Lean.Language.toSnapshotTree._at_.Lean.Elab.runFrontendCore.spec_2
-  Lean.Meta.forallTelescopeReducing._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.SynthInstance.getInstancesCore.spec_3
-  Lean.Meta.withMCtx._at_.Lean.Meta.SynthInstance.newSubgoal.spec_3
-  Lean.Option.get._at_.Lake.compileLeanModuleForBuild.spec_3
-  Lean.Option.get._at_.Lean.Elab.addMacroStack._at_.Lean.throwError._at_.Lean.Elab.Term.TermElabM.parFirst.spec_3.spec_3.spec_4
-  Lean.Option.get._at_.Lean.Elab.runFrontendCore.spec_6
-  Lean.Option.get._at_._private.Lake.Build.Module.0.Lake.Module.buildLean.spec_1
-  Lean.Option.get._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.tcCrossCmdEnabled.spec_0
-  Lean.Option.get?._at_.Lean.Elab.runFrontendCore.spec_4
-  Lean.Option.set._at_.Lean.Option.setIfNotSet._at_.Lean.Elab.runFrontendCore.spec_0.spec_0
-  Lean.Option.set._at_._private.Lean.Meta.Tactic.Simp.Rewrite.0.Lean.Meta.Simp.rewrite?.rewriteUsingIndex?.spec_1
-  Lean.Option.setIfNotSet._at_.Lean.Elab.runFrontendCore.spec_0
-  Lean.Options.set._at_.Lean.Option.set._at_.Lean.Option.setIfNotSet._at_.Lean.Elab.runFrontendCore.spec_0.spec_0.spec_3
-  Lean.Options.set._at_.Lean.Option.set._at_._private.Lean.Meta.Tactic.Simp.Rewrite.0.Lean.Meta.Simp.rewrite?.rewriteUsingIndex?.spec_1.spec_2
-  Lean.PersistentArray.mapM._at_._private.Lean.Elab.InfoTree.Basic.0.Lean.Elab.InfoTree.substitute.go.spec_0
-  Lean.PersistentArray.mapMAux._at_.Lean.PersistentArray.mapM._at_._private.Lean.Elab.InfoTree.Basic.0.Lean.Elab.InfoTree.substitute.go.spec_0.spec_0
+  IO.ofExcept._at_._private.Lean.Shell.0.Lean.shellMainPaperLeanImpl.spec_0
+  Lake.buildAction._at_._private.Lake.Build.Module.0.Lake.buildLeanPaperLeanImpl.spec_1
+  Lake.recFetch._at_.Lake.recFetchAcyclic._at_._private.Lake.Build.Index.0.Lake.recFetchWithIndexPaperLeanImpl.spec_0.spec_0
+  Lake.recFetchAcyclic._at_._private.Lake.Build.Index.0.Lake.recFetchWithIndexPaperLeanImpl.spec_0
+  Lean.MVarId.isAssigned._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.consumePL.spec_0
+  Lean.Meta.SynthInstance.mkTableKey._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.mkTableKeyForPL.spec_1
+  Lean.Meta.whnfEasyCases._at_._private.Lean.Meta.WHNF.0.Lean.Meta.whnfCorePaperLeanImpl.go.spec_1
+  Lean.Meta.whnfEasyCases._at_._private.Lean.Meta.WHNF.0.Lean.Meta.whnfImpPaperLeanImpl.spec_0
+  Lean.Meta.withMCtx._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.newSubgoalPL.spec_2
+  Lean.PersistentArray.mapM._at_._private.Lean.Elab.InfoTree.Basic.0.Lean.Elab.substituteLazyPaperLeanImpl.spec_0
+  Lean.PersistentArray.mapM._at_._private.Lean.Elab.InfoTree.Basic.0.Lean.Elab.substitutePaperLeanImpl.go.spec_0
+  Lean.PersistentArray.mapMAux._at_.Lean.PersistentArray.mapM._at_._private.Lean.Elab.InfoTree.Basic.0.Lean.Elab.substituteLazyPaperLeanImpl.spec_0.spec_0
+  Lean.PersistentArray.mapMAux._at_.Lean.PersistentArray.mapM._at_._private.Lean.Elab.InfoTree.Basic.0.Lean.Elab.substitutePaperLeanImpl.go.spec_0.spec_0
   Lean.PersistentHashMap.alterAux._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.insertProofFor.spec_1
-  Lean.PersistentHashMap.contains._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.SynthInstance.getInstancesCore.spec_8
-  Lean.PersistentHashMap.containsAtAux._at_.Lean.PersistentHashMap.containsAux._at_.Lean.PersistentHashMap.contains._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.SynthInstance.getInstancesCore.spec_8.spec_11.spec_13
-  Lean.PersistentHashMap.containsAux._at_.Lean.PersistentHashMap.contains._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.SynthInstance.getInstancesCore.spec_8.spec_11
   Lean.PersistentHashMap.empty._at_.Lean.Meta.instInhabitedInstanceReadProof.default.spec_0
   Lean.PersistentHashMap.find?._at_.Lean.SMap.find?._at_._private.Lean.KeyedDeclsAttribute.0.Lean.KeyedDeclsAttribute.addPendingBuiltin.spec_0.spec_0
-  Lean.PersistentHashMap.find?._at_._private.Lean.Elab.InfoTree.Basic.0.Lean.Elab.InfoTree.substitute.go.spec_1
-  Lean.PersistentHashMap.find?._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.findProofFor.spec_0
   Lean.PersistentHashMap.find?._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.validInstanceReadProof.spec_0
   Lean.PersistentHashMap.findAtAux._at_.Lean.PersistentHashMap.findAux._at_.Lean.PersistentHashMap.find?._at_.Lean.SMap.find?._at_._private.Lean.KeyedDeclsAttribute.0.Lean.KeyedDeclsAttribute.addPendingBuiltin.spec_0.spec_0.spec_1.spec_2
-  Lean.PersistentHashMap.findAtAux._at_.Lean.PersistentHashMap.findAux._at_.Lean.PersistentHashMap.find?._at_._private.Lean.Elab.InfoTree.Basic.0.Lean.Elab.InfoTree.substitute.go.spec_1.spec_3.spec_5
-  Lean.PersistentHashMap.findAtAux._at_.Lean.PersistentHashMap.findAux._at_.Lean.PersistentHashMap.find?._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.findProofFor.spec_0.spec_0.spec_1
   Lean.PersistentHashMap.findAtAux._at_.Lean.PersistentHashMap.findAux._at_.Lean.PersistentHashMap.find?._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.validInstanceReadProof.spec_0.spec_0.spec_1
   Lean.PersistentHashMap.findAux._at_.Lean.PersistentHashMap.find?._at_.Lean.SMap.find?._at_._private.Lean.KeyedDeclsAttribute.0.Lean.KeyedDeclsAttribute.addPendingBuiltin.spec_0.spec_0.spec_1
-  Lean.PersistentHashMap.findAux._at_.Lean.PersistentHashMap.find?._at_._private.Lean.Elab.InfoTree.Basic.0.Lean.Elab.InfoTree.substitute.go.spec_1.spec_3
-  Lean.PersistentHashMap.findAux._at_.Lean.PersistentHashMap.find?._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.findProofFor.spec_0.spec_0
   Lean.PersistentHashMap.findAux._at_.Lean.PersistentHashMap.find?._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.validInstanceReadProof.spec_0.spec_0
-  Lean.PersistentHashMap.foldl._at_._private.Lean.Meta.Tactic.Simp.Simproc.0.Lean.Meta.Simp.initFn.«_@».Lean.Meta.Tactic.Simp.Simproc.2263427684._hygCtx._hyg.2.spec_0
-  Lean.PersistentHashMap.foldlM._at_.Lean.PersistentHashMap.foldl._at_._private.Lean.Meta.Tactic.Simp.Simproc.0.Lean.Meta.Simp.initFn.«_@».Lean.Meta.Tactic.Simp.Simproc.2263427684._hygCtx._hyg.2.spec_0.spec_0
   Lean.PersistentHashMap.foldlM._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.sameErasedSet.spec_0
-  Lean.PersistentHashMap.foldlMAux._at_.Lean.PersistentHashMap.foldlM._at_.Lean.PersistentHashMap.foldl._at_._private.Lean.Meta.Tactic.Simp.Simproc.0.Lean.Meta.Simp.initFn.«_@».Lean.Meta.Tactic.Simp.Simproc.2263427684._hygCtx._hyg.2.spec_0.spec_0.spec_1
   Lean.PersistentHashMap.foldlMAux._at_.Lean.PersistentHashMap.foldlM._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.sameErasedSet.spec_0.spec_0
-  Lean.PersistentHashMap.insert._at_.Lean.Meta.SynthInstance.tryResolve.spec_6
   Lean.PersistentHashMap.insert._at_.Lean.SMap.insert._at_._private.Lean.KeyedDeclsAttribute.0.Lean.KeyedDeclsAttribute.registerBuiltinEntries.spec_0.spec_0
-  Lean.PersistentHashMap.insert._at_._private.Lean.Meta.Tactic.Simp.Simproc.0.Lean.Meta.Simp.initFn.«_@».Lean.Meta.Tactic.Simp.Simproc.2263427684._hygCtx._hyg.2.spec_2
-  Lean.PersistentHashMap.insertAtCollisionNode._at_.Lean.PersistentHashMap.insertAux._at_.Lean.PersistentHashMap.insert._at_.Lean.MVarId.markInstanceTyped._at_.Lean.Meta.SynthInstance.tryResolve.spec_0.spec_0.spec_3.spec_11
-  Lean.PersistentHashMap.insertAtCollisionNode._at_.Lean.PersistentHashMap.insertAux._at_.Lean.PersistentHashMap.insert._at_.Lean.Meta.SynthInstance.tryResolve.spec_6.spec_10.spec_12
+  Lean.PersistentHashMap.insert._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.tryResolvePL.spec_0
   Lean.PersistentHashMap.insertAtCollisionNode._at_.Lean.PersistentHashMap.insertAux._at_.Lean.PersistentHashMap.insert._at_.Lean.SMap.insert._at_._private.Lean.KeyedDeclsAttribute.0.Lean.KeyedDeclsAttribute.registerBuiltinEntries.spec_0.spec_0.spec_1.spec_2
-  Lean.PersistentHashMap.insertAtCollisionNode._at_.Lean.PersistentHashMap.insertAux._at_.Lean.PersistentHashMap.insert._at_._private.Lean.Meta.Tactic.Simp.Simproc.0.Lean.Meta.Simp.initFn.«_@».Lean.Meta.Tactic.Simp.Simproc.2263427684._hygCtx._hyg.2.spec_2.spec_4.spec_6
-  Lean.PersistentHashMap.insertAtCollisionNodeAux._at_.Lean.PersistentHashMap.insertAtCollisionNode._at_.Lean.PersistentHashMap.insertAux._at_.Lean.PersistentHashMap.insert._at_.Lean.MVarId.markInstanceTyped._at_.Lean.Meta.SynthInstance.tryResolve.spec_0.spec_0.spec_3.spec_11.spec_14
-  Lean.PersistentHashMap.insertAtCollisionNodeAux._at_.Lean.PersistentHashMap.insertAtCollisionNode._at_.Lean.PersistentHashMap.insertAux._at_.Lean.PersistentHashMap.insert._at_.Lean.Meta.SynthInstance.tryResolve.spec_6.spec_10.spec_12.spec_16
+  Lean.PersistentHashMap.insertAtCollisionNode._at_.Lean.PersistentHashMap.insertAux._at_.Lean.PersistentHashMap.insert._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.tryResolvePL.spec_0.spec_0.spec_1
   Lean.PersistentHashMap.insertAtCollisionNodeAux._at_.Lean.PersistentHashMap.insertAtCollisionNode._at_.Lean.PersistentHashMap.insertAux._at_.Lean.PersistentHashMap.insert._at_.Lean.SMap.insert._at_._private.Lean.KeyedDeclsAttribute.0.Lean.KeyedDeclsAttribute.registerBuiltinEntries.spec_0.spec_0.spec_1.spec_2.spec_4
-  Lean.PersistentHashMap.insertAtCollisionNodeAux._at_.Lean.PersistentHashMap.insertAtCollisionNode._at_.Lean.PersistentHashMap.insertAux._at_.Lean.PersistentHashMap.insert._at_._private.Lean.Meta.Tactic.Simp.Simproc.0.Lean.Meta.Simp.initFn.«_@».Lean.Meta.Tactic.Simp.Simproc.2263427684._hygCtx._hyg.2.spec_2.spec_4.spec_6.spec_9
-  Lean.PersistentHashMap.insertAux._at_.Lean.PersistentHashMap.insert._at_.Lean.Meta.SynthInstance.tryResolve.spec_6.spec_10
+  Lean.PersistentHashMap.insertAtCollisionNodeAux._at_.Lean.PersistentHashMap.insertAtCollisionNode._at_.Lean.PersistentHashMap.insertAux._at_.Lean.PersistentHashMap.insert._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.tryResolvePL.spec_0.spec_0.spec_1.spec_3
   Lean.PersistentHashMap.insertAux._at_.Lean.PersistentHashMap.insert._at_.Lean.SMap.insert._at_._private.Lean.KeyedDeclsAttribute.0.Lean.KeyedDeclsAttribute.registerBuiltinEntries.spec_0.spec_0.spec_1
-  Lean.PersistentHashMap.insertAux._at_.Lean.PersistentHashMap.insert._at_._private.Lean.Meta.Tactic.Simp.Simproc.0.Lean.Meta.Simp.initFn.«_@».Lean.Meta.Tactic.Simp.Simproc.2263427684._hygCtx._hyg.2.spec_2.spec_4
-  Lean.PersistentHashMap.isEmpty._at_.Lean.Elab.InfoTree.substitute.spec_0
+  Lean.PersistentHashMap.insertAux._at_.Lean.PersistentHashMap.insert._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.tryResolvePL.spec_0.spec_0
+  Lean.PersistentHashMap.isEmpty._at_._private.Lean.Elab.InfoTree.Basic.0.Lean.Elab.substitutePaperLeanImpl.spec_0
   Lean.SMap.find?._at_._private.Lean.KeyedDeclsAttribute.0.Lean.KeyedDeclsAttribute.addPendingBuiltin.spec_0
   Lean.SMap.insert._at_._private.Lean.KeyedDeclsAttribute.0.Lean.KeyedDeclsAttribute.registerBuiltinEntries.spec_0
-  Lean.ScopedEnvExtension.add._at_.Lean.KeyedDeclsAttribute.init.spec_2
-  Lean.addMessageContextFull._at_.Lean.addTrace._at_._private.Lean.LibrarySuggestions.SineQuaNon.0.Lean.LibrarySuggestions.SineQuaNon.sineQuaNonWithFilter.go.spec_10.spec_10
-  Lean.addMessageContextFull._at_.Lean.throwError._at_.Lean.Meta.MetaM.parFirst.spec_3.spec_3
-  Lean.addMessageContextFull._at_.Lean.throwError._at_.Lean.throwErrorAt._at_.Lean.throwUnknownIdentifierAt._at_.Lean.throwUnknownConstantAt._at_.Lean.throwUnknownConstant._at_.Lean.getConstInfo._at_._private.Lean.LibrarySuggestions.SymbolFrequency.0.Lean.LibrarySuggestions.importedRelevantConstants.spec_0.spec_0.spec_1.spec_8.spec_10.spec_12.spec_13
-  Lean.addMessageContextFull._at_.Lean.throwError._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.SynthInstance.getInstancesCore.spec_2.spec_3
-  Lean.addMessageContextPartial._at_.Lean.throwError._at_.Lean.Core.CoreM.parFirst.spec_3.spec_3
-  Lean.addTrace._at_._private.Lean.LibrarySuggestions.SineQuaNon.0.Lean.LibrarySuggestions.SineQuaNon.sineQuaNonWithFilter.go.spec_10
-  Lean.addTrace._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.SynthInstance.getInstancesCore.spec_13
-  Lean.evalConstCheck._at_.Lean.KeyedDeclsAttribute.init.spec_1
-  Lean.getConstInfo._at_.Lean.KeyedDeclsAttribute.init.spec_3
-  Lean.log._at_.Lean.logWarning._at_._private.Lean.Meta.Tactic.Simp.Rewrite.0.Lean.Meta.Simp.rewrite?.rewriteUsingIndex?.spec_0.spec_0
-  Lean.logAt._at_.Lean.log._at_.Lean.logWarning._at_._private.Lean.Meta.Tactic.Simp.Rewrite.0.Lean.Meta.Simp.rewrite?.rewriteUsingIndex?.spec_0.spec_0.spec_1
-  Lean.logWarning._at_._private.Lean.Meta.Tactic.Simp.Rewrite.0.Lean.Meta.Simp.rewrite?.rewriteUsingIndex?.spec_0
-  Lean.mkFreshId._at_.Lean.mkFreshLMVarId._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.SynthInstance.getInstancesCore.spec_1.spec_1
-  Lean.mkFreshLMVarId._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.SynthInstance.getInstancesCore.spec_1
-  Lean.mkUnknownIdentifierMessage._at_.Lean.throwUnknownIdentifierAt._at_.Lean.throwUnknownConstantAt._at_.Lean.throwUnknownConstant._at_.Lean.getConstInfo._at_._private.Lean.LibrarySuggestions.SymbolFrequency.0.Lean.LibrarySuggestions.importedRelevantConstants.spec_0.spec_0.spec_1.spec_8.spec_9
-  Lean.mkUnknownIdentifierMessageCore._at_.Lean.mkUnknownIdentifierMessage._at_.Lean.throwUnknownIdentifierAt._at_.Lean.throwUnknownConstantAt._at_.Lean.throwUnknownConstant._at_.Lean.getConstInfo._at_._private.Lean.LibrarySuggestions.SymbolFrequency.0.Lean.LibrarySuggestions.importedRelevantConstants.spec_0.spec_0.spec_1.spec_8.spec_9.spec_10
-  Lean.ofExcept._at_.Lean.evalConstCheck._at_.Lean.KeyedDeclsAttribute.init.spec_1.spec_1
-  Lean.throwAttrDeclNotOfExpectedType._at_.Lean.KeyedDeclsAttribute.init.spec_4
-  Lean.throwAttrMustBeGlobal._at_.Lean.KeyedDeclsAttribute.init.spec_5
-  Lean.throwError._at_.Lean.Core.CoreM.parFirst.spec_3
-  Lean.throwError._at_.Lean.Elab.Tactic.TacticM.parFirst.spec_3
-  Lean.throwError._at_.Lean.Elab.Term.TermElabM.parFirst.spec_3
-  Lean.throwError._at_.Lean.Meta.MetaM.parFirst.spec_3
-  Lean.throwError._at_.Lean.throwErrorAt._at_.Lean.throwUnknownIdentifierAt._at_.Lean.throwUnknownConstantAt._at_.Lean.throwUnknownConstant._at_.Lean.getConstInfo._at_._private.Lean.LibrarySuggestions.SymbolFrequency.0.Lean.LibrarySuggestions.importedRelevantConstants.spec_0.spec_0.spec_1.spec_8.spec_10.spec_12
-  Lean.throwError._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.SynthInstance.getInstancesCore.spec_2
-  Lean.throwErrorAt._at_.Lean.throwUnknownIdentifierAt._at_.Lean.throwUnknownConstantAt._at_.Lean.throwUnknownConstant._at_.Lean.getConstInfo._at_._private.Lean.LibrarySuggestions.SymbolFrequency.0.Lean.LibrarySuggestions.importedRelevantConstants.spec_0.spec_0.spec_1.spec_8.spec_10
-  Lean.throwUnknownIdentifierAt._at_.Lean.throwUnknownConstantAt._at_.Lean.throwUnknownConstant._at_.Lean.getConstInfo._at_._private.Lean.LibrarySuggestions.SymbolFrequency.0.Lean.LibrarySuggestions.importedRelevantConstants.spec_0.spec_0.spec_1.spec_8
+  Lean.addTrace._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.wakeUpPL.spec_0
+  Lean.instantiateMVars._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.mkTableKeyForPL.spec_0
+  Lean.mkFreshId._at_.Lean.mkFreshLMVarId._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.getInstancesCorePL.spec_0.spec_0
+  Lean.mkFreshLMVarId._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.getInstancesCorePL.spec_0
   List.all._at_.Lean.Environment.earlyCheckValid.spec_0
-  List.any._at_._private.Lean.Parser.Extension.0.Lean.Parser.updateBuiltinTokens.spec_0
+  List.any._at_._private.Lean.Parser.Extension.0.Lean.Parser.updateBuiltinTokensPaperLeanImpl.spec_0
   List.elem._at_._private.Lean.Environment.0.Lean.Environment.earlyCheckEnvUnsafe.spec_0
+  List.filterAuxM._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.consumePL.spec_1
   List.filterTR.loop._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.insertProofFor.spec_0
-  List.find?._at_.Lean.Meta.Simp.addSimprocBuiltinAttrCore.spec_0
-  List.find?._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.findCachedResult?.spec_2
-  List.find?._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.findProofFor.spec_1
-  List.findSome?._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.findCachedResult?.spec_3
-  List.foldl._at_.Lean.Elab.addMacroStack._at_.Lean.throwError._at_.Lean.Elab.Term.TermElabM.parFirst.spec_3.spec_3.spec_5
-  List.foldl._at_.Lean.KeyedDeclsAttribute.init.spec_0
-  List.foldl._at_._private.Lean.LibrarySuggestions.SineQuaNon.0.Lean.LibrarySuggestions.SineQuaNon.sineQuaNonWithFilter.go.spec_4
-  List.forIn'.loop._at_.Lean.Core.CoreM.parFirst.spec_1
-  List.forIn'.loop._at_.Lean.Elab.Tactic.TacticM.parFirst.spec_1
-  List.forIn'.loop._at_.Lean.Elab.Term.TermElabM.parFirst.spec_1
-  List.forIn'.loop._at_.Lean.Meta.MetaM.parFirst.spec_1
+  List.find?._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.findCachedResultPL?.spec_1
+  List.find?._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.findProofFor.spec_0
+  List.find?._at_._private.Lean.Meta.Tactic.Simp.Simproc.0.Lean.Meta.Simp.addSimprocBuiltinAttrCorePaperLeanImpl.spec_0
+  List.findSome?._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.findCachedResultPL?.spec_2
+  List.foldl._at_._private.Lean.KeyedDeclsAttribute.0.Lean.KeyedDeclsAttribute.initPaperLeanImpl.spec_0
+  List.foldl._at_._private.Lean.LibrarySuggestions.SineQuaNon.0.Lean.LibrarySuggestions.SineQuaNon.sineQuaNonWithFilter.go.spec_0
+  List.forIn'.loop._at_._private.Lean.Elab.Parallel.0.Lean.Core.CoreM.par'PaperLeanImpl.spec_0
+  List.forIn'.loop._at_._private.Lean.Elab.Parallel.0.Lean.Core.CoreM.parFirstPaperLeanImpl.spec_1
+  List.forIn'.loop._at_._private.Lean.Elab.Parallel.0.Lean.Core.CoreM.parPaperLeanImpl.spec_0
+  List.forIn'.loop._at_._private.Lean.Elab.Parallel.0.Lean.Elab.Tactic.TacticM.par'PaperLeanImpl.spec_0
+  List.forIn'.loop._at_._private.Lean.Elab.Parallel.0.Lean.Elab.Tactic.TacticM.parFirstPaperLeanImpl.spec_1
+  List.forIn'.loop._at_._private.Lean.Elab.Parallel.0.Lean.Elab.Tactic.TacticM.parPaperLeanImpl.spec_0
+  List.forIn'.loop._at_._private.Lean.Elab.Parallel.0.Lean.Elab.Term.TermElabM.par'PaperLeanImpl.spec_0
+  List.forIn'.loop._at_._private.Lean.Elab.Parallel.0.Lean.Elab.Term.TermElabM.parFirstPaperLeanImpl.spec_1
+  List.forIn'.loop._at_._private.Lean.Elab.Parallel.0.Lean.Elab.Term.TermElabM.parPaperLeanImpl.spec_0
+  List.forIn'.loop._at_._private.Lean.Elab.Parallel.0.Lean.Meta.MetaM.par'PaperLeanImpl.spec_0
+  List.forIn'.loop._at_._private.Lean.Elab.Parallel.0.Lean.Meta.MetaM.parFirstPaperLeanImpl.spec_1
+  List.forIn'.loop._at_._private.Lean.Elab.Parallel.0.Lean.Meta.MetaM.parPaperLeanImpl.spec_0
   List.forIn'.loop._at_._private.Lean.Environment.0.Lean.Environment.earlyCheckEnvUnsafe.spec_1
   List.forIn'.loop._at_._private.Lean.Environment.0.Lean.Environment.earlyCheckEnvUnsafe.spec_5
-  List.forIn'.loop._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.SynthInstance.getInstancesCore.spec_7
-  List.forIn'.loop._at_._private.Lean.Meta.Tactic.Simp.Simproc.0.Lean.Meta.Simp.flushBuiltinSimprocDecls.spec_2
+  List.forIn'.loop._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.getInstancesCorePL.spec_1
+  List.forIn'.loop._at_._private.Lean.Meta.Tactic.Simp.Simproc.0.Lean.Meta.Simp.flushBuiltinSimprocDecls.spec_0
   List.forIn'.loop._at_._private.Lean.Parser.Extension.0.Lean.Parser.buildBuiltinTokenTable.spec_0
   List.forIn'.loop._at_._private.Lean.Parser.Extension.0.Lean.Parser.buildBuiltinTokenTable.spec_1
-  List.mapIdx.go._at_._private.Init.System.IO.0.IO.Process.output.wait.spec_0
-  List.mapM.loop._at_.Lean.Core.CoreM.parFirst.spec_0
-  List.mapM.loop._at_.Lean.Elab.Tactic.TacticM.parFirst.spec_0
-  List.mapM.loop._at_.Lean.Elab.Term.TermElabM.parFirst.spec_0
-  List.mapM.loop._at_.Lean.Meta.MetaM.parFirst.spec_0
-  List.mapM.loop._at_._private.Lean.LibrarySuggestions.SineQuaNon.0.Lean.LibrarySuggestions.SineQuaNon.sineQuaNonWithFilter.spec_2
-  List.mapM.loop._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.SynthInstance.getInstancesCore.spec_5
+  List.mapIdx.go._at_._private.Init.System.IO.0.IO.Process.outputPaperLeanImpl.wait.spec_0
+  List.mapM.loop._at_._private.Lean.Elab.Parallel.0.Lean.Core.CoreM.parFirstPaperLeanImpl.spec_0
+  List.mapM.loop._at_._private.Lean.Elab.Parallel.0.Lean.Elab.Tactic.TacticM.parFirstPaperLeanImpl.spec_0
+  List.mapM.loop._at_._private.Lean.Elab.Parallel.0.Lean.Elab.Term.TermElabM.parFirstPaperLeanImpl.spec_0
+  List.mapM.loop._at_._private.Lean.Elab.Parallel.0.Lean.Meta.MetaM.parFirstPaperLeanImpl.spec_0
+  List.mapM.loop._at_._private.Lean.LibrarySuggestions.SineQuaNon.0.Lean.LibrarySuggestions.SineQuaNon.sineQuaNonWithFilter.spec_0
   List.mapTR.loop._at_._private.Lean.Environment.0.Lean.Environment.infoNames.spec_0
-  List.mapTR.loop._at_._private.Lean.LibrarySuggestions.SineQuaNon.0.Lean.LibrarySuggestions.SineQuaNon.sineQuaNonWithFilter.go.spec_5
-  List.mapTR.loop._at_._private.Lean.LibrarySuggestions.SineQuaNon.0.Lean.LibrarySuggestions.SineQuaNon.sineQuaNonWithFilter.go.spec_7
-  List.mapTR.loop._at_._private.Lean.LibrarySuggestions.SineQuaNon.0.Lean.LibrarySuggestions.SineQuaNon.sineQuaNonWithFilter.go.spec_9
-  MonadExcept.ofExcept._at_._private.Lean.Util.Trace.0.Lean.withTraceNode.postCallback._at_.Lean.Meta.SynthInstance.newSubgoal.spec_2.spec_6
-  Std.Async.Waiter.race._at_.Std.Async.Selectable.combine.spec_0
+  MonadExcept.ofExcept._at_._private.Lean.Util.Trace.0.Lean.withTraceNode.postCallback._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.newSubgoalPL.spec_1.spec_2
+  Std.Async.Waiter.race._at_._private.Std.Async.Select.0.Std.Async.combinePaperLeanImpl.spec_0
   Std.DHashMap.Internal.AssocList.contains._at_.Std.DHashMap.Internal.Raw₀.contains._at_._private.Lean.Environment.0.Lean.Environment.earlyCheckEnvUnsafe.spec_2.spec_2
   Std.DHashMap.Internal.AssocList.contains._at_.Std.DHashMap.Internal.Raw₀.insert._at_.Lean.SMap.insert._at_._private.Lean.KeyedDeclsAttribute.0.Lean.KeyedDeclsAttribute.registerBuiltinEntries.spec_0.spec_1.spec_3
-  Std.DHashMap.Internal.AssocList.contains._at_.Std.DHashMap.Internal.Raw₀.insert._at_._private.Lean.Meta.Tactic.Simp.Simproc.0.Lean.Meta.Simp.flushBuiltinSimprocDecls.spec_0.spec_0
   Std.DHashMap.Internal.AssocList.contains._at_._private.Lean.Parser.Extension.0.Lean.Parser.addImportedParserEntries.spec_0
-  Std.DHashMap.Internal.AssocList.foldlM._at_._private.Lean.LibrarySuggestions.SymbolFrequency.0.Lean.LibrarySuggestions.importedNames.spec_0
-  Std.DHashMap.Internal.AssocList.foldlM._at_._private.Std.Data.DHashMap.Internal.Defs.0.Std.DHashMap.Internal.Raw₀.expand.go._at_.Std.DHashMap.Internal.Raw₀.expand._at_.Std.DHashMap.Internal.Raw₀.insert._at_.Lean.Meta.SynthInstance.newSubgoal.spec_0.spec_1.spec_4.spec_8
   Std.DHashMap.Internal.AssocList.foldlM._at_._private.Std.Data.DHashMap.Internal.Defs.0.Std.DHashMap.Internal.Raw₀.expand.go._at_.Std.DHashMap.Internal.Raw₀.expand._at_.Std.DHashMap.Internal.Raw₀.insert._at_.Lean.SMap.insert._at_._private.Lean.KeyedDeclsAttribute.0.Lean.KeyedDeclsAttribute.registerBuiltinEntries.spec_0.spec_1.spec_4.spec_7.spec_9
-  Std.DHashMap.Internal.AssocList.foldlM._at_._private.Std.Data.DHashMap.Internal.Defs.0.Std.DHashMap.Internal.Raw₀.expand.go._at_.Std.DHashMap.Internal.Raw₀.expand._at_.Std.DHashMap.Internal.Raw₀.insert._at_._private.Lean.Meta.Tactic.Simp.Simproc.0.Lean.Meta.Simp.flushBuiltinSimprocDecls.spec_0.spec_1.spec_2.spec_5
   Std.DHashMap.Internal.AssocList.foldlM._at_._private.Std.Data.DHashMap.Internal.Defs.0.Std.DHashMap.Internal.Raw₀.expand.go._at_.Std.DHashMap.Internal.Raw₀.expand._at_.Std.DHashMap.Internal.Raw₀.insertIfNew._at_._private.Lean.Environment.0.Lean.Environment.earlyCheckEnvUnsafe.spec_3.spec_4.spec_5.spec_8
   Std.DHashMap.Internal.AssocList.foldlM._at_._private.Std.Data.DHashMap.Internal.Defs.0.Std.DHashMap.Internal.Raw₀.expand.go._at_.Std.DHashMap.Internal.Raw₀.expand._at_._private.Lean.Parser.Extension.0.Lean.Parser.addImportedParserEntries.spec_1.spec_1.spec_3
-  Std.DHashMap.Internal.AssocList.get!._at_.Std.DHashMap.Internal.Raw₀.Const.get!._at_.Lean.Compiler.LCNF.emitCForDecls.spec_1.spec_1
   Std.DHashMap.Internal.AssocList.get?._at_.Std.DHashMap.Internal.Raw₀.Const.get?._at_.Lean.SMap.find?._at_._private.Lean.KeyedDeclsAttribute.0.Lean.KeyedDeclsAttribute.addPendingBuiltin.spec_0.spec_1.spec_3
   Std.DHashMap.Internal.AssocList.replace._at_.Std.DHashMap.Internal.Raw₀.insert._at_.Lean.SMap.insert._at_._private.Lean.KeyedDeclsAttribute.0.Lean.KeyedDeclsAttribute.registerBuiltinEntries.spec_0.spec_1.spec_5
-  Std.DHashMap.Internal.AssocList.replace._at_.Std.DHashMap.Internal.Raw₀.insert._at_._private.Lean.Meta.Tactic.Simp.Simproc.0.Lean.Meta.Simp.flushBuiltinSimprocDecls.spec_0.spec_2
-  Std.DHashMap.Internal.Raw₀.Const.get!._at_.Lean.Compiler.LCNF.emitCForDecls.spec_1
   Std.DHashMap.Internal.Raw₀.Const.get?._at_.Lean.SMap.find?._at_._private.Lean.KeyedDeclsAttribute.0.Lean.KeyedDeclsAttribute.addPendingBuiltin.spec_0.spec_1
   Std.DHashMap.Internal.Raw₀.contains._at_._private.Lean.Environment.0.Lean.Environment.earlyCheckEnvUnsafe.spec_2
-  Std.DHashMap.Internal.Raw₀.contains._at_._private.Lean.Meta.Tactic.Simp.Simproc.0.Lean.Meta.Simp.flushBuiltinSimprocDecls.spec_1
   Std.DHashMap.Internal.Raw₀.expand._at_.Std.DHashMap.Internal.Raw₀.insert._at_.Lean.SMap.insert._at_._private.Lean.KeyedDeclsAttribute.0.Lean.KeyedDeclsAttribute.registerBuiltinEntries.spec_0.spec_1.spec_4
-  Std.DHashMap.Internal.Raw₀.expand._at_.Std.DHashMap.Internal.Raw₀.insert._at_._private.Lean.Meta.Tactic.Simp.Simproc.0.Lean.Meta.Simp.flushBuiltinSimprocDecls.spec_0.spec_1
   Std.DHashMap.Internal.Raw₀.expand._at_.Std.DHashMap.Internal.Raw₀.insertIfNew._at_._private.Lean.Environment.0.Lean.Environment.earlyCheckEnvUnsafe.spec_3.spec_4
   Std.DHashMap.Internal.Raw₀.expand._at_._private.Lean.Parser.Extension.0.Lean.Parser.addImportedParserEntries.spec_1
   Std.DHashMap.Internal.Raw₀.insert._at_.Lean.SMap.insert._at_._private.Lean.KeyedDeclsAttribute.0.Lean.KeyedDeclsAttribute.registerBuiltinEntries.spec_0.spec_1
-  Std.DHashMap.Internal.Raw₀.insert._at_._private.Lean.Meta.Tactic.Simp.Simproc.0.Lean.Meta.Simp.flushBuiltinSimprocDecls.spec_0
   Std.DHashMap.Internal.Raw₀.insertIfNew._at_._private.Lean.Environment.0.Lean.Environment.earlyCheckEnvUnsafe.spec_3
-  Std.DTreeMap.Internal.Impl.contains._at_._private.Lean.LibrarySuggestions.SineQuaNon.0.Lean.LibrarySuggestions.SineQuaNon.sineQuaNonWithFilter.go.spec_0
-  Std.DTreeMap.Internal.Impl.erase._at_._private.Lean.LibrarySuggestions.SineQuaNon.0.Lean.LibrarySuggestions.SineQuaNon.sineQuaNonWithFilter.go.spec_2
-  Std.DTreeMap.Internal.Impl.erase._at_._private.Lean.LibrarySuggestions.SineQuaNon.0.Lean.LibrarySuggestions.SineQuaNon.sineQuaNonWithFilter.spec_0
-  Std.DTreeMap.Internal.Impl.foldl._at_._private.Lean.LibrarySuggestions.SineQuaNon.0.Lean.LibrarySuggestions.SineQuaNon.sineQuaNonWithFilter.spec_1
-  Std.DTreeMap.Internal.Impl.foldlM._at_.Std.DTreeMap.Internal.Impl.foldl._at_._private.Lean.LibrarySuggestions.SineQuaNon.0.Lean.LibrarySuggestions.SineQuaNon.sineQuaNonWithFilter.spec_1.spec_1
-  Std.DTreeMap.Internal.Impl.foldrM._at_._private.Lean.LibrarySuggestions.SineQuaNon.0.Lean.LibrarySuggestions.SineQuaNon.sineQuaNonWithFilter.go.spec_6
-  Std.DTreeMap.Internal.Impl.foldrM._at_._private.Lean.LibrarySuggestions.SineQuaNon.0.Lean.LibrarySuggestions.SineQuaNon.sineQuaNonWithFilter.go.spec_8
-  Std.DTreeMap.Internal.Impl.get?._at_._private.Lake.Build.Index.0.Lake.cacheJob.spec_0
-  Std.DTreeMap.Internal.Impl.insert._at_._private.Lake.Build.Index.0.Lake.cacheJob.spec_1
-  Std.DTreeMap.Internal.Impl.insert._at_._private.Lean.LibrarySuggestions.SineQuaNon.0.Lean.LibrarySuggestions.SineQuaNon.sineQuaNonWithFilter.go.spec_1
-  String.Slice.splitToSubslice._at_.Lake.compileLeanModuleForBuild.spec_1
-  String.dropPrefix?._at_._private.Lean.Shell.0.Lean.shellMain.spec_3
-  WellFounded.opaqueFix₃._at_.Lake.compileLeanModuleForBuild.spec_2
-  WellFounded.opaqueFix₃._at_.Lean.Core.CoreM.parFirst.spec_2
-  WellFounded.opaqueFix₃._at_.Lean.Elab.Tactic.TacticM.parFirst.spec_2
-  WellFounded.opaqueFix₃._at_.Lean.Elab.Term.TermElabM.parFirst.spec_2
-  WellFounded.opaqueFix₃._at_.Lean.Meta.MetaM.parFirst.spec_2
-  WellFounded.opaqueFix₃._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.SynthInstance.getInstancesCore.spec_0
-  WellFounded.opaqueFix₃._at_._private.Lean.Shell.0.Lean.shellMain.spec_4
-  _private.Init.Data.Array.Basic.0.Array.anyMUnsafe.any._at_.Lake.compileLeanModuleForBuild.spec_0
+  WellFounded.opaqueFix₃._at_.WellFounded.opaqueFix₃._at_._private.Lean.Environment.0.Lean.setImportedIREntriesPaperLeanImpl.spec_1.spec_1
+  WellFounded.opaqueFix₃._at_._private.Lean.Elab.Parallel.0.Lean.Core.CoreM.parFirstPaperLeanImpl.spec_2
+  WellFounded.opaqueFix₃._at_._private.Lean.Elab.Parallel.0.Lean.Elab.Tactic.TacticM.parFirstPaperLeanImpl.spec_2
+  WellFounded.opaqueFix₃._at_._private.Lean.Elab.Parallel.0.Lean.Elab.Term.TermElabM.parFirstPaperLeanImpl.spec_2
+  WellFounded.opaqueFix₃._at_._private.Lean.Elab.Parallel.0.Lean.Meta.MetaM.parFirstPaperLeanImpl.spec_2
+  WellFounded.opaqueFix₃._at_._private.Lean.Environment.0.Lean.setImportedEntriesPaperLeanImpl.spec_0
+  WellFounded.opaqueFix₃._at_._private.Lean.Environment.0.Lean.setImportedIREntriesPaperLeanImpl.spec_1
   _private.Init.Data.Array.Basic.0.Array.anyMUnsafe.any._at_.Lean.Environment.earlyCheckValid.spec_1
   _private.Init.Data.Array.Basic.0.Array.anyMUnsafe.any._at_.Lean.Environment.earlyCheckValid.spec_2
   _private.Init.Data.Array.Basic.0.Array.anyMUnsafe.any._at_.Lean.Environment.earlyCheckValid.spec_3
-  _private.Init.Data.Array.Basic.0.Array.anyMUnsafe.any._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.SynthInstance.getInstancesCore.spec_14
+  _private.Init.Data.Array.Basic.0.Array.anyMUnsafe.any._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.getInstancesCorePL.spec_6
   _private.Init.Data.Array.Basic.0.Array.anyMUnsafe.any._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.validInstanceReadProof.spec_1
-  _private.Init.Data.Array.Basic.0.Array.foldlMUnsafe.fold._at_.Array.filterMapM._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.SynthInstance.getInstancesCore.spec_10.spec_14
-  _private.Init.Data.Array.Basic.0.Array.foldlMUnsafe.fold._at_.Lean.Elab.runFrontendCore.spec_1
-  _private.Init.Data.Array.Basic.0.Array.foldlMUnsafe.fold._at_.Lean.Elab.runFrontendCore.spec_8
-  _private.Init.Data.Array.Basic.0.Array.foldlMUnsafe.fold._at_.Lean.Environment.freeRegions.spec_1
-  _private.Init.Data.Array.Basic.0.Array.foldlMUnsafe.fold._at_.Lean.Meta.SynthInstance.tryResolve.spec_7
-  _private.Init.Data.Array.Basic.0.Array.foldlMUnsafe.fold._at_.Lean.PersistentHashMap.foldlMAux._at_.Lean.PersistentHashMap.foldlM._at_.Lean.PersistentHashMap.foldl._at_._private.Lean.Meta.Tactic.Simp.Simproc.0.Lean.Meta.Simp.initFn.«_@».Lean.Meta.Tactic.Simp.Simproc.2263427684._hygCtx._hyg.2.spec_0.spec_0.spec_1.spec_4
+  _private.Init.Data.Array.Basic.0.Array.foldlMUnsafe.fold._at_.Array.filterMapM._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.getInstancesCorePL.spec_3.spec_4
   _private.Init.Data.Array.Basic.0.Array.foldlMUnsafe.fold._at_.Lean.PersistentHashMap.foldlMAux._at_.Lean.PersistentHashMap.foldlM._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.sameErasedSet.spec_0.spec_0.spec_1
-  _private.Init.Data.Array.Basic.0.Array.foldlMUnsafe.fold._at_._private.Lake.Build.Run.0.Lake.monitorBuild.spec_0
-  _private.Init.Data.Array.Basic.0.Array.foldlMUnsafe.fold._at_._private.Lean.Elab.Frontend.0.Lean.Elab.mkIleanJson.spec_0
-  _private.Init.Data.Array.Basic.0.Array.foldlMUnsafe.fold._at_._private.Lean.LibrarySuggestions.SineQuaNon.0.Lean.LibrarySuggestions.SineQuaNon.sineQuaNonWithFilter.go.spec_3
-  _private.Init.Data.Array.Basic.0.Array.foldlMUnsafe.fold._at_._private.Lean.LibrarySuggestions.SymbolFrequency.0.Lean.LibrarySuggestions.importedNames.spec_1
+  _private.Init.Data.Array.Basic.0.Array.foldlMUnsafe.fold._at_._private.Lake.Build.Run.0.Lake.monitorBuildPaperLeanImpl.spec_0
   _private.Init.Data.Array.Basic.0.Array.foldlMUnsafe.fold._at_._private.Lean.Meta.DiscrTree.Main.0.Lean.Meta.DiscrTree.getUnifyProcess.spec_0
   _private.Init.Data.Array.Basic.0.Array.foldlMUnsafe.fold._at_._private.Lean.Meta.DiscrTree.Main.0.Lean.Meta.DiscrTree.getUnifyProcess.spec_1
-  _private.Init.Data.Array.Basic.0.Array.foldlMUnsafe.fold._at_._private.Lean.Meta.FunInfo.0.Lean.Meta.updateHasFwdDeps.spec_0
-  _private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_.Lean.Elab.runFrontendCore.spec_3
-  _private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_.Lean.Environment.freeRegions.spec_0
+  _private.Init.Data.Array.Basic.0.Array.foldlMUnsafe.fold._at_._private.Lean.Meta.FunInfo.0.Lean.Meta.updateHasFwdDepsPaperLeanImpl.spec_0
+  _private.Init.Data.Array.Basic.0.Array.foldlMUnsafe.fold._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.addAnswerPL.spec_0
+  _private.Init.Data.Array.Basic.0.Array.foldlMUnsafe.fold._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.tryResolvePL.spec_1
   _private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_._private.Lake.Build.Package.0.Lake.Package.discardPartialUnpack.spec_0
   _private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_._private.Lean.Elab.Command.0.Lean.Elab.Command.findDeclId?.spec_0
-  _private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.SynthInstance.getInstancesCore.spec_11
+  _private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_._private.Lean.Elab.Command.0.Lean.Elab.Command.runLintersPaperLeanImpl.spec_0
+  _private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_._private.Lean.Elab.Command.0.Lean.Elab.Command.runLintersPaperLeanImpl.spec_1
+  _private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_._private.Lean.Environment.0.Lean.freeRegionsPaperLeanImpl.spec_0
+  _private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_._private.Lean.Environment.0.Lean.setImportedIREntriesPaperLeanImpl.spec_0
+  _private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.getInstancesCorePL.spec_4
   _private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.validEnvDepsCrossCmd.spec_0
-  _private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_._private.Lean.Meta.Tactic.Simp.Rewrite.0.Lean.Meta.Simp.rewrite?.rewriteUsingIndex?.spec_2
+  _private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_._private.Lean.Meta.Tactic.Simp.Rewrite.0.Lean.Meta.Simp.rewrite?PaperLeanImpl.rewriteNoIndex?.spec_0
+  _private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_._private.Lean.Meta.Tactic.Simp.Rewrite.0.Lean.Meta.Simp.rewrite?PaperLeanImpl.rewriteUsingIndex?.spec_0
   _private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_._private.Lean.Parser.Extension.0.Lean.Parser.addImportedParserEntries.spec_2
   _private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_._private.Lean.Parser.Extension.0.Lean.Parser.addImportedParserEntries.spec_3
   _private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_._private.Lean.Parser.Extension.0.Lean.Parser.hasRepeatedParserTokens.spec_0
-  _private.Init.Data.Array.Basic.0.Array.mapMUnsafe.map._at_.Lean.Array.toJson._at_.Lean.Elab.runFrontendCore.spec_7.spec_10
-  _private.Init.Data.Array.Basic.0.Array.mapMUnsafe.map._at_.Lean.Compiler.LCNF.emitCForDecls.spec_0
-  _private.Init.Data.Array.Basic.0.Array.mapMUnsafe.map._at_.Lean.Elab.runFrontendCore.spec_5
-  _private.Init.Data.Array.Basic.0.Array.mapMUnsafe.map._at_.Lean.PersistentArray.mapM._at_._private.Lean.Elab.InfoTree.Basic.0.Lean.Elab.InfoTree.substitute.go.spec_0.spec_1
-  _private.Init.Data.Array.Basic.0.Array.mapMUnsafe.map._at_.Lean.PersistentArray.mapMAux._at_.Lean.PersistentArray.mapM._at_._private.Lean.Elab.InfoTree.Basic.0.Lean.Elab.InfoTree.substitute.go.spec_0.spec_0.spec_1
-  _private.Init.Data.Array.Basic.0.Array.mapMUnsafe.map._at_._private.Lean.LibrarySuggestions.SineQuaNon.0.Lean.LibrarySuggestions.SineQuaNon.sineQuaNonWithFilter.spec_3
-  _private.Init.Data.Array.Basic.0.Array.mapMUnsafe.map._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.SynthInstance.getInstancesCore.spec_12
-  _private.Init.Data.Array.Basic.0.Array.mapMUnsafe.map._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.findCachedResult?.spec_0
-  _private.Init.Data.Array.Basic.0.Array.mapMUnsafe.map._at_._private.Lean.Util.Trace.0.Lean.addTraceNode._at_._private.Lean.Util.Trace.0.Lean.withTraceNode.postCallback._at_.Lean.Meta.SynthInstance.newSubgoal.spec_2.spec_5.spec_8
-  _private.Init.Data.Array.InsertionSort.0.Array.insertionSort.swapLoop._at_._private.Init.Data.Array.InsertionSort.0.Array.insertionSort.traverse._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.SynthInstance.getInstancesCore.spec_4.spec_6
-  _private.Init.Data.Array.InsertionSort.0.Array.insertionSort.swapLoop._at_._private.Init.Data.Array.InsertionSort.0.Array.insertionSort.traverse._at_._private.Lean.Meta.Tactic.Simp.Rewrite.0.Lean.Meta.Simp.rewrite?.rewriteUsingIndex?.spec_3.spec_5
-  _private.Init.Data.Array.InsertionSort.0.Array.insertionSort.traverse._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.SynthInstance.getInstancesCore.spec_4
-  _private.Init.Data.Array.InsertionSort.0.Array.insertionSort.traverse._at_._private.Lean.Meta.Tactic.Simp.Rewrite.0.Lean.Meta.Simp.rewrite?.rewriteUsingIndex?.spec_3
-  _private.Init.Data.Array.QSort.Basic.0.Array.qpartition.loop._at_._private.Init.Data.Array.QSort.Basic.0.Array.qsort.sort._at_.Lean.Compiler.LCNF.emitCForDecls.spec_2.spec_3
-  _private.Init.Data.Array.QSort.Basic.0.Array.qpartition.loop._at_._private.Init.Data.Array.QSort.Basic.0.Array.qsort.sort._at_._private.Lean.Meta.Tactic.Simp.Simproc.0.Lean.Meta.Simp.initFn.«_@».Lean.Meta.Tactic.Simp.Simproc.2263427684._hygCtx._hyg.2.spec_1.spec_2
-  _private.Init.Data.Array.QSort.Basic.0.Array.qsort.sort._at_.Lean.Compiler.LCNF.emitCForDecls.spec_2
-  _private.Init.Data.Array.QSort.Basic.0.Array.qsort.sort._at_._private.Lean.Meta.Tactic.Simp.Simproc.0.Lean.Meta.Simp.initFn.«_@».Lean.Meta.Tactic.Simp.Simproc.2263427684._hygCtx._hyg.2.spec_1
+  _private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_._private.Std.Async.Select.0.Std.Async.combinePaperLeanImpl.spec_1
+  _private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_._private.Std.Async.Select.0.Std.Async.combinePaperLeanImpl.spec_2
+  _private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_._private.Std.Async.Select.0.Std.Async.combinePaperLeanImpl.spec_3
+  _private.Init.Data.Array.Basic.0.Array.mapMUnsafe.map._at_.Lean.PersistentArray.mapM._at_._private.Lean.Elab.InfoTree.Basic.0.Lean.Elab.substituteLazyPaperLeanImpl.spec_0.spec_1
+  _private.Init.Data.Array.Basic.0.Array.mapMUnsafe.map._at_.Lean.PersistentArray.mapM._at_._private.Lean.Elab.InfoTree.Basic.0.Lean.Elab.substitutePaperLeanImpl.go.spec_0.spec_1
+  _private.Init.Data.Array.Basic.0.Array.mapMUnsafe.map._at_.Lean.PersistentArray.mapMAux._at_.Lean.PersistentArray.mapM._at_._private.Lean.Elab.InfoTree.Basic.0.Lean.Elab.substituteLazyPaperLeanImpl.spec_0.spec_0.spec_1
+  _private.Init.Data.Array.Basic.0.Array.mapMUnsafe.map._at_.Lean.PersistentArray.mapMAux._at_.Lean.PersistentArray.mapM._at_._private.Lean.Elab.InfoTree.Basic.0.Lean.Elab.substitutePaperLeanImpl.go.spec_0.spec_0.spec_1
+  _private.Init.Data.Array.Basic.0.Array.mapMUnsafe.map._at_._private.Lean.Compiler.LCNF.EmitC.0.Lean.Compiler.LCNF.emitCForDeclsPaperLeanImpl.spec_0
+  _private.Init.Data.Array.Basic.0.Array.mapMUnsafe.map._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.consumePL.spec_2
+  _private.Init.Data.Array.Basic.0.Array.mapMUnsafe.map._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.getInstancesCorePL.spec_5
+  _private.Init.Data.Array.Basic.0.Array.mapMUnsafe.map._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.findCachedResultPL?.spec_0
   _private.Init.Data.Range.Basic.0.Std.Legacy.Range.forIn'.loop._at_._private.Lake.Build.Package.0.Lake.quarantineDir.spec_0
   _private.Init.While.0.repeatM.erased._at_._private.Lean.Environment.0.Lean.Environment.earlyCheckEnvUnsafe.spec_4
-  _private.Lean.Data.PersistentHashMap.0.Lean.PersistentHashMap.foldlMAux.traverse._at_.Lean.PersistentHashMap.foldlMAux._at_.Lean.PersistentHashMap.foldlM._at_.Lean.PersistentHashMap.foldl._at_._private.Lean.Meta.Tactic.Simp.Simproc.0.Lean.Meta.Simp.initFn.«_@».Lean.Meta.Tactic.Simp.Simproc.2263427684._hygCtx._hyg.2.spec_0.spec_0.spec_1.spec_5
   _private.Lean.Data.PersistentHashMap.0.Lean.PersistentHashMap.foldlMAux.traverse._at_.Lean.PersistentHashMap.foldlMAux._at_.Lean.PersistentHashMap.foldlM._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.sameErasedSet.spec_0.spec_0.spec_2
-  _private.Lean.Data.PersistentHashMap.0.Lean.PersistentHashMap.insertAux.traverse._at_.Lean.PersistentHashMap.insertAux._at_.Lean.PersistentHashMap.insert._at_.Lean.MVarId.markInstanceTyped._at_.Lean.Meta.SynthInstance.tryResolve.spec_0.spec_0.spec_3.spec_12
-  _private.Lean.Data.PersistentHashMap.0.Lean.PersistentHashMap.insertAux.traverse._at_.Lean.PersistentHashMap.insertAux._at_.Lean.PersistentHashMap.insert._at_.Lean.Meta.SynthInstance.tryResolve.spec_6.spec_10.spec_13
   _private.Lean.Data.PersistentHashMap.0.Lean.PersistentHashMap.insertAux.traverse._at_.Lean.PersistentHashMap.insertAux._at_.Lean.PersistentHashMap.insert._at_.Lean.SMap.insert._at_._private.Lean.KeyedDeclsAttribute.0.Lean.KeyedDeclsAttribute.registerBuiltinEntries.spec_0.spec_0.spec_1.spec_3
-  _private.Lean.Data.PersistentHashMap.0.Lean.PersistentHashMap.insertAux.traverse._at_.Lean.PersistentHashMap.insertAux._at_.Lean.PersistentHashMap.insert._at_._private.Lean.Meta.Tactic.Simp.Simproc.0.Lean.Meta.Simp.initFn.«_@».Lean.Meta.Tactic.Simp.Simproc.2263427684._hygCtx._hyg.2.spec_2.spec_4.spec_7
-  _private.Lean.Util.Trace.0.Lean.addTraceNode._at_._private.Lean.Util.Trace.0.Lean.withTraceNode.postCallback._at_.Lean.Meta.SynthInstance.newSubgoal.spec_2.spec_5
-  _private.Lean.Util.Trace.0.Lean.withTraceNode.postCallback._at_.Lean.Meta.SynthInstance.newSubgoal.spec_2
-  _private.Std.Data.DHashMap.Internal.Defs.0.Std.DHashMap.Internal.Raw₀.expand.go._at_.Std.DHashMap.Internal.Raw₀.expand._at_.Std.DHashMap.Internal.Raw₀.insert._at_.Lean.Meta.SynthInstance.newSubgoal.spec_0.spec_1.spec_4
+  _private.Lean.Data.PersistentHashMap.0.Lean.PersistentHashMap.insertAux.traverse._at_.Lean.PersistentHashMap.insertAux._at_.Lean.PersistentHashMap.insert._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.tryResolvePL.spec_0.spec_0.spec_2
+  _private.Lean.Meta.WHNF.0.Lean.Meta.deltaBetaDefinition._at_._private.Lean.Meta.WHNF.0.Lean.Meta.whnfCorePaperLeanImpl.go.spec_0
+  _private.Lean.Util.Trace.0.Lean.addTraceNode._at_._private.Lean.Util.Trace.0.Lean.withTraceNode.postCallback._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.newSubgoalPL.spec_1.spec_1
+  _private.Lean.Util.Trace.0.Lean.getResetTraces._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.newSubgoalPL.spec_0
+  _private.Lean.Util.Trace.0.Lean.withTraceNode.postCallback._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.addAnswerPL.spec_1
+  _private.Lean.Util.Trace.0.Lean.withTraceNode.postCallback._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.generatePL.spec_0
+  _private.Lean.Util.Trace.0.Lean.withTraceNode.postCallback._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.newSubgoalPL.spec_1
   _private.Std.Data.DHashMap.Internal.Defs.0.Std.DHashMap.Internal.Raw₀.expand.go._at_.Std.DHashMap.Internal.Raw₀.expand._at_.Std.DHashMap.Internal.Raw₀.insert._at_.Lean.SMap.insert._at_._private.Lean.KeyedDeclsAttribute.0.Lean.KeyedDeclsAttribute.registerBuiltinEntries.spec_0.spec_1.spec_4.spec_7
-  _private.Std.Data.DHashMap.Internal.Defs.0.Std.DHashMap.Internal.Raw₀.expand.go._at_.Std.DHashMap.Internal.Raw₀.expand._at_.Std.DHashMap.Internal.Raw₀.insert._at_._private.Lean.Meta.Tactic.Simp.Simproc.0.Lean.Meta.Simp.flushBuiltinSimprocDecls.spec_0.spec_1.spec_2
   _private.Std.Data.DHashMap.Internal.Defs.0.Std.DHashMap.Internal.Raw₀.expand.go._at_.Std.DHashMap.Internal.Raw₀.expand._at_.Std.DHashMap.Internal.Raw₀.insertIfNew._at_._private.Lean.Environment.0.Lean.Environment.earlyCheckEnvUnsafe.spec_3.spec_4.spec_5
   _private.Std.Data.DHashMap.Internal.Defs.0.Std.DHashMap.Internal.Raw₀.expand.go._at_.Std.DHashMap.Internal.Raw₀.expand._at_._private.Lean.Parser.Extension.0.Lean.Parser.addImportedParserEntries.spec_1.spec_1
-  instBEqOption.beq._at_._private.Lake.Build.Module.0.Lake.Module.buildLean.spec_0
+  instBEqOption.beq._at_._private.Lake.Build.Module.0.Lake.buildLeanPaperLeanImpl.spec_0
   instBEqOption.beq._at_._private.Lean.Parser.Extension.0.Lean.Parser.addImportedParserEntries.spec_4
   panic._at_.Lean.PersistentEnvExtension.getImportedEntries.spec_0
-  panic._at_.Std.DHashMap.Internal.AssocList.get!._at_.Std.DHashMap.Internal.Raw₀.Const.get!._at_.Lean.Compiler.LCNF.emitCForDecls.spec_1.spec_1.spec_2
-  panic._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.SynthInstance.getInstancesCore.spec_6
-  panic._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.SynthInstance.getInstancesCore.spec_9
+  panic._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.getEntryPL.spec_0
+  panic._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.getInstancesCorePL.spec_2
+  panic._at_._private.Lean.Meta.SynthInstance.0.Lean.Meta.PaperLeanSynth.resumePL.spec_0
 -/
 
 namespace Lean.PaperLean.SpecExclusions
 
 /-- The hashes (`Name.hash`) of the specializations, sorted, 64 bits each, the first in the lowest
 bits (one number rather than a large literal). -/
-def packed : Nat := 0xfd7d3e6643f49082fcc50bcacf9b9ec9faddc2da571b9990f9a8f762aa667bd5f98b5a83cc5d8377f744a8e75dd186d4f6bd2004d0f1ba6af6b3e3b14ce0097cf5e895315773e2cbf5933d485f294247f4d9ec84be63355cf4a1f52572e3d71df3a8891f99bcd3d2f2ee9939b335ded0ef80ceb8d414b748ef006e5060f66481ee77b623a4b86e80ecbb8728003b8390ec73c184ce27abe0ebddea3222d82e35ea7a41c6ef5a2a18e9e3dc6658734800e5d4093cba86aecee470b00bb4df6682e3d21fb24c3a3b49e1fcc532a94e9cd6e16f743b8f0607bce1513382bb01c43be0402853c2afef7fdf745e3734bceec9de84aec5ee1ccd3ddd3deb62cd9a5127dcb32ca36984ec69dbad793676c93af4db806c66047f9fccdb7bf5f19afa50b2db158460cc252b75daac3083261f62cddaa52af35dda48e3d5b50a6c769b44ccd56d44c2b6fc5f4cd53842025b9d182ad504f4060f489958d4fa6ddcacccac8cd4ea90af38a6bc70d4a166e441dd7aa8d448d2f258b581e9d3c479b70fb0c251d1c46a1e5f2dd3bed106c35c70e2e222d0de0467345bd1aed075266d7be4c653d05d730afd5ef8cecd4afa5c4d3eb7d8ccecf63aeca6e614cb744481b2dca26ccb2cad049742bcbcc885cb4d65ff0180c8065abc7fb36360c77159b46c715533c75ec77453367630c722a2cfe3f11e00c67977729e4b493bc65d0952bc88f905c5566e3722de3c00c3e13993fd4bbb5cc311eee23171f6eec29168975fa87b35c0ac4ddcac46736cc0545f1ed7db9302bffb4da6e7a8e6aebf975f8956c2779cbeb016c668068fa9ba86bf17ba737061b9d5de3e2b210a39b9b14129fc46e6acb93c4eac12b0481db8ccef52040a9e97b8a3cc12b858b0edb84c7edd041e945bb67d2af1ae13626cb63582c4c2f7e59db5c892dfe5b7ac08b4cf755822536d03b39df80bb3708171b264bafc23fbca9cb1767edbf68f0873b0f1c2354955022cb08a6bdb98487d01af65c4f072936548ae1351e5127cb22dad5a321f0dca97b9aca48ea26c9c2de5aad84835fce05f44aa4bf76391114c5ba98fd4056e4906a1a92239bf655dcfd1a902f636a77e5a97a87b389a11c9e7a5a60ef2415c414586a40836876c5c66a5a2eda9c8327b8ec9a19a3a74d258dc7da07b2897efde2601a0723d7519e291289f65131a62e72e279f50d90ab8d584449f12257b4365ed739d9de500386892e998ad1e5de0133c09972cda8f3bf869a695ca9fd7f8c14cf094455a2f1ffe9b61934dfbe4793b6e4b934db5cd4a66930a92fa6ce73c85440a92cfc4357d86c60c926d91c7a7bcfa5e90fa3fc4710457988eaed09e6ed8eb628df64cce60192d788d0652922a2742908c7037009ad7165e8c101f34084e8cca8bb6b8c28f99168a8ba40d256f80aa4b8b7728279c5df92b8870d1f93c6feba38806cb5d89f5892887ca4b1b76540ca087b41726985db7018629f9489137e62485fe547a5b97752185879a02cb82119d838deb389ec41d8283396ae449153a3382f6157735643db482c752fbae2126b4823416266dc029c9806f467cd2c1e9e57dfc43db8e0599cf7ddaa826285e6ee67b8aca651e941d957a478ba409b678ce792b06d92bd89397787fd31f6d79c4de77eabc9a1356e9a67776c7f6c654874875ec8f39148ff75275902177964459b07497cc0ca506d2b573b35e52286b90fe734ecdfc4606d8df71f1d8f103a615fb71c7c65565b06a006f1d85006a12da6e6b6d297e2d61152367c71a9a9692bb8b67c114cf02e5857e657362324affab8e64eca6df5b51665564d448413de6bbe5639e5f7711e79d4761fd0f52d043bfac5ec0bed4f5d828bb5d3d506db32a2b5b5d0417d7a22d72365cfd511db98e9d5b5cad48d277b31a7a5c603e8ec5e9e90e5ba183a672768a835ad9be228a5098f05acd27379b8fb7af5a1fe42b8b8a96af59f9f97154245e5e5906f4dba15f54275866f1f36e3d07d257a1204a22ed2feb574f3f37f1f76c1c5411739dc9a46de05317eea3383efbfa52d9486176f1a0a5524a0f775096c89f4fc770e6939557f74dcffcba943f31014b229322d16c6b3f48e0912836513dc3489a1e1ea8648063486ecce0c7d040b6481a352d3e902c5647deaaf5223e241b4782e26989c4cf3f4736b410e04fc42a45b76bf0b528ec0d451994468f082ea642b1b565a56c991d40edc0e075c94c7840b074d9671d65963fbe11dfe975678f3df78a90138ff81a3d3b032f2d3b3cd03ccc05d311faf2183b0254f82bc70be93a8ad4cb4eef23b838bb2fa82dc262e936c3f8bc8f9e391835b3d90497a34ea2358f3093b035f6703509030a9ddcec313394c79182cca8e6321f1f5e9793097832113dd052e926b7310269d399974df02c9d2f2eabf8b2fc2b187c4cefc7785b2aa4d5e0f43f69da28ac5ab219a3550d2896f74ac7d1ab16255e52060a9505b6244ce2b841c0409824320aeb297d2f972396165a6abf9bc62018ecaa14f9c4141db6865bc642691618c02fd348b02710186aa8d5d057742517697c95e79800f416c25f20e1e130bc157d23be92df21b811c3404c65e00c0811a0a3866fbb39000fa428c3aee1f35b0f2b24cba08f699e0efcc8c7d9aaf3d40ea5c030d2c24b340df1febba1c115fd0997de75e885e5aa092f825169f72d1e07af8e75bf8643630766b1a9bf4794d006928ac87f265fa00514621cbc2f63c404ada739d928404303c921036d7bef2a02a595efc2fec60f00392d6082af7b6d0014712d729ec3b6
+def packed : Nat := 0xfdf1c476b505f9adfb13ce0e0748bc84fa30e1ef21654632f98b5a83cc5d8377f89b0c476c9bc601f83551148833098df750bf5984aaeaf8f5e763f7a1cbbd19f5b64c0e8d3c4b99f4d9ec84be63355cf4a1f52572e3d71df2ee9939b335ded0ed9e8bf1c55bf3afed83d43cc4b39ae1ec73c184ce27abe0ec5c2143c5c2666debddea3222d82e35ebb143720885ccd8e9e3dc6658734800e9c3f144aa15360fe85256a533ffc832e470b00bb4df6682e2be6722f3cba858e166314afb2844b9e0b9d3aba7deba3dde84aec5ee1ccd3dde7de0e3165f76d4db806c66047f9fccdb7bf5f19afa50b2daa52af35dda48e3d9195d076804502ed573b40887d41868d56d44c2b6fc5f4cd55a955a15460989d4a166e441dd7aa8d28efb8b04dbd60dd05d730afd5ef8cecf2c7d9d97dac7d3ce939485b9ee9538cc9d3d2c39c82226cb744481b2dca26ccb5f0acee396506ec9601aa69dff9d62c65d0952bc88f905c58dd909dc2bdb06c42170dd92dd91cdc2c0a97480632befc17190cc6872b32fc13f5ee47436587bbffb4da6e7a8e6aeb93c4eac12b0481db67d2af1ae13626cb670ace9eb52b476b5d2b23dcf19d083b58c646f9c7370cab4cf755822536d03b39df80bb3708171b29165edaa4337beb0f1c2354955022cb08a6bdb98487d01af65c4f072936548ac7ed3e7cebb9e79a87b389a11c9e7a5a665c7fc81a81ddca40836876c5c66a5a36e6570da007544a2eda9c8327b8ec9a19a3a74d258dc7da03e3481ac1e5f7d9d9de500386892e998ad1e5de0133c09982d81f0b332cf2494b8ad056d245151934dfbe4793b6e4b92cfc4357d86c60c91de2ff395ebabdf911c6a44a0d16d6590860658ba5b0fd48f087f3ae3760c4e8ba40d256f80aa4b8b7728279c5df92b85fe547a5b97752184b77f0c65b061cd838deb389ec41d8283396ae449153a33787fd31f6d79c4de77eabc9a1356e9a675902177964459b07497cc0ca506d2b572a2f5691b0f8ac771f1d8f103a615fb71c7c65565b06a006f01ed03d1f5194b6d9ae2b193568fc76d227027bcf19ab76c9d3290182dc9726c79015dadc41fa46c04383bb691842a6b0cd81e8a70d81f674c0062266bc3f2657362324affab8e64eca6df5b51665564d448413de6bbe564c23aeadb69193c616a95e9e76929b15fe1847ca57a3e485d0417d7a22d72365c157564cddf633e5ad9be228a5098f0595ec58cecbe5e8c5906f4dba15f542757d55315406653ce5767a07dbe11fa03574f3f37f1f76c1c55d6f91847c0a8f452d9486176f1a0a54b229322d16c6b3f497e78810cfbe6af497d92f5bc6f115648e0912836513dc34736b410e04fc42a4731c524f4609cd7451994468f082ea64150ddae39167f793f433fa1cf00e0cd3eaaf68c13afde103d3b032f2d3b3cd03a566e30c172f1883813de6dc817af0b36c3f8bc8f9e391834766752dd0b06b933f28a823b11bfa332695bf350b40e5b32113dd052e926b731eba5329447cc7130f91f1470fb775f2fdc4f829618572827c9aae38e6a254626c33797bcc3c617266199234a43bfff1f46b28d742aed7a1db6865bc64269161c9418dc122124771c666757f9f6d6e51b4429db470394a21a1c36427952ab8319011e4cf734dc1f1680b4e16ac1bf901504cc448a3b12b21374442144511d8b0f2b24cba08f699e0c33d3fe847e8cc10b1f4fa0fc58e98c098736718ab27fc80514621cbc2f63c404ada739d928404302d20b79b85bbb4002a9c910d959ce8100392d6082af7b6d
 
 /-- The number of hashes in `packed`. -/
-def count : Nat := 247
+def count : Nat := 159
 
 /-- The hashes, sorted. -/
 def hashes : Array UInt64 := go count packed (Array.mkEmpty count)

@@ -42,6 +42,7 @@ structure State where
   modules : Std.HashMap BuildKey Module := {}
   -- Keep the dispatch closures alive while their addresses are in use.
   fetchers : Std.HashMap USize NonScalar := {}
+  canonicalFetchers : Std.HashMap USize NonScalar := {}
 
 initialize sessions : BuildSessions (BuildMutex State) ← BuildSessions.new
 
@@ -63,6 +64,27 @@ def findSession (ctx : BuildContext) : BaseIO (Option (BuildMutex State)) := do
   if let some owner ← sessions.findRun? ctx then
     if (← owner.get).enabled then owner.atomically (set ({} : State))
   return none
+
+/-- Record Lake's canonical recursive dispatcher (`recFetchWithIndex`) for this build session
+so `FetchM.toFn` preserves its pointer identity while still wrapping custom dispatchers. -/
+public def registerCanonicalFetcher (ctx : BuildContext) (fetch : α) : BaseIO Unit := do
+  let some session ← findSession ctx | return
+  session.atomically do
+    let s ← get
+    if s.enabled then
+      let address := unsafe ptrAddrUnsafe fetch
+      let canonicalFetchers := s.canonicalFetchers.insertIfNew address (unsafe unsafeCast fetch)
+      set { s with canonicalFetchers }
+
+/-- Returns `true` if `fetch` needs no extra wrapper in `FetchM.toFn` (either no active session,
+or `fetch` is the canonical recursive dispatcher for `ctx`). Demotes any foreign workspace run via `findSession`. -/
+public def isCanonicalFetcher (ctx : BuildContext) (fetch : α) : BaseIO Bool := do
+  unless ← sessions.any do return true
+  let some session ← findSession ctx | return true
+  let s ← session.get
+  if !s.enabled then return true
+  let addr := unsafe ptrAddrUnsafe fetch
+  return s.fetchers.contains addr || s.canonicalFetchers.contains addr
 
 /-- Choose the recursive dispatcher for this owner. A context derived from a
 tracked run cannot suppress its checks by changing the local no-build flag. -/

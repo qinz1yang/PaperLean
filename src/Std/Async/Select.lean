@@ -113,6 +113,18 @@ where
     else
       (xs, gen)
 
+set_option genSizeOf false in
+set_option genInjectivity false in
+private inductive CombineHookPath where
+  | upstream | hook
+
+@[extern "lean_paperlean_always_hook"]
+private opaque combineHookPath {α : Type u} (dummy : @& α) : CombineHookPath := .upstream
+
+@[extern "lean_paperlean_selectable_combine"]
+private opaque combinePaperLean {α : Type} (selectables : Array (Selectable α)) : Selector α :=
+  { tryFn := pure none, registerFn := fun _ => pure (), unregisterFn := pure () }
+
 /--
 Creates a `Selector` that performs fair multiplexing on multiple `Selectable`s, which loses no data
 from selectors that keep the contract of `Selector.registerFn`.
@@ -122,7 +134,8 @@ The returned `Selector` polls and registers the `selectables` in random order fo
 registering with one of them fails, the error is reported through the `Waiter` unless the race
 was already won, in which case the winner's result takes priority.
 -/
-def Selectable.combine (selectables : Array (Selectable α)) : IO (Selector α) := do
+def Selectable.combine (selectables : Array (Selectable α)) : IO (Selector α) :=
+  CombineHookPath.casesOn (combineHookPath selectables) (do
   return {
     tryFn := do
       let gen ← IO.stdGenRef.get
@@ -146,8 +159,12 @@ def Selectable.combine (selectables : Array (Selectable α)) : IO (Selector α) 
 
         let waiterPromise ← IO.Promise.new
 
-        -- Install delivery before registration: a selector may win and then throw.
-        -- If registration drops this promise without winning, result? resolves to none.
+        try
+          selectable.selector.registerFn (waiter.withPromise waiterPromise)
+        catch e =>
+          waiter.race (lose := pure ()) (win := fun promise => promise.resolve (.error e))
+          return
+
         discard <| IO.bindTask (t := waiterPromise.result?) fun res? => do
           match res? with
           | none =>
@@ -162,16 +179,10 @@ def Selectable.combine (selectables : Array (Selectable α)) : IO (Selector α) 
 
             deliver.toBaseIO
 
-        try
-          selectable.selector.registerFn (waiter.withPromise waiterPromise)
-        catch e =>
-          waiter.race (lose := pure ()) (win := fun promise => promise.resolve (.error e))
-          return
-
     unregisterFn := do
       for selectable in selectables do
         try selectable.selector.unregisterFn catch _ => pure ()
-  }
+  }) (return combinePaperLean selectables)
 
 /--
 Performs fair multiplexing on the `Selectable`s in `selectables`, which loses no data from
@@ -229,6 +240,61 @@ def Selectable.tryOne (selectables : Array (Selectable α)) : Async (Option α) 
       return some (← selectable.cont val)
 
   return none
+
+private opaque CombineErasedArg : Type
+
+@[export lean_paperlean_selectable_combine]
+private def combinePaperLeanImpl (selectables : Array (Selectable CombineErasedArg)) :
+    Selector CombineErasedArg :=
+  {
+    tryFn := do
+      let gen ← IO.stdGenRef.get
+      let (selectables, gen) := shuffleIt selectables gen
+      IO.stdGenRef.set gen
+
+      for selectable in selectables do
+        if let some val ← selectable.selector.tryFn then
+          return some (← selectable.cont val)
+
+      return none
+
+    registerFn := fun waiter => do
+      let gen ← IO.stdGenRef.get
+      let (selectables, gen) := shuffleIt selectables gen
+      IO.stdGenRef.set gen
+
+      for selectable in selectables do
+        if ← waiter.checkFinished then
+          return
+
+        let waiterPromise ← IO.Promise.new
+
+        -- Install delivery before registration: a selector may win and then throw.
+        -- If registration drops this promise without winning, result? resolves to none.
+        discard <| IO.bindTask (t := waiterPromise.result?) fun res? => do
+          match res? with
+          | none =>
+            return (Task.pure (.ok ()))
+          | some res =>
+            let deliver : Async Unit :=
+              try
+                let val ← IO.ofExcept res
+                waiter.promise.resolve (.ok (← selectable.cont val))
+              catch e =>
+                waiter.promise.resolve (.error e)
+
+            deliver.toBaseIO
+
+        try
+          selectable.selector.registerFn (waiter.withPromise waiterPromise)
+        catch e =>
+          waiter.race (lose := pure ()) (win := fun promise => promise.resolve (.error e))
+          return
+
+    unregisterFn := do
+      for selectable in selectables do
+        try selectable.selector.unregisterFn catch _ => pure ()
+  }
 
 end Async
 end Std

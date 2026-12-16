@@ -45,7 +45,7 @@ $DIFF -- "$TMP_DIR/use.legacy.out" "$CAPTURED.out.produced" ||
 # The folds this patch added are started on another thread. The workers are shared, so the list
 # starts the folds that are worth most first; these are the largest three (7.0, 5.8 and 0.8 ms per
 # module on the `small128` sample).
-capture env PAPERLEAN_IMPORT_TIMING=1 lean Use.lean
+capture env PAPERLEAN_IMPORT_THREADS=8 PAPERLEAN_IMPORT_TIMING=1 lean Use.lean
 for ext in Lean.Meta.Grind.grindExt Lean.errorExplanationExt cbvEvalExt; do
   check_out_contains "paperlean-counter importWorker.admitted ext=$ext"
 done

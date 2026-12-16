@@ -19,6 +19,7 @@ private def checkImports (root first second : FilePath) (kind : String) (n : Nat
     let env ← importModules #[{module := `R12}] {}
     unless env.contains (if i%2 == 0 then `R12markerOne else `R12markerTwo) do
       throw (IO.userError s!"wrong import after rebuild {i}")
+    unsafe env.freeRegions
 
 def main (args : List String) : IO Unit := do
   match args with

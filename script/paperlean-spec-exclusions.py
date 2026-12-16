@@ -9,10 +9,42 @@ with official Lean (the release named by `LEAN_UPSTREAM_GITHASH`) and with the P
 with them lists the same entries).
 """
 import sys
+
+
+def split_lean_name(name: str) -> list[str]:
+    comps: list[str] = []
+    cur: list[str] = []
+    in_guil = False
+    for ch in name:
+        if ch == '«':
+            in_guil = True
+        elif ch == '»':
+            in_guil = False
+        elif ch == '.' and not in_guil:
+            comps.append(''.join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    if cur or not comps:
+        comps.append(''.join(cur))
+    return comps
+
+
+def is_own_name(decl: str) -> bool:
+    # Mirrors `Lean.PaperLean.isOwnName` in `src/Lean/PaperLean/Base.lean`:
+    # only declarations with adjacent `Lean.PaperLean` or `Lake.PaperLean` name components
+    # are kept from importers by `ownSpecPath`.
+    comps = split_lean_name(decl)
+    for i in range(len(comps) - 1):
+        if comps[i] in ('Lean', 'Lake') and comps[i + 1] == 'PaperLean':
+            return True
+    return False
+
+
 off_tsv, pl_tsv, out = sys.argv[1:]
 rows = lambda f: [l.rstrip('\n').split('\t') for l in open(f) if l.count('\t') >= 2]
 off = {r[1] for r in rows(off_tsv)}
-excl = sorted({(r[1], int(r[2])) for r in rows(pl_tsv) if r[1] not in off and 'PaperLean' not in r[1]})
+excl = sorted({(r[1], int(r[2])) for r in rows(pl_tsv) if r[1] not in off and not is_own_name(r[1])})
 hashes = sorted({h for _, h in excl})
 names = "\n".join(f"  {n}" for n, _ in excl)
 # all hashes in one natural number, 64 bits each, the smallest in the lowest bits (Lean's `prelude`

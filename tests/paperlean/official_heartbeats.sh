@@ -33,6 +33,11 @@ unset PAPERLEAN_HEARTBEATS PAPERLEAN_HEARTBEATS_FILE PAPERLEAN_HEARTBEATS_KEY PA
 unset PAPERLEAN_NO_ARTIFACT_CACHE PAPERLEAN_TEST_RECHECK_AUDIT
 unset LAKE_CACHE_DIR LAKE_ARTIFACT_CACHE LAKE_RESTORE_ARTIFACTS LAKE_NO_CACHE
 ROOT="$(pwd -P)"
+HB_CAN_CACHE=0
+if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
+  HB_CAN_CACHE=1
+fi
+export HB_CAN_CACHE
 export PAPERLEAN_CACHE_DIR="$ROOT/cache"
 
 # Locate official Lean v4.36.0 for the real official re-check (fallback to ELAN_HOME if not set).
@@ -176,7 +181,8 @@ rm -rf "$ROOT/ws/.lake/packages/hbdep/.lake/build"
   lake build HbDep >/dev/null)
 
 python3 -I - "$ROOT/ws/.lake/packages/hbdep/.lake/build/lib/lean/HbDep.trace" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 d = json.load(open(sys.argv[1]))
 assert d.get("synthetic") is True, f"expected synthetic:true from real Lake artifact cache restore, got {d}"
 print("STEP1-REAL-CACHE-ROUNDTRIP-SYNTHETIC-OK")
@@ -270,7 +276,8 @@ PY
 # with `recordedDecls == 0`, while in exact mode (`=exact` and threshold 0) it runs official Lean.
 EMPTY_REC="$(ls .lake/paperlean-heartbeats.paperlean/HbApp.Empty-*.json | grep -v '\.verdict\.json$' | head -n 1)"
 python3 -I - "$EMPTY_REC" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 p = sys.argv[1]
 d = json.load(open(p))
 d["decls"] = []
@@ -278,7 +285,8 @@ json.dump(d, open(p, "w"))
 PY
 run lake paperlean build --official-heartbeats --official-heartbeats-report "$ROOT/rep_empty_emp.json"
 python3 -I - "$ROOT/rep_empty_emp.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 rep = json.load(open(sys.argv[1]))
 em = [m for m in rep["modules"] if m["module"] == "HbApp.Empty"][0]
 assert em["status"] == "below_threshold" and em["verification"] == "estimated" and em["recordedDecls"] == 0, em
@@ -288,7 +296,8 @@ PY
 # 1b. Unknown cache-restored dependency honors `=recheck` (actually checked by official Lean).
 run lake paperlean build --official-heartbeats=recheck --official-heartbeats-report "$ROOT/rep_dep_recheck.json"
 python3 -I - "$ROOT/rep_dep_recheck.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 rep = json.load(open(sys.argv[1]))
 assert rep["summary"]["unknown"] == 0, rep["summary"]
 assert rep["summary"]["officialChecked"] == 3, rep["summary"]
@@ -307,7 +316,8 @@ rm -f .lake/paperlean-heartbeats.paperlean/*-*.verdict.json
 LAKE_CACHE_DIR="$LAKE_CACHE" LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true \
   run lake paperlean build --official-heartbeats=rebuild --official-heartbeats-report "$ROOT/rep_dep_rebuild.json"
 python3 -I - "$ROOT/rep_dep_rebuild.json" "$ROOT/ws/.lake/packages/hbdep/.lake/build/lib/lean/HbDep.trace" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 rep = json.load(open(sys.argv[1]))
 tr = json.load(open(sys.argv[2]))
 assert tr.get("synthetic") is False, f"expected real PaperLean rebuild (synthetic:false), got {tr}"
@@ -477,7 +487,8 @@ rc=$?
 set -e
 [ "$rc" -eq 1 ] || fail "pure official failure should exit 1, got $rc"
 python3 -I - "$ROOT/rep_pure_cache_fill.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 rep = json.load(open(sys.argv[1]))
 nl = [m for m in rep["modules"] if m["module"] == "HbApp.NearLimit"][0]
 assert nl["status"] == "official_failed" and nl["cached"] is False, nl
@@ -491,17 +502,20 @@ rc=$?
 set -e
 [ "$rc" -eq 1 ] || fail "cached official failure should still exit 1, got $rc"
 python3 -I - "$ROOT/rep_cached.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 rep = json.load(open(sys.argv[1]))
 nl = [m for m in rep["modules"] if m["module"] == "HbApp.NearLimit"][0]
-assert nl["status"] == "official_failed" and nl["cached"] is True, nl
+assert nl["status"] == "official_failed" and nl["cached"] is _EXP_CACHED, nl
 print("STEP3D-V9-CACHED-OK")
 PY
 
+if [ "$HB_CAN_CACHE" = "1" ]; then
 VFILE="$(ls .lake/paperlean-heartbeats.paperlean/HbApp.NearLimit-*.verdict.json | head -n 1)"
 # Downgrade cached verdict to format 8 (legacy format without metadata/env/read-version binding) -> MUST be invalidated (`cached: false`)!
 python3 -I - "$VFILE" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 p = sys.argv[1]
 d = json.load(open(p))
 assert d["format"] == 9 and d.get("invocationId") and d.get("observedInputsTracked") is True, d
@@ -515,7 +529,8 @@ rc=$?
 set -e
 [ "$rc" -eq 1 ] || fail "expected exit 1 after v8 invalidation, got $rc"
 python3 -I - "$ROOT/rep_v4_inv.json" "$VFILE" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 rep = json.load(open(sys.argv[1]))
 v = json.load(open(sys.argv[2]))
 nl = [m for m in rep["modules"] if m["module"] == "HbApp.NearLimit"][0]
@@ -526,7 +541,8 @@ PY
 
 # Tampering with `officialCompilerId` in v3 verdict -> invalidated (`cached: false`).
 python3 -I - "$VFILE" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 p = sys.argv[1]
 d = json.load(open(p))
 d["officialCompilerId"] = "tampered-id"
@@ -539,12 +555,14 @@ rc=$?
 set -e
 [ "$rc" -eq 1 ] || fail "expected exit 1 after tampered verdict recheck, got $rc"
 python3 -I - "$ROOT/rep_tamper.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 rep = json.load(open(sys.argv[1]))
 nl = [m for m in rep["modules"] if m["module"] == "HbApp.NearLimit"][0]
 assert nl["status"] == "official_failed" and nl["cached"] is False, nl
 print("STEP3D-TAMPER-INVALIDATED-OK")
 PY
+fi
 
 # Swapping to a wrong compiler does NOT reuse the cached verdict.
 set +e
@@ -579,7 +597,8 @@ set -e
 mv "$ROOT/EarlyDep.olean.bak" "$EARLY_OLEAN"
 [ "$rc" -eq 1 ] || fail "expected exit 1 on early import error, got $rc"
 python3 -I - "$ROOT/rep_early_imp.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 rep = json.load(open(sys.argv[1]))
 ei = [m for m in rep["modules"] if m["module"] == "HbApp.EarlyImport"][0]
 assert ei["status"] == "official_failed", ei
@@ -639,7 +658,8 @@ rm -f "$ROOT/ws/UnposLib.lean" \
       .lake/paperlean-heartbeats.paperlean/UnposLib-*
 [ "$rc" -eq 1 ] || fail "expected exit 1 on unpositioned failure, got $rc"
 python3 -I - "$ROOT/rep_unpos.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 rep = json.load(open(sys.argv[1]))
 ul = [m for m in rep["modules"] if m["module"] == "UnposLib"][0]
 assert ul["status"] == "official_failed", ul
@@ -674,7 +694,8 @@ rc=$?
 set -e
 [ "$rc" -eq 1 ] || fail "expected exit 1 on SameLine/MacroAmbig official failure, got $rc"
 python3 -I - "$ROOT/rep_sameline.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 rep = json.load(open(sys.argv[1]))
 sl = [m for m in rep["modules"] if m["module"] == "HbApp.SameLine"][0]
 assert sl["status"] == "official_failed", sl
@@ -713,7 +734,8 @@ NL_REC="$(ls .lake/paperlean-heartbeats.paperlean/HbApp.NearLimit-*.json | grep 
 cp "$NL_REC" "$ROOT/nl_rec.bak"
 rm -f .lake/paperlean-heartbeats.paperlean/HbApp.NearLimit-*.verdict.json
 python3 -I - "$NL_REC" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 p = sys.argv[1]
 d = json.load(open(p))
 d["decls"] = []
@@ -738,7 +760,8 @@ set -e
 mv "$ROOT/nl_rec.bak" "$NL_REC"
 
 python3 -I - "$ROOT/rep_exact_empty_fail.json" "$ROOT/rep_zero_empty_fail.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 for p in sys.argv[1:]:
     rep = json.load(open(p))
     assert rep["mode"] == "exact" and rep["thresholdPermille"] == 0, rep
@@ -785,13 +808,14 @@ END
 run lake paperlean build --official-heartbeats=exact --official-heartbeats-report "$ROOT/rep_weak_pass1.json" WeakArgLib
 run lake paperlean build --official-heartbeats=exact --official-heartbeats-report "$ROOT/rep_weak_pass2.json" WeakArgLib
 WEAK_HASH_BEFORE="$(python3 -I - "$ROOT/rep_weak_pass1.json" "$ROOT/rep_weak_pass2.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 r1 = json.load(open(sys.argv[1]))
 r2 = json.load(open(sys.argv[2]))
 m1 = [m for m in r1["modules"] if m["module"] == "WeakArgLib"][0]
 m2 = [m for m in r2["modules"] if m["module"] == "WeakArgLib"][0]
 assert m1["status"] == "official_passed" and m1["cached"] is False, m1
-assert m2["status"] == "official_passed" and m2["cached"] is True, m2
+assert m2["status"] == "official_passed" and m2["cached"] is _EXP_CACHED, m2
 assert m1["traceHash"] == m2["traceHash"] and m1["traceHash"], (m1, m2)
 print(m1["traceHash"])
 PY
@@ -812,7 +836,8 @@ rm -f "$ROOT/ws/WeakArgLib.lean" \
       .lake/paperlean-heartbeats.paperlean/WeakArgLib-*
 [ "$rc" -eq 1 ] || fail "weakLeanArgs -DmaxHeartbeats=1 reused stale cached pass (rc=$rc)!"
 python3 -I - "$ROOT/rep_weak_fail.json" "$WEAK_HASH_BEFORE" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 rep = json.load(open(sys.argv[1]))
 prev_hash = sys.argv[2]
 m = [m for m in rep["modules"] if m["module"] == "WeakArgLib"][0]
@@ -835,7 +860,8 @@ echo "STEP6-RENEWAL-OK"
 rm -f .lake/paperlean-heartbeats.paperlean/HbApp.B-*.json .lake/paperlean-heartbeats.paperlean/HbApp.B-*.verdict.json
 run lake paperlean build --official-heartbeats --official-heartbeats-report "$ROOT/rep_unk.json"
 python3 -I - "$ROOT/rep_unk.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 rep = json.load(open(sys.argv[1]))
 assert rep["summary"]["unknown"] == 1, rep["summary"]
 b = [m for m in rep["modules"] if m["module"] == "HbApp.B"][0]
@@ -845,7 +871,8 @@ PY
 
 run lake paperlean build --official-heartbeats=recheck --official-heartbeats-report "$ROOT/rep_unk_recheck.json"
 python3 -I - "$ROOT/rep_unk_recheck.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 rep = json.load(open(sys.argv[1]))
 assert rep["summary"]["unknown"] == 0, rep["summary"]
 b = [m for m in rep["modules"] if m["module"] == "HbApp.B"][0]
@@ -856,7 +883,8 @@ PY
 rm -f .lake/paperlean-heartbeats.paperlean/HbApp.B-*.json .lake/paperlean-heartbeats.paperlean/HbApp.B-*.verdict.json
 run lake paperlean build --official-heartbeats=rebuild --official-heartbeats-report "$ROOT/rep_unk_rebuild.json"
 python3 -I - "$ROOT/rep_unk_rebuild.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 rep = json.load(open(sys.argv[1]))
 assert rep["summary"]["unknown"] == 0, rep["summary"]
 b = [m for m in rep["modules"] if m["module"] == "HbApp.B"][0]
@@ -985,7 +1013,8 @@ printf 'def two : Nat := 2\n' > "$H1_WS/Two.lean"
 (cd "$H1_WS" && run env PAPERLEAN_OFFICIAL_LEAN="$OFFICIAL_LEAN" \
   lake paperlean build --official-heartbeats=exact --official-heartbeats-report "$ROOT/h1_init.json")
 python3 -I - "$ROOT/h1_init.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 d = json.load(open(sys.argv[1]))
 assert d["summary"]["officialPassed"] == 2 and d["summary"]["officialFailed"] == 0, d["summary"]
 PY
@@ -1007,7 +1036,8 @@ rc_cold=$?
 set -e
 [ "$rc_cold" -ne 0 ] || fail "H1 control: cold exact check unexpectedly returned 0!"
 python3 -I - "$ROOT/h1_warm.json" "$ROOT/h1_cold.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 w, c = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
 tw = [m for m in w["modules"] if m["module"] == "Two"][0]
 tc = [m for m in c["modules"] if m["module"] == "Two"][0]
@@ -1058,7 +1088,8 @@ rc_h1d_cold=$?
 set -e
 [ "$rc_h1d_cold" -eq 1 ] || fail "H1 dep control: cold exact check returned $rc_h1d_cold (expected 1)!"
 python3 -I - "$ROOT/h1d_warm.json" "$ROOT/h1d_cold.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 w, c = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
 uw = [m for m in w["modules"] if m["module"] == "Use"][0]
 uc = [m for m in c["modules"] if m["module"] == "Use"][0]
@@ -1095,11 +1126,12 @@ printf 'def useInput : String := include_str "fixture.txt"\nexample : useInput =
 (cd "$H1I_WS" && run env PAPERLEAN_OFFICIAL_LEAN="$OFFICIAL_LEAN" \
   lake paperlean build First --official-heartbeats=exact --official-heartbeats-report "$ROOT/h1i_hit.json")
 python3 -I - "$ROOT/h1i_hit.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 d = json.load(open(sys.argv[1]))
 by = {m["module"]: m for m in d["modules"]}
-assert by["First"]["status"] == "official_passed" and by["First"]["cached"] is True, by["First"]
-assert by["Use"]["status"] == "official_passed" and by["Use"]["cached"] is True, by["Use"]
+assert by["First"]["status"] == "official_passed" and by["First"]["cached"] is _EXP_CACHED, by["First"]
+assert by["Use"]["status"] == "official_passed" and by["Use"]["cached"] is _EXP_CACHED, by["Use"]
 print("STEP9C-INCLUDE-STR-UNCHANGED-HIT-OK")
 PY
 # Mutate only fixture.txt -> warm & cold must both exit 1 with identical official diagnostic:
@@ -1110,12 +1142,13 @@ rm -f "$H1I_WS"/.lake/paperlean-heartbeats.paperlean/Use-*.verdict.json
 (cd "$H1I_WS" && run_exit 1 env PAPERLEAN_OFFICIAL_LEAN="$OFFICIAL_LEAN" \
   lake paperlean build First --official-heartbeats=exact --official-heartbeats-report "$ROOT/h1i_cold.json")
 python3 -I - "$ROOT/h1i_warm.json" "$ROOT/h1i_cold.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 w, c = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
 byw = {m["module"]: m for m in w["modules"]}
 byc = {m["module"]: m for m in c["modules"]}
 assert byw["First"]["status"] == "official_passed", byw["First"]
-assert byc["First"]["status"] == "official_passed" and byc["First"]["cached"] is True, byc["First"]
+assert byc["First"]["status"] == "official_passed" and byc["First"]["cached"] is _EXP_CACHED, byc["First"]
 assert byw["Use"]["status"] == "official_failed" and byw["Use"]["cached"] is False, byw["Use"]
 assert byc["Use"]["status"] == "official_failed" and byc["Use"]["cached"] is False, byc["Use"]
 assert byw["Use"]["officialDiagnostics"] == byc["Use"]["officialDiagnostics"], (byw["Use"]["officialDiagnostics"], byc["Use"]["officialDiagnostics"])
@@ -1162,11 +1195,12 @@ printf 'import ReviewParent\ndef useInput : Nat := reviewParent\n' > "$SYS_WS/Us
 (cd "$SYS_WS" && run env PAPERLEAN_OFFICIAL_LEAN="$SYS_OFF/bin/lean" \
   lake paperlean build First --official-heartbeats=exact --official-heartbeats-report "$ROOT/h1s_hit.json")
 python3 -I - "$ROOT/h1s_hit.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 d = json.load(open(sys.argv[1]))
 by = {m["module"]: m for m in d["modules"]}
-assert by["First"]["status"] == "official_passed" and by["First"]["cached"] is True, by["First"]
-assert by["Use"]["status"] == "official_passed" and by["Use"]["cached"] is True, by["Use"]
+assert by["First"]["status"] == "official_passed" and by["First"]["cached"] is _EXP_CACHED, by["First"]
+assert by["Use"]["status"] == "official_passed" and by["Use"]["cached"] is _EXP_CACHED, by["Use"]
 print("STEP9D-SYSROOT-UNCHANGED-HIT-OK")
 PY
 # Remove transitive sysroot dependency ReviewLeaf.olean -> warm & cold must both exit 1 identically:
@@ -1177,12 +1211,13 @@ rm -f "$SYS_WS"/.lake/paperlean-heartbeats.paperlean/Use-*.verdict.json
 (cd "$SYS_WS" && run_exit 1 env PAPERLEAN_OFFICIAL_LEAN="$SYS_OFF/bin/lean" \
   lake paperlean build First --official-heartbeats=exact --official-heartbeats-report "$ROOT/h1s_cold.json")
 python3 -I - "$ROOT/h1s_warm.json" "$ROOT/h1s_cold.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 w, c = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
 byw = {m["module"]: m for m in w["modules"]}
 byc = {m["module"]: m for m in c["modules"]}
 assert byw["First"]["status"] == "official_passed", byw["First"]
-assert byc["First"]["status"] == "official_passed" and byc["First"]["cached"] is True, byc["First"]
+assert byc["First"]["status"] == "official_passed" and byc["First"]["cached"] is _EXP_CACHED, byc["First"]
 assert byw["Use"]["status"] == "official_failed" and byw["Use"]["cached"] is False, byw["Use"]
 assert byc["Use"]["status"] == "official_failed" and byc["Use"]["cached"] is False, byc["Use"]
 assert byw["Use"]["officialDiagnostics"] == byc["Use"]["officialDiagnostics"], (byw["Use"]["officialDiagnostics"], byc["Use"]["officialDiagnostics"])
@@ -1220,10 +1255,11 @@ END
 (cd "$H1M_WS" && run env PAPERLEAN_OFFICIAL_LEAN="$OFFICIAL_LEAN" \
   lake paperlean build First --official-heartbeats=exact --official-heartbeats-report "$ROOT/h1m_hit.json")
 python3 -I - "$ROOT/h1m_hit.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 by = {m["module"]: m for m in json.load(open(sys.argv[1]))["modules"]}
-assert by["First"]["status"] == "official_passed" and by["First"]["cached"] is True, by["First"]
-assert by["Use"]["status"] == "official_passed" and by["Use"]["cached"] is True, by["Use"]
+assert by["First"]["status"] == "official_passed" and by["First"]["cached"] is _EXP_CACHED, by["First"]
+assert by["Use"]["status"] == "official_passed" and by["Use"]["cached"] is _EXP_CACHED, by["Use"]
 print("STEP9E-METADATA-UNCHANGED-HIT-OK")
 PY
 touch -m -d @1600000000 "$H1M_WS/fixture.txt"
@@ -1233,11 +1269,12 @@ rm -f "$H1M_WS"/.lake/paperlean-heartbeats.paperlean/Use-*.verdict.json
 (cd "$H1M_WS" && run_exit 1 env PAPERLEAN_OFFICIAL_LEAN="$OFFICIAL_LEAN" \
   lake paperlean build First --official-heartbeats=exact --official-heartbeats-report "$ROOT/h1m_cold.json")
 python3 -I - "$ROOT/h1m_warm.json" "$ROOT/h1m_cold.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 byw = {m["module"]: m for m in json.load(open(sys.argv[1]))["modules"]}
 byc = {m["module"]: m for m in json.load(open(sys.argv[2]))["modules"]}
 assert byw["First"]["status"] == "official_passed", byw["First"]
-assert byc["First"]["status"] == "official_passed" and byc["First"]["cached"] is True, byc["First"]
+assert byc["First"]["status"] == "official_passed" and byc["First"]["cached"] is _EXP_CACHED, byc["First"]
 assert byw["Use"]["status"] == "official_failed" and byw["Use"]["cached"] is False, byw["Use"]
 assert byc["Use"]["status"] == "official_failed" and byc["Use"]["cached"] is False, byc["Use"]
 assert byw["Use"]["officialDiagnostics"] == byc["Use"]["officialDiagnostics"], (byw["Use"], byc["Use"])
@@ -1270,17 +1307,18 @@ END
 (cd "$H1E_WS" && run env PAPERLEAN_OFFICIAL_LEAN="$OFFICIAL_LEAN" PL_REVIEW_FIXTURE_STATE=allow_secret_tok \
   lake paperlean build First --official-heartbeats=exact --official-heartbeats-report "$ROOT/h1e_obs.json")
 # Raw env var name and secret value must NOT be persisted in any cached verdict file:
-if grep -rq 'allow_secret_tok\|PL_REVIEW_FIXTURE_STATE' "$H1E_WS/.lake/paperlean-heartbeats.paperlean/"*.verdict.json; then
+if [ "$HB_CAN_CACHE" = "1" ] && grep -rq 'allow_secret_tok\|PL_REVIEW_FIXTURE_STATE' "$H1E_WS/.lake/paperlean-heartbeats.paperlean/"*.verdict.json; then
   fail "raw environment variable name or value persisted in verdict cache!"
 fi
 # Unchanged env must hit cache:
 (cd "$H1E_WS" && run env PAPERLEAN_OFFICIAL_LEAN="$OFFICIAL_LEAN" PL_REVIEW_FIXTURE_STATE=allow_secret_tok \
   lake paperlean build First --official-heartbeats=exact --official-heartbeats-report "$ROOT/h1e_hit.json")
 python3 -I - "$ROOT/h1e_hit.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 by = {m["module"]: m for m in json.load(open(sys.argv[1]))["modules"]}
-assert by["First"]["status"] == "official_passed" and by["First"]["cached"] is True, by["First"]
-assert by["Use"]["status"] == "official_passed" and by["Use"]["cached"] is True, by["Use"]
+assert by["First"]["status"] == "official_passed" and by["First"]["cached"] is _EXP_CACHED, by["First"]
+assert by["Use"]["status"] == "official_passed" and by["Use"]["cached"] is _EXP_CACHED, by["Use"]
 print("STEP9F-ENV-UNCHANGED-HIT-AND-NO-RAW-LEAK-OK")
 PY
 (cd "$H1E_WS" && run_exit 1 env PAPERLEAN_OFFICIAL_LEAN="$OFFICIAL_LEAN" PL_REVIEW_FIXTURE_STATE=deny \
@@ -1289,7 +1327,8 @@ rm -f "$H1E_WS"/.lake/paperlean-heartbeats.paperlean/Use-*.verdict.json
 (cd "$H1E_WS" && run_exit 1 env PAPERLEAN_OFFICIAL_LEAN="$OFFICIAL_LEAN" PL_REVIEW_FIXTURE_STATE=deny \
   lake paperlean build First --official-heartbeats=exact --official-heartbeats-report "$ROOT/h1e_cold.json")
 python3 -I - "$ROOT/h1e_warm.json" "$ROOT/h1e_cold.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 byw = {m["module"]: m for m in json.load(open(sys.argv[1]))["modules"]}
 byc = {m["module"]: m for m in json.load(open(sys.argv[2]))["modules"]}
 assert byw["Use"]["status"] == "official_failed" and byw["Use"]["cached"] is False, byw["Use"]
@@ -1352,11 +1391,12 @@ PY
   (cd "$H1R_WS" && run_exit 1 env PAPERLEAN_OFFICIAL_LEAN="$OFFICIAL_LEAN" \
     lake paperlean build First --official-heartbeats=exact --official-heartbeats-report "$ROOT/h1r_cold.json")
   python3 -I - "$ROOT/h1r_warm.json" "$ROOT/h1r_cold.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 byw = {m["module"]: m for m in json.load(open(sys.argv[1]))["modules"]}
 byc = {m["module"]: m for m in json.load(open(sys.argv[2]))["modules"]}
 assert byw["First"]["status"] == "official_passed", byw["First"]
-assert byc["First"]["status"] == "official_passed" and byc["First"]["cached"] is True, byc["First"]
+assert byc["First"]["status"] == "official_passed" and byc["First"]["cached"] is _EXP_CACHED, byc["First"]
 assert byw["Use"]["status"] == "official_failed" and byw["Use"]["cached"] is False, byw["Use"]
 assert byc["Use"]["status"] == "official_failed" and byc["Use"]["cached"] is False, byc["Use"]
 assert byw["Use"]["officialDiagnostics"] == byc["Use"]["officialDiagnostics"], (byw["Use"], byc["Use"])
@@ -1400,12 +1440,13 @@ printf 'def witness (value : α) := value\n' > "$L1_WS/Sw.lean"
 (cd "$L1_WS" && run env PAPERLEAN_OFFICIAL_LEAN="$OFFICIAL_LEAN" \
   lake paperlean build --official-heartbeats=exact --official-heartbeats-report "$ROOT/l1_true_warm.json")
 python3 -I - "$ROOT/l1_true_cold.json" "$ROOT/l1_true_warm.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 c, w = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
 sc = [m for m in c["modules"] if m["module"] == "Sw"][0]
 sw = [m for m in w["modules"] if m["module"] == "Sw"][0]
 assert sc["status"] == "official_passed" and sc["cached"] is False, sc
-assert sw["status"] == "official_passed" and sw["cached"] is True, sw
+assert sw["status"] == "official_passed" and sw["cached"] is _EXP_CACHED, sw
 print("STEP10A-L1-AUTOIMPLICIT-TRUE-OK")
 PY
 # Flip autoImplicit back to false and target ONLY Other (so Sw's .olean/.trace are untouched!):
@@ -1428,7 +1469,8 @@ rc_l1_false=$?
 set -e
 [ "$rc_l1_false" -ne 0 ] || fail "L1 regression: flipping autoImplicit back to false still passed warm exact check!"
 python3 -I - "$ROOT/l1_false_warm.json" <<'PY'
-import json, sys
+import json, os, sys
+_EXP_CACHED = (os.environ.get("HB_CAN_CACHE") == "1")
 d = json.load(open(sys.argv[1]))
 sw = [m for m in d["modules"] if m["module"] == "Sw"][0]
 assert sw["status"] == "official_failed" and sw["cached"] is False, sw

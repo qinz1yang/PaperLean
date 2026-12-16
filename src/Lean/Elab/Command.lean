@@ -271,28 +271,17 @@ instance : MonadQuotation CommandElabM where
   getContext          := do (← read).quotContext?.getDM getMainModule
   withFreshMacroScope := Command.withFreshMacroScope
 
-private def findDeclId? (stx : Syntax) (fuel : Nat := 4) : Option Name :=
-  match fuel with
-  | 0 => none
-  | fuel' + 1 =>
-    match stx with
-    | .node _ k args =>
-      if k == `Lean.Parser.Command.declId then
-        match args[0]? with
-        | some (Syntax.ident _ _ val _) => some val
-        | _ => none
-      else
-        args.findSome? fun child => findDeclId? child fuel'
-    | _ => none
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_command_run_core"]
+private opaque runCorePaperLeanOwned {α : Type} (x : CoreM α) : CommandElabM α :=
+  fun _ _ => throw (Exception.error .missing "")
 
-private def declLabelOfRef (currNs : Name) (ref : Syntax) (line : Nat) : String :=
-  match findDeclId? ref with
-  | some id =>
-    let full := if currNs.isAnonymous then id else currNs ++ id
-    full.toString
-  | none => s!"<line:{line}>"
+@[noinline] private def runCorePaperLean {α : Type} (x : CoreM α)
+    (ctx : @& Context) (s : @& IO.Ref State) : EIO Exception α :=
+  runCorePaperLeanOwned x ctx s
 
-private def runCore (x : CoreM α) : CommandElabM α := do
+private def runCore (x : CoreM α) : CommandElabM α :=
+  (PaperLean.nativePath x).select (runCorePaperLean x) do
   let s ← get
   let ctx ← read
   let heartbeats ← IO.getNumHeartbeats
@@ -324,14 +313,6 @@ private def runCore (x : CoreM α) : CommandElabM α := do
     snapshotTasks := s.snapshotTasks
   }
   let (ea, coreS) ← liftM x
-  if ← PaperLean.heartbeatsEnabled then
-    let stop ← IO.getNumHeartbeats
-    let startPosRaw := ctx.ref.getPos?.getD 0
-    let pos := ctx.fileMap.toPosition startPosRaw
-    let endPos := ctx.fileMap.toPosition (ctx.ref.getTailPos?.getD startPosRaw)
-    let label := declLabelOfRef scope.currNamespace ctx.ref pos.line
-    PaperLean.recordHeartbeat label pos.line.toUInt32 pos.column.toUInt32 endPos.line.toUInt32
-      endPos.column.toUInt32 heartbeats.toUInt64 stop.toUInt64 coreCtx.maxHeartbeats.toUInt64
   modify fun s => { s with
     env                      := coreS.env
     nextMacroScope           := coreS.nextMacroScope
@@ -379,8 +360,19 @@ instance : MonadLog CommandElabM where
     let msg := { msg with data := MessageData.withNamingContext { currNamespace := currNamespace, openDecls := openDecls } msg.data }
     modify fun s => { s with messages := s.messages.add msg }
 
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_command_run_linters"]
+private opaque runLintersPaperLeanOwned (stx : Syntax) (infoTreePromise? : Option (IO.Promise InfoTree))
+    (codeQualityEntriesPromise? : Option (IO.Promise (Array Linter.CodeQualityLogEntry))) : CommandElabM Unit
+
+@[noinline] private def runLintersPaperLean (stx : Syntax) (infoTreePromise? : @& Option (IO.Promise InfoTree))
+    (codeQualityEntriesPromise? : @& Option (IO.Promise (Array Linter.CodeQualityLogEntry)))
+    (ctx : @& Context) (s : @& IO.Ref State) : EIO Exception Unit :=
+  runLintersPaperLeanOwned stx infoTreePromise? codeQualityEntriesPromise? ctx s
+
 def runLinters (stx : Syntax) (infoTreePromise? : Option (IO.Promise InfoTree) := .none)
-    (codeQualityEntriesPromise? : Option (IO.Promise (Array Linter.CodeQualityLogEntry)) := .none) : CommandElabM Unit := do
+    (codeQualityEntriesPromise? : Option (IO.Promise (Array Linter.CodeQualityLogEntry)) := .none) : CommandElabM Unit :=
+  (PaperLean.nativePath stx).select (runLintersPaperLean stx infoTreePromise? codeQualityEntriesPromise?) do
   profileitM Exception "linting" (← getOptions) do
     withTraceNode `Elab.lint (fun _ => return m!"running linters") do
       let linters ← lintersRef.get
@@ -388,9 +380,8 @@ def runLinters (stx : Syntax) (infoTreePromise? : Option (IO.Promise InfoTree) :
       let producedCodeQualityEntries ← IO.mkRef (#[] : Array Linter.CodeQualityLogEntry)
       unless linters.isEmpty do
         for linter in linters do
-          -- PaperLean: (`withTraceNode` uses a tag only under trace options)
           withTraceNode `Elab.lint (fun _ => return m!"running linter: {.ofConstName linter.name}")
-              (tag := if (← getOptions).hasTrace then linter.name.toString else "") do
+              (tag := linter.name.toString) do
             let savedState ← get
             let originalSize := savedState.infoState.trees.size
             try
@@ -1114,50 +1105,6 @@ variable (n : Nat)
             Meta.withLCtx {} {} <| Meta.forallBoundedTelescope ctxType xs.size fun xs _ =>
               Term.withoutAutoBoundImplicit <| elabFn xs
 
-/-- The elaboration of the section variables of `runTermElabM`, which passes the variables and the
-map from their unique names to them to `k`. -/
--- PaperLean: (separate, for `Lean.PaperLean.SectionVars`)
-private def elabSectionVars {β} (scope : Scope) (k : Array Expr → NameMap Expr → TermElabM β) :
-    TermElabM β :=
-  Term.withAutoBoundImplicit <|
-    Term.elabBinders scope.varDecls fun xs => do
-      -- We need to synthesize postponed terms because this is a checkpoint for the auto-bound implicit feature
-      -- If we don't use this checkpoint here, then auto-bound implicits in the postponed terms will not be handled correctly.
-      Term.synthesizeSyntheticMVarsNoPostponing
-      let mut sectionFVars := {}
-      for uid in scope.varUIds, x in xs do
-        sectionFVars := sectionFVars.insert uid x
-      -- We don't want to store messages produced when elaborating `(getVarDecls s)` because they have already been saved when we elaborated the `variable`(s) command.
-      -- So, we use `Core.resetMessageLog`.
-      Core.resetMessageLog
-      let xs ← Term.addAutoBoundImplicits xs none
-      k xs sectionFVars
-
-private def _root_.Lean.PaperLean.runTermElabMReusingImpl {α : Type} (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
-  let scope ← getScope
-  liftTermElabM <|
-    -- PaperLean: the section variables are set as an earlier command's elaboration of them left
-    -- them when that elaboration would give the same (`Lean.PaperLean.SectionVars`)
-    PaperLean.SectionVars.withSectionVars (scope.varDecls.map (·.raw)) scope.varUIds scope.opts
-      (elabSectionVars scope) fun xs sectionFVars =>
-        withReader ({ · with sectionFVars := sectionFVars }) do
-          if xs.all (·.isFVar) then
-            Term.withoutAutoBoundImplicit <| elabFn xs
-          else
-            -- Abstract any mvars that appear in `xs` using `mkForallFVars` (the type `mkSort Level.zero` is an arbitrary placeholder)
-            -- and then rebuild the local context from scratch.
-            -- Resetting prevents the local context from including the original fvars from `xs`.
-            let ctxType ← Meta.mkForallFVars' xs (mkSort Level.zero)
-            Meta.withLCtx {} {} <| Meta.forallBoundedTelescope ctxType xs.size fun xs _ =>
-              Term.withoutAutoBoundImplicit <| elabFn xs
-
--- (at one type: the `extern` above has no parameter for the type, an `export` would)
-set_option compiler.ignoreBorrowAnnotation true in
-@[export lean_paperlean_run_term_elab_m]
-private def runTermElabMReusingExport (elabFn : Array Expr → TermElabM NonScalar) :
-    CommandElabM NonScalar :=
-  PaperLean.runTermElabMReusingImpl elabFn
-
 private def liftAttrM {α} (x : AttrM α) : CommandElabM α := do
   liftCoreM x
 
@@ -1279,6 +1226,174 @@ def visibility.ofAttrKind (attrKind : TSyntax ``Term.attrKind) : TSyntax ``visib
   visibility.ofBool <| !attrKind matches `(attrKind| local)
 
 end Parser.Command
+
+namespace Elab.Command
+
+private def findDeclId? (stx : Syntax) (fuel : Nat := 4) : Option Name :=
+  match fuel with
+  | 0 => none
+  | fuel' + 1 =>
+    match stx with
+    | .node _ k args =>
+      if k == `Lean.Parser.Command.declId then
+        match args[0]? with
+        | some (Syntax.ident _ _ val _) => some val
+        | _ => none
+      else
+        args.findSome? fun child => findDeclId? child fuel'
+    | _ => none
+
+private def declLabelOfRef (currNs : Name) (ref : Syntax) (line : Nat) : String :=
+  match findDeclId? ref with
+  | some id =>
+    let full := if currNs.isAnonymous then id else currNs ++ id
+    full.toString
+  | none => s!"<line:{line}>"
+
+private def runCorePaperLeanImpl {α : Type} (x : CoreM α) : CommandElabM α := do
+  let s ← get
+  let ctx ← read
+  let heartbeats ← IO.getNumHeartbeats
+  let env := Kernel.resetDiag s.env
+  let scope := s.scopes.head!
+  let coreCtx : Core.Context := {
+    fileName           := ctx.fileName
+    fileMap            := ctx.fileMap
+    currRecDepth       := ctx.currRecDepth
+    maxRecDepth        := s.maxRecDepth
+    ref                := ctx.ref
+    currNamespace      := scope.currNamespace
+    openDecls          := scope.openDecls
+    initHeartbeats     := heartbeats
+    quotContext        := (← MonadQuotation.getMainModule)
+    currMacroScope     := ctx.currMacroScope
+    options            := scope.opts
+    cancelTk?          := ctx.cancelTk?
+    suppressElabErrors := ctx.suppressElabErrors }
+  let x : EIO _ _ := x.run coreCtx {
+    env
+    ngen := s.ngen
+    auxDeclNGen := s.auxDeclNGen
+    nextMacroScope := s.nextMacroScope
+    infoState.enabled := s.infoState.enabled
+    infoState.lazyAssignment := s.infoState.lazyAssignment
+    traceState := s.traceState
+    snapshotTasks := s.snapshotTasks
+  }
+  let (ea, coreS) ← liftM x
+  if ← PaperLean.heartbeatsEnabled then
+    let stop ← IO.getNumHeartbeats
+    let startPosRaw := ctx.ref.getPos?.getD 0
+    let pos := ctx.fileMap.toPosition startPosRaw
+    let endPos := ctx.fileMap.toPosition (ctx.ref.getTailPos?.getD startPosRaw)
+    let label := declLabelOfRef scope.currNamespace ctx.ref pos.line
+    PaperLean.recordHeartbeat label pos.line.toUInt32 pos.column.toUInt32 endPos.line.toUInt32
+      endPos.column.toUInt32 heartbeats.toUInt64 stop.toUInt64 coreCtx.maxHeartbeats.toUInt64
+  modify fun s => { s with
+    env                      := coreS.env
+    nextMacroScope           := coreS.nextMacroScope
+    ngen                     := coreS.ngen
+    auxDeclNGen              := coreS.auxDeclNGen
+    infoState.trees          := s.infoState.trees.append coreS.infoState.trees
+    infoState.lazyAssignment := coreS.infoState.lazyAssignment
+    traceState.traces        := coreS.traceState.traces.map fun t => { t with ref := replaceRef t.ref ctx.ref }
+    snapshotTasks            := coreS.snapshotTasks
+    messages                 := s.messages ++ coreS.messages
+  }
+  return ea
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_command_run_core]
+private def runCorePaperLeanExport (x : CoreM NonScalar) : CommandElabM NonScalar :=
+  runCorePaperLeanImpl x
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_command_run_linters]
+private def runLintersPaperLeanImpl (stx : Syntax) (infoTreePromise? : Option (IO.Promise InfoTree))
+    (codeQualityEntriesPromise? : Option (IO.Promise (Array Linter.CodeQualityLogEntry))) : CommandElabM Unit := do
+  profileitM Exception "linting" (← getOptions) do
+    withTraceNode `Elab.lint (fun _ => return m!"running linters") do
+      let linters ← lintersRef.get
+      let producedInfoTrees ← IO.mkRef ({} : PersistentArray InfoTree)
+      let producedCodeQualityEntries ← IO.mkRef (#[] : Array Linter.CodeQualityLogEntry)
+      unless linters.isEmpty do
+        for linter in linters do
+          -- PaperLean: (`withTraceNode` uses a tag only under trace options)
+          withTraceNode `Elab.lint (fun _ => return m!"running linter: {.ofConstName linter.name}")
+              (tag := if (← getOptions).hasTrace then linter.name.toString else "") do
+            let savedState ← get
+            let originalSize := savedState.infoState.trees.size
+            try
+              linter.run stx
+            catch ex =>
+              match ex with
+              | Exception.error ref msg =>
+                logException (.error ref m!"linter {.ofConstName linter.name} failed: {msg}")
+              | Exception.internal _ _ =>
+                logException ex
+            finally
+              let newInfoState ← getInfoState
+              let newState := Linter.codeQualityLogExt.getState (← get).env
+              if newInfoState.enabled then
+                producedInfoTrees.modify fun old =>
+                  old.append (newInfoState.trees.foldl (·.push ·) {} (start := originalSize))
+              modify fun s => { savedState with messages := s.messages, traceState := s.traceState }
+              let oldStateSize := (Linter.codeQualityLogExt.getState (env := savedState.env)).size
+              producedCodeQualityEntries.modify (· ++ newState.extract oldStateSize)
+
+      if let some infoTreePromise := infoTreePromise? then
+        if (← getInfoState).enabled then
+          infoTreePromise.resolve <|
+            mkLinterInfoGroupNode (← producedInfoTrees.get)
+
+      if let some codeQualityEntriesPromise := codeQualityEntriesPromise? then
+        codeQualityEntriesPromise.resolve (← producedCodeQualityEntries.get)
+
+/-- The elaboration of the section variables of `runTermElabM`, which passes the variables and the
+map from their unique names to them to `k`. -/
+-- PaperLean: (separate, for `Lean.PaperLean.SectionVars`)
+private def elabSectionVars {β} (scope : Scope) (k : Array Expr → NameMap Expr → TermElabM β) :
+    TermElabM β :=
+  Term.withAutoBoundImplicit <|
+    Term.elabBinders scope.varDecls fun xs => do
+      -- We need to synthesize postponed terms because this is a checkpoint for the auto-bound implicit feature
+      -- If we don't use this checkpoint here, then auto-bound implicits in the postponed terms will not be handled correctly.
+      Term.synthesizeSyntheticMVarsNoPostponing
+      let mut sectionFVars := {}
+      for uid in scope.varUIds, x in xs do
+        sectionFVars := sectionFVars.insert uid x
+      -- We don't want to store messages produced when elaborating `(getVarDecls s)` because they have already been saved when we elaborated the `variable`(s) command.
+      -- So, we use `Core.resetMessageLog`.
+      Core.resetMessageLog
+      let xs ← Term.addAutoBoundImplicits xs none
+      k xs sectionFVars
+
+private def _root_.Lean.PaperLean.runTermElabMReusingImpl {α : Type} (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
+  let scope ← getScope
+  liftTermElabM <|
+    -- PaperLean: the section variables are set as an earlier command's elaboration of them left
+    -- them when that elaboration would give the same (`Lean.PaperLean.SectionVars`)
+    PaperLean.SectionVars.withSectionVars (scope.varDecls.map (·.raw)) scope.varUIds scope.opts
+      (elabSectionVars scope) fun xs sectionFVars =>
+        withReader ({ · with sectionFVars := sectionFVars }) do
+          if xs.all (·.isFVar) then
+            Term.withoutAutoBoundImplicit <| elabFn xs
+          else
+            -- Abstract any mvars that appear in `xs` using `mkForallFVars` (the type `mkSort Level.zero` is an arbitrary placeholder)
+            -- and then rebuild the local context from scratch.
+            -- Resetting prevents the local context from including the original fvars from `xs`.
+            let ctxType ← Meta.mkForallFVars' xs (mkSort Level.zero)
+            Meta.withLCtx {} {} <| Meta.forallBoundedTelescope ctxType xs.size fun xs _ =>
+              Term.withoutAutoBoundImplicit <| elabFn xs
+
+-- (at one type: the `extern` above has no parameter for the type, an `export` would)
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_run_term_elab_m]
+private def runTermElabMReusingExport (elabFn : Array Expr → TermElabM NonScalar) :
+    CommandElabM NonScalar :=
+  PaperLean.runTermElabMReusingImpl elabFn
+
+end Elab.Command
 
 end Lean
 -- Modified by PaperLean.

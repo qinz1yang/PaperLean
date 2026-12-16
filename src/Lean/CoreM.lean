@@ -773,6 +773,16 @@ def mkSnapshot? (output : String) (ctx : Context) (st : State)
     traces := st.traceState
   } st.snapshotTasks
 
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_wrap_async_as_snapshot"]
+private opaque wrapAsyncAsSnapshotPaperLeanOwned {α : Type} (act : α → CoreM Unit)
+    (cancelTk? : Option IO.CancelToken) (desc : String) : CoreM (α → BaseIO Language.SnapshotTree)
+
+@[noinline] private def wrapAsyncAsSnapshotPaperLean {α : Type} (act : α → CoreM Unit)
+    (cancelTk? : @& Option IO.CancelToken) (desc : String)
+    (ctx : @& Context) (s : @& IO.Ref State) : EIO Exception (α → BaseIO Language.SnapshotTree) :=
+  wrapAsyncAsSnapshotPaperLeanOwned act cancelTk? desc ctx s
+
 open Language in
 /--
 Wraps the given action for use in `BaseIO.asTask` etc., discarding its final state except for
@@ -781,7 +791,8 @@ token, if any, should be stored in a `SnapshotTask` for the server to trigger it
 no longer needed.
 -/
 def wrapAsyncAsSnapshot {α : Type} (act : α → CoreM Unit) (cancelTk? : Option IO.CancelToken)
-    (desc : String := by exact decl_name%.toString) : CoreM (α → BaseIO SnapshotTree) := do
+    (desc : String := by exact decl_name%.toString) : CoreM (α → BaseIO SnapshotTree) :=
+  (PaperLean.nativePath desc).select (wrapAsyncAsSnapshotPaperLean act cancelTk? desc) do
   let f ← wrapAsync (cancelTk? := cancelTk?) fun a => do
     IO.FS.withIsolatedStreams (isolateStderr := stderrAsMessages.get (← getOptions)) do
       let tid ← IO.getTID
@@ -799,16 +810,6 @@ def wrapAsyncAsSnapshot {α : Type} (act : α → CoreM Unit) (cancelTk? : Optio
         unless e.isInterrupt do
           logError e.toMessageData
       finally
-        if ← PaperLean.heartbeatsEnabled then
-          let stop ← IO.getNumHeartbeats
-          let c ← read
-          let startPosRaw := c.ref.getPos?.getD 0
-          let pos := c.fileMap.toPosition startPosRaw
-          let endPos := c.fileMap.toPosition (c.ref.getTailPos?.getD startPosRaw)
-          let pfx := "elaborating proof of "
-          let label := if desc.startsWith pfx then (desc.drop pfx.length).toString else desc
-          PaperLean.recordHeartbeat label pos.line.toUInt32 pos.column.toUInt32 endPos.line.toUInt32
-            endPos.column.toUInt32 c.initHeartbeats.toUInt64 stop.toUInt64 c.maxHeartbeats.toUInt64
         addTraceAsMessages
       get
   let ctx ← readThe Core.Context
@@ -1102,5 +1103,46 @@ private def mapErrorImp (x : CoreM α) (f : MessageData → MessageData) : CoreM
 builtin_initialize
   registerTraceClass `Elab.async
   registerTraceClass `Elab.block
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_wrap_async_as_snapshot]
+private def wrapAsyncAsSnapshotPaperLeanImpl (act : NonScalar → CoreM Unit)
+    (cancelTk? : Option IO.CancelToken) (desc : String) : CoreM (NonScalar → BaseIO Language.SnapshotTree) := do
+  let f ← Core.wrapAsync (cancelTk? := cancelTk?) fun a => do
+    IO.FS.withIsolatedStreams (isolateStderr := Core.stderrAsMessages.get (← getOptions)) do
+      let tid ← IO.getTID
+      modify fun st => { st with
+        messages := st.messages.markAllReported
+        traceState := { tid }
+        snapshotTasks := #[]
+        infoState := {}
+      }
+      try
+        let runAct : CoreM Unit := fun ctx st =>
+          try
+            ((withTraceNode `Elab.async (fun _ => return desc) do
+              act a) : CoreM Unit) ctx st
+          catch e =>
+            if e.isInterrupt then pure () else (logError (m := CoreM) e.toMessageData) ctx st
+        runAct
+      finally
+        if ← PaperLean.heartbeatsEnabled then
+          let stop ← IO.getNumHeartbeats
+          let c ← read
+          let startPosRaw := c.ref.getPos?.getD 0
+          let pos := c.fileMap.toPosition startPosRaw
+          let endPos := c.fileMap.toPosition (c.ref.getTailPos?.getD startPosRaw)
+          let pfx := "elaborating proof of "
+          let label := if desc.startsWith pfx then (desc.drop pfx.length).toString else desc
+          PaperLean.recordHeartbeat label pos.line.toUInt32 pos.column.toUInt32 endPos.line.toUInt32
+            endPos.column.toUInt32 c.initHeartbeats.toUInt64 stop.toUInt64 c.maxHeartbeats.toUInt64
+        addTraceAsMessages
+      get
+  let ctx ← readThe Core.Context
+  return fun a => do
+    match (← (f a).toBaseIO) with
+    | .ok (output, st) =>
+      return (← Core.mkSnapshot? output ctx st desc).getD (Language.toSnapshotTree (default : Language.SnapshotLeaf))
+    | .error _ => default
 
 end Lean

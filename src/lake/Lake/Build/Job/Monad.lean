@@ -142,7 +142,7 @@ example : MonadLiftT SpawnM FetchM := inferInstance
 
 /-- Run a `FetchM` action in `JobM`. -/
 @[inline] public def JobM.runFetchM (x : FetchM α) : JobM α := .ofFn fun fetch pkg? stack store ctx s => do
-  match (← x.toFn fetch pkg? stack store ctx s.log) with
+  match (← x.run fetch pkg? stack store ctx |>.run s.log) with
   | .ok a log => return .ok a {s with log}
   | .error e log => return .error e {s with log}
 

@@ -16,6 +16,7 @@ import Init.Data.String.Lossy
 import Lean.Compiler.Options
 import Std.Async.Process
 import Lean.PaperLean.Speculation
+import Lean.PaperLean.Base
 
 /-  Lean companion to  `shell.cpp` -/
 
@@ -456,8 +457,139 @@ where
     eprint s!"error: argument value for '-{opt}' is too large\n"
     throw 1
 
+set_option compiler.ignoreBorrowAnnotation true in
+@[extern "lean_paperlean_shell_main"]
+opaque shellMainPaperLean (args : List String) (opts : ShellOptions) : IO UInt32
+
 @[export lean_shell_main]
-def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
+def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 :=
+  (PaperLean.nativePath opts).select (shellMainPaperLean args opts) do
+  let opts := { opts with leanOpts := opts.leanOpts.mergeBy (fun _ _ v => v) (Internal.getOptionOverrides ()) }
+  if opts.printPrefix then
+    IO.println (← getBuildDir)
+    return 0
+  if opts.printLibDir then
+    IO.println (← getLibDir (← getBuildDir))
+    return 0
+  let maxMemory := maxMemory.get opts.leanOpts
+  if maxMemory != 0 then
+    Internal.setMaxMemory (maxMemory.toUSize * 1024 * 1024)
+  let timeout := timeout.get opts.leanOpts
+  if timeout != 0 then
+    Internal.setMaxHeartbeat (timeout.toUSize * 1000)
+  match opts.component with
+  | .frontend =>
+    pure ()
+  | .watchdog =>
+    return ← Server.Watchdog.watchdogMain opts.forwardedArgs.toList
+  | .worker =>
+    return ← Server.FileWorker.workerMain opts.leanOpts
+  if opts.onlyDeps && opts.depsJson then
+    let fns ←
+      if opts.useStdin then
+        (← IO.getStdin).lines
+      else
+        pure args.toArray
+    printImportsJson fns
+    return 0
+  let (fileName?, args) :=
+    match args with
+    | fileName :: args => (some fileName, args)
+    | [] => (none, args)
+  if !opts.run && !args.isEmpty then
+    IO.eprintln "Expected exactly one file name"
+    displayHelp (useStderr := true)
+    return 1
+  let fileName ←
+    if let some fileName := fileName? then
+      pure fileName
+    else if opts.useStdin then
+      pure "<stdin>"
+    else
+      IO.eprintln "Expected exactly one file name"
+      displayHelp (useStderr := true)
+      return 1
+  let contents ← String.fromUTF8Lossy <$> do
+    if opts.useStdin then
+      (← IO.getStdin).readBinToEnd
+    else
+      IO.FS.readBinFile fileName
+  if opts.onlyDeps then
+    Elab.printImports contents fileName
+    return 0
+  if opts.onlySrcDeps then
+    Elab.printImportSrcs contents fileName
+    return 0
+  -- Quick and dirty `#lang` support
+  ---TODO: make it extensible, and add `lean4md`
+  let contents ←
+    if let some contents := contents.dropPrefix? "#lang" then
+      let endLinePos := contents.find '\n'
+      let langId := contents.sliceTo endLinePos |>.trimAscii
+      if langId == "lean4" then
+        pure () -- do nothing for now
+      else
+        IO.eprintln s!"unknown language '{langId}'\n";
+        return 1
+      -- Remove up to `\n`
+      pure (contents.sliceFrom endLinePos).copy
+    else
+      pure contents
+  let setup? ← opts.setupFileName?.mapM ModuleSetup.load
+  let mainModuleName ←
+    if let some setup := setup? then
+      pure setup.name
+    else if let some fileName := fileName? then
+      try moduleNameOfFileName fileName opts.rootDir? catch e =>
+        if opts.oleanFileName?.isNone && opts.cFileName?.isNone then
+          pure `_stdin
+        else
+          throw e
+    else
+      pure `_stdin
+  let env? ← Elab.runFrontend contents opts.leanOpts fileName mainModuleName
+    opts.trustLevel opts.oleanFileName? opts.ileanFileName? opts.jsonOutput opts.errorOnKinds
+    #[] opts.printStats setup?
+    (incrSaveFileName? := opts.incrSaveFileName?)
+    (incrLoadFileName? := opts.incrLoadFileName?)
+    (incrHeaderSaveFileName? := opts.incrHeaderSaveFileName?)
+  if let some env := env? then
+    if opts.run then
+      return ← runMain env opts.leanOpts args
+    if let some c := opts.cFileName? then
+      writeFileAtomically c fun out => do
+        profileitIO "C code generation" opts.leanOpts do
+          let data ← Compiler.LCNF.emitC mainModuleName
+            |>.toIO' { fileName, fileMap := default } { env }
+          out.write data.toUTF8
+    if let some bc := opts.bcFileName? then
+      initLLVM
+      profileitIO "LLVM code generation" opts.leanOpts do
+        emitLLVM env mainModuleName bc
+  displayCumulativeProfilingTimes
+  if Internal.hasAddressSanitizer () then
+    return if env?.isSome then 0 else 1
+  else
+    -- When not using the address/leak sanitizer, we interrupt execution without garbage collecting.
+    -- This is useful when profiling improvements to Lean startup time.
+    IO.Process.exit <| if env?.isSome then 0 else 1
+where
+  writeFileAtomically (name : FilePath) (f : IO.FS.Handle → IO Unit) : IO Unit := do
+    let pid ← Std.IO.Process.getId
+    let tempName := name.addExtension s!"tmp{pid.toUInt64}"
+    try
+      IO.FS.withFile tempName .write fun h => do
+        f h
+        h.flush
+      IO.FS.rename tempName name
+    catch e =>
+      if ← tempName.pathExists then
+        IO.FS.removeFile tempName
+      throw e
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_paperlean_shell_main]
+def shellMainPaperLeanImpl (args : List String) (opts : ShellOptions) : IO UInt32 := do
   let opts := { opts with leanOpts := opts.leanOpts.mergeBy (fun _ _ v => v) (Internal.getOptionOverrides ()) }
   if opts.printPrefix then
     IO.println (← getBuildDir)
@@ -517,18 +649,15 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
   if !opts.run && opts.bcFileName?.isSome && !Internal.hasLLVMBackend () then
     IO.eprintln "LLVM bitcode output requires a compiler built with LLVM support"
     return 1
-  -- Quick and dirty `#lang` support
-  ---TODO: make it extensible, and add `lean4md`
   let contents ←
     if let some contents := contents.dropPrefix? "#lang" then
       let endLinePos := contents.find '\n'
       let langId := contents.sliceTo endLinePos |>.trimAscii
       if langId == "lean4" then
-        pure () -- do nothing for now
+        pure ()
       else
         IO.eprintln s!"unknown language '{langId}'\n";
         return 1
-      -- Remove up to `\n`
       pure (contents.sliceFrom endLinePos).copy
     else
       pure contents
@@ -544,12 +673,7 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
           throw e
     else
       pure `_stdin
-  -- PaperLean: the frontend that may reuse results (`Lean.PaperLean.Speculation.noteCommandLine`)
   PaperLean.Speculation.noteCommandLine
-  -- PaperLean: with `-c` (and not `--run`), generate C code on another thread from the final
-  -- environment while `runFrontendCore` writes `.olean` and `.ilean` (only without errors and
-  -- without profiler options). Files are written in the same order and any generation error is
-  -- thrown at the same point.
   let cTask ← IO.mkRef (none : Option (Task (Except IO.Error String)))
   let emitCData (env : Environment) : IO String :=
     Compiler.LCNF.emitC mainModuleName |>.toIO' { fileName, fileMap := default } { env }
@@ -582,8 +706,6 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
   if Internal.hasAddressSanitizer () then
     return if env?.isSome then 0 else 1
   else
-    -- When not using the address/leak sanitizer, we interrupt execution without garbage collecting.
-    -- This is useful when profiling improvements to Lean startup time.
     IO.Process.exit <| if env?.isSome then 0 else 1
 where
   writeFileAtomically (name : FilePath) (f : IO.FS.Handle → IO Unit) : IO Unit := do
