@@ -26,13 +26,13 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.sha }}
 
 env:
-  SOURCE_REF: 2f74bc13731cae5a8e56eb9409816fe2ddf3e00b  # PaperLean 0.2.7 (branch candidate/0.2.7)
+  SOURCE_REF: ecc9d3426293449f9e1d101cee6abfded11c069e  # PaperLean 0.2.7 (branch candidate/0.2.7)
   LLVM_URL: https://github.com/leanprover/lean-llvm/releases/download/23.1.1/lean-llvm-aarch64-linux-gnu.tar.zst
   LLVM_SHA256: f34d733ffaa72a7411eea4c887546a5cddc798a960b45835857f24f17253c962
   OFFICIAL_URL: https://github.com/leanprover/lean4/releases/download/v4.36.0/lean-4.36.0-linux_aarch64.tar.zst
   OFFICIAL_SHA256: 35471998152191ef809418ce5bf61f8fc5f209e5e3be05b48bdc4949fdb3e726
   # the decompressed .github/pgo/profile.profdata.zst
-  PROFILE_SHA256: d1f92fbbe479fd27b601a02ce27bbb73602df8ee30ce7a40d1074acebbb8a71c
+  PROFILE_SHA256: de5473c283ea7bae1c28045bfe062a8191d1558c5a88505db8ab787c9786c163
 
 jobs:
   build:
