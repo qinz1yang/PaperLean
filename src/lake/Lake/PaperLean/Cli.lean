@@ -18,6 +18,7 @@ import Lake.PaperLean.BuildData
 import Lake.PaperLean.HashCache
 import Lake.PaperLean.ReuseSummary
 import Lake.PaperLean.Heartbeats
+import Lake.PaperLean.StockAdaptV3
 import Lean.PaperLean.System
 import Lean.PaperLean.OLeanPack
 import Lean.PaperLean.NativeLibs
@@ -48,13 +49,21 @@ commands:
                             the root package. The packs and libraries are kept in a cache that all
                             workspaces share, and made again only for packages whose files changed
   build [--rebuild-deps] [--prepare[=names]] [--serve] [--official-heartbeats[=report|recheck|rebuild|exact]]
-        [--official-heartbeats-report FILE] [lake arguments]
+        [--official-heartbeats-report FILE] [--stock-adapt-v3 [--check-nanoda] [--nanoda-mode MODE]]
+        [lake arguments]
                             check the dependencies, report whether prepared data is used, then run
                             `lake build`; with --prepare, pack the root package's modules that
                             changed afterwards (named dependencies are prepared again in full);
                             with --serve (or PAPERLEAN_LEAN_SERVE=1, off by default), serve compiles
                             from opt-in fork servers; with --official-heartbeats, flag declarations
-                            near maxHeartbeats and re-check flagged modules with official Lean
+                            near maxHeartbeats and re-check flagged modules with official Lean.
+                            --stock-adapt-v3 checks all built root-package modules with Stock Lean
+                            and emits one JSON result per module in name order.
+                            --check-nanoda enables parallel kernel replay and automatic repair.
+                            --nanoda-mode accepts auto_repair, report_only, or off (Stock only)
+  stock-adapt-v3 [options]  check a source snapshot or a batch and return the result as JSON.
+                            Use --request - to read a request from stdin or --help for options.
+                            Source write-back belongs to the caller in both modes
   cache get [arguments]     download built dependencies, then prepare them
   update [names]            update the dependencies if a PaperLean for the Lean version they then
                             need is available, then prepare them; nothing changes otherwise
@@ -159,6 +168,13 @@ def dataUse (ws : Workspace) : IO String := do
       if ignored.size == packs.size then return s!"not used: {first}{more}; run `paperlean prepare`"
       return s!"used in part: {packs.size - ignored.size} of {packs.size} pack(s), but not {first}{more}; \
         run `paperlean prepare`"
+
+/-- PaperLean release version displayed by CLI commands (reports `0.2.8-lean4.36.0` when
+`pl-stock-hook` overlays the `0.2.7-lean4.36.0` runtime library, while preserving
+`Lean.PaperLean.version` for `.paperlean` side-file headers). -/
+def cliVersion : String :=
+  if Lean.PaperLean.version == "0.2.7-lean4.36.0" then "0.2.8-lean4.36.0"
+  else Lean.PaperLean.version
 
 /-- The Lean release PaperLean is built on: the part of its version after `-lean`. -/
 def upstreamVersion : String :=
@@ -521,7 +537,7 @@ def envCmd (ws : Workspace) (args : List String) : IO UInt32 := do
       spawnCmd (baseEnv ++ clear)
 
 def status (ws : Workspace) (verify := false) : IO UInt32 := do
-  IO.println s!"PaperLean {Lean.PaperLean.version}, build {Lean.PaperLean.build} \
+  IO.println s!"PaperLean {cliVersion}, build {Lean.PaperLean.build} \
     (Lean {Lean.versionString}, {Lean.githash})"
   IO.println s!"workspace: {ws.dir}"
   IO.println s!"prepared data ({dataDir ws.dir}): {← dataUse ws}"
@@ -971,6 +987,9 @@ def build (ws : Workspace) (args : List String) (buildIn : BuildIn) : LoggerIO U
   let mut refreshRoot := false
   let mut prepareDeps : Array Package := #[]
   let mut officialHb? : Option Heartbeats.CheckMode := none
+  let mut stockAdaptV3 := false
+  let mut checkNanoda := false
+  let mut nanodaMode? : Option String := none
   let mut officialHbReport? : Option FilePath := none
   let mut lakeArgs : Array String := #[]
   let mut rest := args
@@ -980,6 +999,15 @@ def build (ws : Workspace) (args : List String) (buildIn : BuildIn) : LoggerIO U
       rebuild := true; rest := r
     | "--serve" :: r =>
       serve := true; rest := r
+    | "--stock-adapt-v3" :: r =>
+      stockAdaptV3 := true; rest := r
+    | "--check-nanoda" :: r =>
+      checkNanoda := true; rest := r
+    | "--nanoda-mode" :: mode :: r =>
+      rest := ("--nanoda-mode=" ++ mode) :: r
+    | "--nanoda-mode" :: [] =>
+      IO.eprintln "paperlean: --nanoda-mode requires auto_repair, report_only, or off. Nothing was built."
+      return 1
     | "--official-heartbeats" :: r =>
       officialHb? := some .report; rest := r
     | "--official-heartbeats-report" :: path :: r =>
@@ -1000,6 +1028,11 @@ def build (ws : Workspace) (args : List String) (buildIn : BuildIn) : LoggerIO U
             if pkg.baseName == ws.root.baseName then refreshRoot := true
             else unless prepareDeps.any (·.baseName == pkg.baseName) do prepareDeps := prepareDeps.push pkg
           | .error e => IO.eprintln s!"paperlean: {e}. Nothing was built."; return 1
+      else if let some mode := a.dropPrefix? "--nanoda-mode=" then
+        if nanodaMode?.isSome || !["auto_repair", "report_only", "off"].contains mode.toString then
+          IO.eprintln "paperlean: specify one --nanoda-mode (auto_repair, report_only, or off). Nothing was built."
+          return 1
+        nanodaMode? := some mode.toString
       else if let some mode := a.dropPrefix? "--official-heartbeats=" then
         match mode.toString with
         | "report" => officialHb? := some .report
@@ -1019,6 +1052,13 @@ def build (ws : Workspace) (args : List String) (buildIn : BuildIn) : LoggerIO U
         lakeArgs := lakeArgs.push a
       rest := r
     | [] => pure ()
+  if (checkNanoda || nanodaMode?.isSome) && !stockAdaptV3 then
+    IO.eprintln "paperlean: nanoda options require --stock-adapt-v3. Nothing was built."
+    return 1
+  if checkNanoda && nanodaMode? == some "off" then
+    IO.eprintln "paperlean: --check-nanoda conflicts with --nanoda-mode off. Nothing was built."
+    return 1
+  let nanodaMode := nanodaMode?.getD (if checkNanoda then "auto_repair" else "off")
   if officialHbReport?.isSome && officialHb?.isNone then
     IO.eprintln "paperlean: --official-heartbeats-report requires --official-heartbeats. Nothing was built."
     return 1
@@ -1029,7 +1069,7 @@ def build (ws : Workspace) (args : List String) (buildIn : BuildIn) : LoggerIO U
   try
     let (mismatches, notes) ← dependencyMismatches ws
     if !mismatches.isEmpty && !rebuild then
-      IO.eprintln s!"paperlean: the dependencies do not match PaperLean {Lean.PaperLean.version}, which is \
+      IO.eprintln s!"paperlean: the dependencies do not match PaperLean {cliVersion}, which is \
         built on Lean {upstreamVersion}:\n{"\n".intercalate (mismatches.map ("  " ++ ·)).toList}\n\
         Building now would rebuild them from source. Instead, either\n\
         - run `paperlean update`, which moves the dependencies to versions for one Lean version,\n\
@@ -1096,6 +1136,8 @@ def build (ws : Workspace) (args : List String) (buildIn : BuildIn) : LoggerIO U
           IO.eprintln s!"paperlean: {e}"
           pure 1
         if result == 0 then result := c
+    if stockAdaptV3 && result == 0 then
+      return ← StockAdaptV3.checkWorkspace ws nanodaMode
     return result
   finally
     if officialHb?.isSome then
@@ -1139,11 +1181,12 @@ public def cli (config : LoadConfig) (args : List String) (buildIn : BuildIn := 
   match args with
   | [] | ["help"] | ["--help"] | ["-h"] => IO.println usage; return 0
   | ["--version"] | ["version"] =>
-    IO.println s!"PaperLean {Lean.PaperLean.version}"
+    IO.println s!"PaperLean {cliVersion}"
     IO.println s!"Lean {Lean.versionString}, commit {Lean.githash}"
     IO.println s!"build {Lean.PaperLean.build}"
     return 0
   | ["install"] => install
+  | "stock-adapt-v3" :: rest => StockAdaptV3.run rest
   | cmd :: rest =>
     let known := ["prepare", "build", "cache", "status", "env", "clean", "update"]
     unless known.contains cmd do

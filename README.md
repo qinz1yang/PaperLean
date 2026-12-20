@@ -25,8 +25,8 @@ A proof that exhausts Lean’s heartbeat budget may pass in PaperLean. The guara
 ## How to use
 
 ```bash
-elan toolchain install qinz1yang/PaperLean:v0.2.7-lean4.36.0
-elan run qinz1yang/PaperLean:v0.2.7-lean4.36.0 paperlean install
+elan toolchain install qinz1yang/PaperLean:v0.2.8-lean4.36.0
+elan run qinz1yang/PaperLean:v0.2.8-lean4.36.0 paperlean install
 ```
 
 In a project on Lean `v4.36.0`:

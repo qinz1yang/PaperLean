@@ -444,6 +444,14 @@ public def readRecord (wsDir : FilePath) (modName : Name) (traceHash : String) :
       return none
     | .error _ => return none
 
+/-- Optional localization data for Stock adaptation. Only read the raw record for this
+build. Neither an empirical threshold nor an older verdict can skip Stock verification. -/
+public def advisoryRecord (wsDir : FilePath) (mod : Module) :
+    IO (Option ModuleHeartbeatRecord) := do
+  let some traceHash ← readModuleTraceHash mod | return none
+  let some record ← readRecord wsDir mod.name traceHash | return none
+  return if record.format == 1 then some record else none
+
 @[extern "lean_paperlean_hash_file"]
 opaque hashFileNative (path : @& String) (snapGen : UInt64) : IO (Option String)
 
